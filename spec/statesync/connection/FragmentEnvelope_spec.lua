@@ -122,6 +122,29 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             end
         end)
 
+        --- A hostile byte mutation either yields a fully bounded slice or a non-raising refusal.
+        --- @return nil
+        it("handles all single-byte mutations without raising or escaping the reader slice", function()
+            assert.is_true(envelope:write(writer, 7, 2, 22, "ordered", 3, 17, "abcdefghi", 4))
+            local bytes = writer:finish()
+            for position = 1, #bytes do
+                for value = 0, 255 do
+                    local changed = bytes:sub(1, position - 1) .. string.char(value) .. bytes:sub(position + 1)
+                    assert.is_true(reader:reset(changed))
+                    local called, accepted, _, _, _, _, _, _, _, _, offset, length = pcall(function()
+                        if not envelope:begin(reader) then return false end
+                        return envelope:finish("ordered")
+                    end)
+                    assert.is_true(called)
+                    if accepted then
+                        assert.is_true(offset >= 1 and length >= 1 and offset + length - 1 <= #changed)
+                    else
+                        assert.equals(1, reader:getPosition())
+                    end
+                end
+            end
+        end)
+
         --- Only reliable parents and complete preflighted output are allowed.
         --- @return nil
         it("rejects invalid modes and insufficient output without partial writes", function()

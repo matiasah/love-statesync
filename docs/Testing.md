@@ -84,7 +84,8 @@ full 256-KiB/1,024-fragment boundary with explicitly increased reservation capac
 block send retention, packet references and reassembly through a lost/retried fragment on
 an in-memory datagram pair; it is not an endpoint or complete wire-envelope test.
 `spec/statesync/connection/FragmentEnvelope_spec.lua` checks exact parent-envelope bytes,
-ordered and reliable identities, reassembly, truncation, invalid geometry and cleanup.
+ordered and reliable identities, reassembly, truncation, single-byte mutations on both
+backends, invalid geometry and cleanup.
 It does not test authentication, aggregate reassembly management or an endpoint.
 `spec/statesync/connection/ReliableReceiver_spec.lua` checks unordered delivery ahead of
 gaps, duplicate suppression, transactional rollback, independent queue backpressure,
