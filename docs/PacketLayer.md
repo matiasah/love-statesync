@@ -982,6 +982,16 @@ truncation restores the cursor and leaves the reader error sticky. This exact co
 is appropriate only when the verifier has independently computed the same requirements;
 it does not authenticate the input or prove the rest of the negotiated profile.
 
+`ProfileVector:readOffered(reader, originalOffer, requirements)` instead validates a
+received numeric selection against the client's complete original offer and its local
+required maxima, without assuming the client knows the server's requirements. Every
+selected width must be within the offered range, and each selected maximum must fit
+the width and offered ceiling while meeting the local requirement. The entire vector is published
+only after all slots pass. Malformed or truncated selection bytes restore the reader
+cursor with a sticky error and preserve any previously published vector. This does not
+establish that the selection is canonical against the server's requirements, validate
+version-specific field meanings or authenticate the negotiation transcript.
+
 `statesync.connection.FragmentProfile.solve(options)` computes the fragment index/count
 fixed point for a selected minimum datagram size. The plain options table contains
 `blockBytes` (1–262,144), `datagramBytes` (1–1,200), `fixedBytes`, `blockBits` (8–48),

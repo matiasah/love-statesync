@@ -62,7 +62,8 @@ meanings or negotiate the complete profile.
 `spec/statesync/connection/ProfileOffer_spec.lua` checks golden bootstrap offer bytes,
 all truncated prefixes, single-byte mutations on both backends, atomic retention, and
 selection after an in-memory datagram. It also checks canonical selected-vector bytes and
-verification failures. It does not test a complete handshake or authenticate the offer.
+offer-bound selection validation, including late-slot refusal and rollback. It does not
+test a complete handshake or authenticate the offer.
 `spec/statesync/connection/FragmentProfile_spec.lua` checks fixed-point width growth,
 block/MTU and semantic boundaries, exhaustive small-profile comparisons, and exact
 datagram sizes through existing fragment sender/receiver owners. It does not validate the

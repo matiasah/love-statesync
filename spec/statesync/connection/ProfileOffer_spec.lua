@@ -88,6 +88,65 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             end
         end)
 
+        --- A client validates selected widths and ceilings without knowing the server's requirements.
+        --- @return nil
+        it("atomically validates received selections against the original offer", function()
+            assert.is_true(localOffer:set(1, 2, 8, 200))
+            assert.is_true(localOffer:set(2, 8, 48, 2 ^ 48 - 1))
+
+            --- Encodes two raw selected slots for admission probes.
+            --- @param firstWidth integer First selected width.
+            --- @param firstMaximum integer First selected semantic maximum.
+            --- @param secondWidth integer Second selected width.
+            --- @param secondMaximum integer Second selected semantic maximum.
+            --- @param high integer Second selected uint64 high word.
+            --- @return string bytes Complete encoded selected vector.
+            local function selection(firstWidth, firstMaximum, secondWidth, secondMaximum, high)
+                assert.is_true(writer:reset())
+                assert.is_true(writer:writeUnsigned(firstWidth, 1))
+                assert.is_true(writer:writeUnsigned(firstMaximum, 6))
+                assert.is_true(writer:writeUnsigned(0, 2))
+                assert.is_true(writer:writeUnsigned(secondWidth, 1))
+                assert.is_true(writer:writeUnsigned(secondMaximum, 6))
+                assert.is_true(writer:writeUnsigned(high, 2))
+                return writer:finish()
+            end
+
+            local valid = selection(7, 127, 40, 2 ^ 40 - 1, 0)
+            assert.is_true(reader:reset(valid))
+            assert.is_true(vector:readOffered(reader, localOffer, { 20, 2 ^ 32 }))
+            assert.is_true(reader:finish().ok)
+            assert.same({ 7, 127 }, { vector:get(1) })
+            assert.same({ 40, 2 ^ 40 - 1 }, { vector:get(2) })
+            for length = 0, #valid - 1 do
+                assert.is_true(reader:reset(valid, 1, length))
+                assert.same({ false, "truncated_input" }, { vector:readOffered(reader, localOffer, { 20, 2 ^ 32 }) })
+                assert.equals(1, reader:getPosition())
+                assert.same({ 7, 127 }, { vector:get(1) })
+                assert.same({ 40, 2 ^ 40 - 1 }, { vector:get(2) })
+            end
+            local invalid = {
+                { 1, 1, 40, 2 ^ 40 - 1, 0 },
+                { 7, 128, 40, 2 ^ 40 - 1, 0 },
+                { 8, 201, 40, 2 ^ 40 - 1, 0 },
+                { 7, 19, 40, 2 ^ 40 - 1, 0 },
+                { 7, 127, 49, 2 ^ 40 - 1, 0 },
+                { 7, 127, 40, 2 ^ 40, 0 },
+                { 7, 127, 40, 2 ^ 40 - 1, 1 },
+            }
+            for _, values in ipairs(invalid) do
+                assert.is_true(reader:reset(selection(unpack(values))))
+                assert.same({ false, "invalid_value" }, { vector:readOffered(reader, localOffer, { 20, 2 ^ 32 }) })
+                assert.equals(1, reader:getPosition())
+                assert.same({ 7, 127 }, { vector:get(1) })
+                assert.same({ 40, 2 ^ 40 - 1 }, { vector:get(2) })
+            end
+            assert.is_true(reader:reset(valid))
+            assert.same({ false, "invalid_profile_vector" }, { vector:readOffered(reader, localOffer, { 20, 2 ^ 48 }) })
+            assert.equals(1, reader:getPosition())
+            assert.same({ 40, 2 ^ 40 - 1 }, { vector:get(2) })
+        end)
+
         --- A bootstrap prefix and numeric vector cross an actual in-memory datagram boundary.
         --- @return nil
         it("selects numeric slots from an in-memory bootstrap datagram", function()

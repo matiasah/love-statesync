@@ -2,6 +2,7 @@
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 local Reader = require("statesync.codec.ByteReader")
@@ -207,6 +208,50 @@ function ProfileVector:verify(reader)
             return false, reader:getError()
         end
     end
+    return true
+end
+
+--- Validates and atomically publishes a peer selection against the original local offer.
+--- This validates numeric slots only; the caller must validate the entire profile and transcript.
+--- @param reader SyncByteReader Borrowed byte-aligned selection bytes.
+--- @param offer SyncProfileOffer Complete original local numeric offer.
+--- @param requirements any Dense vector of locally required highest semantic values.
+--- @return boolean accepted Whether every selected slot was admitted.
+--- @return string? reason Invalid requirements, incomplete offer, closed or sticky reader failure.
+function ProfileVector:readOffered(reader, offer, requirements)
+    if self._closed then return false, "profile_vector_closed" end
+    assert(Class.isInstance(reader, Reader), "invalid_profile_vector_reader")
+    if not Class.isInstance(offer, ProfileOffer) or not ProfileVector._dense(requirements, self._slots) then
+        return false, "invalid_profile_vector"
+    end
+    local slots, complete = offer:getStatus()
+    if slots ~= self._slots or complete ~= true then return false, "profile_offer_incomplete" end
+    for index = 1, self._slots do
+        if not ProfileWidth._integer(requirements[index], 0, Limits.bootstrap():get("sequenceValue")) then
+            return false, "invalid_profile_vector"
+        end
+    end
+    if not reader:ok() then return false, reader:getError() end
+    local position, bits, remaining = reader:_saveCursor()
+    if reader:getBitOffset() ~= 0 then reader:reject() end
+    for index = 1, self._slots do
+        local width, ceiling, high = reader:readUnsigned(1), reader:readUnsigned(6), reader:readUnsigned(2)
+        if reader:ok() then
+            local minimum, maximum, offeredCeiling = offer:get(index)
+            if high ~= 0 or not ProfileWidth._integer(width, minimum, maximum)
+                or ceiling > offeredCeiling or ceiling > 2 ^ width - 1 or ceiling < requirements[index] then
+                reader:reject()
+            end
+        end
+        if not reader:ok() then
+            reader:_restoreFailedCursor(position, bits, remaining)
+            return false, reader:getError()
+        end
+        self._stagedWidths[index], self._stagedCeilings[index] = width, ceiling
+    end
+    self._widths, self._stagedWidths = self._stagedWidths, self._widths
+    self._ceilings, self._stagedCeilings = self._stagedCeilings, self._ceilings
+    self._ready = true
     return true
 end
 
