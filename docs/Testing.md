@@ -108,6 +108,10 @@ retryable ownership. It does not test a manifest parser or authentication.
 reconstruction and codec interoperability, atomic remote binding, truncated inputs,
 malformed and duplicate declarations, profile refusal and cleanup retry. It does not test a full manifest,
 hash verification or connection negotiation.
+`spec/statesync/schema/CatalogHashVerifier_spec.lua` checks SHA-256 verification through
+a test-only LÖVE adapter, mismatches, provider failures, exclusive ownership, cleanup
+retry and the verified catalog-to-binding path. The fixture is not a production streaming
+provider or an authentication mechanism.
 
 ## Harness
 

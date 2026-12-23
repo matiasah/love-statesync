@@ -8,7 +8,8 @@
 > acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
 > bounded fragment reassembly and sequenced filtering,
 > local message declarations and bindings,
-> bounded type-descriptor reconstruction, standalone message-catalog transfer and remote binding
+> bounded type-descriptor reconstruction, standalone message-catalog transfer,
+> provider-backed hash verification and remote binding
 > and canonical named-stream mapping primitives exist.
 > The stack below describes the target architecture, not an end-to-end runtime.
 > See [README](../README.md#what-exists-today) and [Testing](Testing.md) for current

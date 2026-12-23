@@ -148,7 +148,7 @@ adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
 bounded fragment reassembly and sequenced-filter primitives,
 local message declarations, freeze, per-owner bindings, bounded type-descriptor reconstruction
-and standalone message-catalog transfer and remote message binding,
+and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
 and canonical named-stream mapping,
 disabled and bounded local duration tracing, bounded local metrics and history, and structured logging
 capture, bounded immediate fan-out with failure fencing, formatters, an asynchronous

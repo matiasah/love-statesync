@@ -203,6 +203,25 @@ descriptors, limits, truncation and trailing bytes. It does **not** authenticate
 verify a schema hash or negotiate compatibility. A higher layer must perform those gates
 before trusting the resulting schema or accepting application traffic.
 
+`statesync.schema.CatalogHashVerifier` checks a standalone catalog against a separately
+obtained raw 32-byte SHA-256 digest. Supply `bytes`, `expectedDigest`, `budget`, and a
+concrete `DigestProvider` subclass backed by an established SHA-256 implementation. No
+production digest provider is bundled, and there is no fallback algorithm. The provider
+implements class-owned `begin()`, `update(bytes, offset, length)`, `finish()` and
+`reset()` operations. Each operation must be bounded and nonblocking; `update` consumes
+exactly the indicated borrowed slice and `reset` must clean up even after a partially
+failed `begin`. The host owns and accounts for any provider/native state.
+
+The verifier exclusively borrows its provider, charges the retained input and digest,
+and advances with `step(work)` (1–32 provider transitions; updates consume at most
+`chunkBytes`, default 1,024 and maximum 4,096 bytes). Only after a matching digest does
+`getBytes()` return the immutable catalog. A mismatch or provider failure publishes
+nothing. Dispose the verifier to reset the provider and release ownership; a failed reset
+keeps the provider fenced until cleanup is retried. The digest checks the bytes against
+the expected value, not the identity or authorization of whoever supplied that value.
+The host must authenticate the expected digest through the appropriate separate channel.
+This checks a message catalog, not the complete schema manifest.
+
 `statesync.schema.RemoteMessageBinding:new({ bytes = verifiedCatalog, budget = budget,
 maximumTypeId = maxTypeId, maximumUnreliableBytes = maxUnreliable,
 maximumReliableBytes = maxReliable })` composes that reader with `MessageBinding`.
