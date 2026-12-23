@@ -141,7 +141,7 @@ also handle connection failure, shutdown, authentication, and authorization.
 
 The repository currently contains bounded core primitives, codecs and compiled
 formats, in-memory and UDP datagram transports, routing-envelope, connected-header,
-profiled message/fragment headers, numeric bootstrap offers and profile-width/vector selection,
+profiled message/fragment headers, numeric bootstrap offers and profile-width/vector/fragment selection,
 packet-outcome and message associations,
 round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side

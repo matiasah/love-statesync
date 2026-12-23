@@ -63,6 +63,10 @@ meanings or negotiate the complete profile.
 all truncated prefixes, single-byte mutations on both backends, atomic retention, and
 selection after an in-memory datagram. It also checks canonical selected-vector bytes and
 verification failures. It does not test a complete handshake or authenticate the offer.
+`spec/statesync/connection/FragmentProfile_spec.lua` checks fixed-point width growth,
+block/MTU and semantic boundaries, exhaustive small-profile comparisons, and exact
+datagram sizes through existing fragment sender/receiver owners. It does not validate the
+enclosing protocol's fixed-byte estimate.
 `spec/statesync/connection/OrderedWindow_spec.lua` checks atomic staging and rollback,
 ordered release across gaps, duplicate handling, byte backpressure, transferred leases
 and retryable terminal cleanup. It does not test reassembly or end-to-end reliability.

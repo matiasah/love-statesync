@@ -1,7 +1,7 @@
 # Packet layer
 
 > **Status: L1 datagram transports, bounded network conditioning, routing-prefix,
-> connected-header, message/fragment headers, numeric bootstrap offers and profile-width/vector selection,
+> connected-header, message/fragment headers, numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
 > ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
@@ -982,9 +982,27 @@ truncation restores the cursor and leaves the reader error sticky. This exact co
 is appropriate only when the verifier has independently computed the same requirements;
 it does not authenticate the input or prove the rest of the negotiated profile.
 
+`statesync.connection.FragmentProfile.solve(options)` computes the fragment index/count
+fixed point for a selected minimum datagram size. The plain options table contains
+`blockBytes` (1–262,144), `datagramBytes` (1–1,200), `fixedBytes`, `blockBits` (8–48),
+`minimumPayload`, `maximumFragments` (1–1,024), and `localIndex`, `remoteIndex`,
+`localCount`, `remoteCount` records using the numeric offer format above, with widths no
+greater than 32. `fixedBytes` must cover **every** mandatory datagram byte except the
+packed block/index/count identity: envelope, token, connected header, message type,
+versioned parent identity/geometry, any other mandatory fields and protection tag.
+
+The solver starts at the smallest common widths, computes
+`payload = datagramBytes - fixedBytes - ceil((blockBits + indexBits + countBits) / 8)`,
+and increases the index and count widths until both represent `count - 1` and `count`.
+Success returns `indexBits, countBits, count, payload, indexMaximum, countMaximum`;
+invalid declarations or infeasible payload/count/ranges return `nil, reason`. It never
+reduces the required block or silently exceeds the offered semantic ceilings. The loop
+has at most 64 iterations. The caller must compute the true largest mandatory fixed
+extent and independently validate the complete selected profile and provider policy.
+
 The caller must validate version-specific field width ranges and complete the full
-profile, including acknowledgements, features, security providers, MTU and the fragment
-fixed point. These helpers neither parse bootstrap traffic nor authenticate or bind a profile.
+profile, including acknowledgements, features, security providers and MTU. These helpers
+neither parse a complete bootstrap message nor authenticate or bind a profile.
 
 Include the
 largest mandatory control/fragment header plus at least one payload byte in the MTU check;

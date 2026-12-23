@@ -83,6 +83,7 @@ build = {
         ["statesync.connection.ProfileWidth"] = "src/statesync/connection/ProfileWidth.lua",
         ["statesync.connection.ProfileVector"] = "src/statesync/connection/ProfileVector.lua",
         ["statesync.connection.ProfileOffer"] = "src/statesync/connection/ProfileOffer.lua",
+        ["statesync.connection.FragmentProfile"] = "src/statesync/connection/FragmentProfile.lua",
         ["statesync.connection.OrderedWindow"] = "src/statesync/connection/OrderedWindow.lua",
         ["statesync.connection.ReliableSender"] = "src/statesync/connection/ReliableSender.lua",
         ["statesync.connection.ReliableBlock"] = "src/statesync/connection/ReliableBlock.lua",
