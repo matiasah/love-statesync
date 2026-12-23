@@ -10,11 +10,12 @@ local Schema = require("statesync.schema.Schema")
 local MessageBinding = require("statesync.schema.MessageBinding")
 local CatalogWriter = require("statesync.schema.MessageCatalogWriter")
 local CatalogReader = require("statesync.schema.MessageCatalogReader")
+local RemoteMessageBinding = require("statesync.schema.RemoteMessageBinding")
 
 --- Registers bounded message-catalog scenarios.
 --- @return nil
 describe("Message catalog", function()
-    local budget, schema, output, encoder, decoder, serverBinding, clientBinding, release
+    local budget, schema, output, encoder, decoder, serverBinding, clientBinding, remoteBinding, release
 
     --- Creates a small frozen local schema and a generous shared accounting scope.
     --- @return nil
@@ -37,6 +38,7 @@ describe("Message catalog", function()
     --- @return nil
     after_each(function()
         Reservation.release = release
+        if remoteBinding then remoteBinding:dispose(); remoteBinding = nil end
         if clientBinding then clientBinding:dispose(); clientBinding = nil end
         if serverBinding then serverBinding:dispose(); serverBinding = nil end
         if decoder then decoder:dispose(); decoder = nil end
@@ -193,5 +195,78 @@ describe("Message catalog", function()
         assert.has_error(function()
             CatalogReader:new({ bytes = bytes, budget = budget, maximumNodes = false })
         end, "invalid_message_catalog_nodes")
+    end)
+
+    --- Parsing and profile-bound codec compilation publish together, never partially.
+    --- @return nil
+    it("atomically reconstructs and binds a remote catalog", function()
+        local bytes = encode()
+        remoteBinding = RemoteMessageBinding:new({ bytes = bytes, budget = budget, maximumTypeId = 20,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ nil, "remote_message_binding_pending" }, { remoteBinding:get(16) })
+        local state = "pending"
+        while state == "pending" do
+            local processed
+            state, processed = remoteBinding:step(1)
+            assert.is_not_nil(state)
+            assert.equals(1, processed)
+        end
+        assert.equals("ready", state)
+        assert.same({ "ready", 0 }, { remoteBinding:step(1) })
+        assert.equals(17, remoteBinding:getId("Second"))
+        assert.equals(2, remoteBinding:getStreamId(18, 0))
+        local codec, mode, name = remoteBinding:get(17)
+        assert.is_not_nil(codec)
+        assert.equals("ordered", mode)
+        assert.equals("Second", name)
+        serverBinding = MessageBinding:new({ schema = schema, budget = budget, maximumTypeId = 20,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.equals("ready", serverBinding:step(5))
+        local payload = ByteWriter:new({ budget = budget, capacity = 8 })
+        local input = ByteReader:new({ budget = budget, maximumBytes = 8 })
+        assert.is_true(serverBinding:get(17):write(payload, 513))
+        assert.is_true(input:reset(payload:finish()))
+        assert.equals(513, codec:readExact(input))
+        input:dispose()
+        payload:dispose()
+    end)
+
+    --- A selected profile that cannot carry all messages never exposes an earlier codec.
+    --- @return nil
+    it("rejects remote catalog profiles atomically", function()
+        local bytes = encode()
+        for _, case in ipairs({
+            { 19, 8, "message_type_capacity_exceeded" },
+            { 20, 1, "message_body_profile_exceeded" },
+        }) do
+            local binding = RemoteMessageBinding:new({ bytes = bytes, budget = budget, maximumTypeId = case[1],
+                maximumUnreliableBytes = 8, maximumReliableBytes = case[2] })
+            local state, reason = "pending"
+            while state == "pending" do state, reason = binding:step(8) end
+            assert.is_nil(state)
+            assert.equals(case[3], reason)
+            assert.same({ nil, reason }, { binding:get(16) })
+            binding:dispose()
+        end
+    end)
+
+    --- A failed compiled-codec release keeps its reconstructed schema and can be retried.
+    --- @return nil
+    it("preserves remote schema ownership during failed binding cleanup", function()
+        remoteBinding = RemoteMessageBinding:new({ bytes = encode(), budget = budget, maximumTypeId = 20,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        local state = "pending"
+        while state == "pending" do state = remoteBinding:step(32) end
+        assert.equals("ready", state)
+        local lease = remoteBinding._binding._entries[1].codec._reservation
+        Reservation.release = function(owner)
+            if rawequal(owner, lease) then error("injected_release_failure") end
+            return release(owner)
+        end
+        assert.has_error(function() remoteBinding:dispose() end, "remote_message_binding_disposal_failed")
+        assert.same({ nil, "remote_message_binding_closed" }, { remoteBinding:get(16) })
+        assert.is_not_nil(remoteBinding._reader)
+        Reservation.release = release
+        remoteBinding:dispose()
     end)
 end)

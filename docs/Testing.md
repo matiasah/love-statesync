@@ -104,6 +104,10 @@ cleanup retry. It does not test binding from remote manifests.
 built-in descriptor kinds, independently bound schema interoperability, all truncated
 prefixes of a nested type, primitive-byte mutations, depth/node/capacity refusal and
 retryable ownership. It does not test a manifest parser or authentication.
+`spec/statesync/schema/MessageCatalog_spec.lua` checks independent message-schema
+reconstruction and codec interoperability, atomic remote binding, truncated inputs,
+malformed and duplicate declarations, profile refusal and cleanup retry. It does not test a full manifest,
+hash verification or connection negotiation.
 
 ## Harness
 

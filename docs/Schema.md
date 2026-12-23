@@ -203,6 +203,17 @@ descriptors, limits, truncation and trailing bytes. It does **not** authenticate
 verify a schema hash or negotiate compatibility. A higher layer must perform those gates
 before trusting the resulting schema or accepting application traffic.
 
+`statesync.schema.RemoteMessageBinding:new({ bytes = verifiedCatalog, budget = budget,
+maximumTypeId = maxTypeId, maximumUnreliableBytes = maxUnreliable,
+maximumReliableBytes = maxReliable })` composes that reader with `MessageBinding`.
+Its `step(work)` reconstructs the catalog and compiles the codecs incrementally. The
+`getId(name)`, `get(id)` and `getStreamId(id, entitySlot?)` methods expose no results
+until the complete binding succeeds. Profile and body-size failures fence the whole
+binding. The owner disposes compiled codecs before their reconstructed types; failed
+cleanup remains retryable. Reader capacity overrides are also accepted. This class
+does not verify a hash or authenticate the catalog: `verifiedCatalog` means the caller
+has already applied those required external gates.
+
 | Kind | Lifetime | Contents |
 | --- | --- | --- |
 | **Definition** (`Schema`, `Component`, `EntityClass`, `SessionStateClass`, `Attribute`, `Operation`, `Service`, `EventType`) | Authored by the game. Frozen when a server starts or a client connects. Shared and immutable afterwards. | Names, types, options, handler methods; event classes define payloads, not class handlers |
