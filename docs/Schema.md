@@ -143,6 +143,11 @@ byte ceiling or select up to `schemaDescriptorNodes=4096` nodes. `begin(bytes)`
 retains the immutable input and reserves `64 + 16 * maximumNodes + 4 * #bytes`
 items and `19 * #bytes` bytes before parsing. These are conservative logical charges,
 not measured heap bounds. Concurrent decoders must share an appropriate parent budget.
+`beginSlice(bytes, offset, length)` instead decodes exactly the one-based bounded slice
+without copying the enclosing string. It charges the same formulas using `length`, and
+the caller must independently account for the entire enclosing input until `take()`,
+`abort()` or `dispose()` releases the decoder's reference. Bytes outside the slice
+cannot complete a truncated descriptor. This is a descriptor primitive, not a manifest parser.
 
 `step(maximumWork)` advances 1–`schemaDescriptorWork=32` parser transitions and returns
 `"pending", count`, `"ready", count` or `nil, reason`. A transition may construct an

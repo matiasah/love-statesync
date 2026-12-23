@@ -75,6 +75,39 @@ describe("TypeDecoder", function()
         end
     end)
 
+    --- A slice never includes adjacent bytes or requires copying its entire parent buffer.
+    --- @return nil
+    it("rebuilds an exact bounded slice of a larger enclosing input", function()
+        local signature = T.named("Record", T.optional(T.uint16)):getSignature()
+        local enclosing = string.rep("x", 70000) .. signature .. T.bool:getSignature()
+        assert.is_true(decoder:beginSlice(enclosing, 70001, #signature))
+        local state = "pending"
+        while state == "pending" do state = decoder:step(1) end
+        assert.equals("ready", state)
+        local result, lease = decoder:take()
+        assert.equals(signature, result:getSignature())
+        assert.is_true(lease:release().ok)
+        assert.is_true(decoder:beginSlice(enclosing, 70001, #signature - 1))
+        local reason
+        state = "pending"
+        while state == "pending" do state, reason = decoder:step(1) end
+        assert.is_nil(state)
+        assert.is_string(reason)
+        assert.is_true(decoder:abort())
+    end)
+
+    --- Invalid coordinates neither reserve output nor begin parsing.
+    --- @return nil
+    it("rejects malformed descriptor slices before admission", function()
+        local bytes = T.bool:getSignature()
+        for _, slice in ipairs({ { 0, 2 }, { 1, 1 }, { 1, #bytes + 1 },
+            { #bytes + 1, 2 }, { 1.5, 2 }, { 1, 0 / 0 }, { math.huge, 2 } }) do
+            assert.same({ false, "invalid_type_descriptor" }, { decoder:beginSlice(bytes, slice[1], slice[2]) })
+            assert.equals(0, budget:getUsage("bytes"))
+            assert.same({ nil, "type_decoder_not_started" }, { decoder:step(1) })
+        end
+    end)
+
     --- A reconstructed type produces the same actual wire payload as the original.
     --- @return nil
     it("rebuilds a codec that interoperates with the original declaration", function()

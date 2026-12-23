@@ -124,21 +124,33 @@ end
 --- @return boolean started Whether decoding began.
 --- @return string? reason Closed, busy, invalid descriptor or unavailable capacity.
 function TypeDecoder:begin(bytes)
+    return self:beginSlice(bytes, 1, type(bytes) == "string" and #bytes or 0)
+end
+
+--- Starts a bounded descriptor slice without copying its enclosing immutable string.
+--- The caller must separately account for and retain the whole enclosing input.
+--- @param bytes any Enclosing immutable byte string.
+--- @param offset any One-based descriptor start.
+--- @param length any Exact descriptor byte count.
+--- @return boolean started Whether decoding began.
+--- @return string? reason Closed, busy, invalid descriptor slice or unavailable capacity.
+function TypeDecoder:beginSlice(bytes, offset, length)
     if self._state == "closed" then return false, "type_decoder_closed" end
     if self._busy or self._state ~= "idle" then return false, "type_decoder_in_use" end
-    if type(bytes) ~= "string" or #bytes < 2 or #bytes > self._maximumBytes then
+    if type(bytes) ~= "string" or not TypeDecoder._inRange(offset, 1, #bytes + 1)
+        or not TypeDecoder._inRange(length, 2, self._maximumBytes) or length > #bytes - offset + 1 then
         return false, "invalid_type_descriptor"
     end
     self._busy = true
     local called, admitted = pcall(Budget.reserve, self._budget, {
-        items = 64 + self._maximumNodes * 16 + #bytes * 4,
-        bytes = #bytes * (Limits.bootstrap():get("codecTypeDepth") + 3),
+        items = 64 + self._maximumNodes * 16 + length * 4,
+        bytes = length * (Limits.bootstrap():get("codecTypeDepth") + 3),
     })
     if not called then self._busy = false; error(admitted, 0) end
     if not admitted.ok then self._busy = false; return false, "type_descriptor_capacity_unavailable" end
     self._outputReservation = admitted.value
     self._input, self._depth, self._nodes = bytes, 1, 1
-    self._frames[1] = { first = 1, last = #bytes, phase = "start" }
+    self._frames[1] = { first = offset, last = offset + length - 1, phase = "start" }
     self._state, self._failure, self._busy = "pending", nil, false
     return true
 end
