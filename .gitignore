@@ -1,0 +1,10 @@
+.DS_Store
+Thumbs.db
+*.log
+*.love
+*.zip
+.luarocks/
+lua_modules/
+.test-results/
+coverage/
+luacov.*

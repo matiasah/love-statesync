@@ -1,0 +1,5 @@
+.git
+.luarocks
+.test-results
+__pycache__
+*.log

@@ -1,0 +1,21 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  documentation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/check_docs.py
+  runtime:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated LÖVE and LuaJIT test toolchain
+        run: docker build -t statesync-tests -f spec/integration/fixtures/toolchain/Dockerfile .
+      - name: Verify native runtime, lint and failure propagation
+        run: docker run --rm --cap-drop=ALL --security-opt=no-new-privileges -v "$PWD:/workspace:ro" statesync-tests

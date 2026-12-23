@@ -1,0 +1,448 @@
+# Schema
+
+> **Status: plan.**
+
+The schema is everything a server can say on the wire: components, entity classes, session
+state classes, services, event classes, attributes, operations, and the message types derived from them. The server compiles its
+schema into compact ids and byte formats, serializes it as a **manifest**, and sends it to
+each client during connection. The client compiles the same codecs from the manifest and
+binds names to its own classes and handlers.
+
+This is the same idea as Source's send tables and Colyseus's schema reflection: the wire
+format is data, owned by the server.
+
+## From declarations to bytes
+
+```text
+  SERVER                                              CLIENT
+
+  game declarations                                   game declarations
+  (components, classes,                               (class names, handlers,
+   attributes, operations)                             presentation hints)
+          |                                                   |
+          v                                                   |
+  +---------------+                                           |
+  |    Schema     |  mutable until frozen                     |
+  +-------+-------+                                           |
+          | freeze + compile                                  |
+          v                                                   |
+  +---------------+        Manifest bytes             +-------v-------+
+  | SchemaCompiler+--+   (bootstrap format,           |    Binder     |
+  +---------------+  |    compressed, hashed)         +-------+-------+
+                     v                                        |
+  +---------------+     ordered control stream        +-------v-------+
+  |  BoundSchema  +---------------------------------->|  BoundSchema  |
+  |  ids, codecs, |     only if the client's          |  ids, codecs, |
+  |  manifest     |     cached hash differs           |  stubs,       |
+  +---------------+                                   |  handlers     |
+                                                      +---------------+
+```
+
+## Definitions and bindings
+
+| Kind | Lifetime | Contents |
+| --- | --- | --- |
+| **Definition** (`Schema`, `Component`, `EntityClass`, `SessionStateClass`, `Attribute`, `Operation`, `Service`, `EventType`) | Authored by the game. Frozen when a server starts or a client connects. Shared and immutable afterwards. | Names, types, options, handler methods; event classes define payloads, not class handlers |
+| **Binding** (`BoundSchema`) | Created per server and per client connection. | Numeric ids, compiled codecs, change-mask layout, sender stubs, resolved handlers, the manifest and its hash |
+
+Keeping these apart means one Lua state can hold a server and a client that use the same
+class tables (a listen server), and tests can build as many independent schemas as they need.
+
+Public classes use colon constructors: `sync.Server:new(options)`, `sync.Schema:new()`,
+`sync.EntityClass:new(name)`, `sync.Component:new(name)`, `sync.Service:new(name)` and
+`sync.EventType:new(name)`, as well as `sync.SessionStateClass:new(name)`. Named definitions use the default schema unless given
+`{ schema = schema }` as their second argument. `Server` and `Client` accept a `schema`
+option. Class constructors and instance methods consistently use `:`, not `.new(...)`.
+`EntityClass` declares a game archetype; live `Entity` instances are still created through
+their world's `spawn` API, not by calling the definition constructor.
+The facade also exposes `sync.Class.define(name, base)` for defining subclasses of the
+library's role bases. Entity and service runtime bindings preserve their inherited
+contracts; see [Object model](ObjectModel.md).
+
+`Server:new({ entityClasses = definitions, worlds = configurations })` captures the complete
+entity allowlist and configured root classes at construction. Without an explicit list,
+capture the provided/default schema's currently declared entities; the omitted-worlds preset
+also installs its standard `BasicStiWorldEntity` definition. New class registration after
+server construction is rejected for that server even if the source schema is still editable
+for another server. Existing captured declarations finish validation/freeze at start.
+Interned definitions cannot be silently edited underneath a running binding.
+
+`EntityClass:extend(name, options?)` inherits one entity definition, its fields/operations/
+components and overridable methods. Inheritance is resolved before deterministic id
+assignment; duplicate/incompatible inherited declarations fail precisely. The built-in STI
+root bases and selected derived definitions participate in the same schema hash/binding
+rules, never a private dynamic class registry. Mapping keys select only constructor-registered
+definitions; a class named by downloaded STI data does not become registered by being named.
+See [World configuration](Worlds.md#construction-time-world-configuration).
+
+Entity classes may also declare named [behaviour attachments](Behaviours.md). These are
+trusted local execution metadata, not wire types or a new message/id space. Capture server
+attachments with the constructor registry and client-local presentation attachments before
+binding. The schema stores inert descriptors and does not import `world/`; world binding
+validates the runtime role base, required components, observed fields and enablement.
+Inherited attachment replacement is explicit and preserves its declared position/role.
+
+Do not serialize behaviour implementations, configuration or server-only requirements into
+the client manifest. Clients may attach local presentation logic to a known class, or keep
+a generic data view. Required client-local attachments validate against the received
+contract before `Ready`, not against hidden authority fields. Non-executing authority
+attachments from shared game declarations do not require authority implementations/state
+in a client view.
+
+Frozen attachment descriptors and semantic versions participate in the server's separate
+application/recovery compatibility digest, not a fabricated wire-schema change. Pure local
+attachment changes leave wire layout unchanged; changes to actual fields/operations still
+follow schema versioning. Cluster/recovery peers must match the application contract too;
+a schema hash alone cannot establish gameplay-method equivalence. There is no live
+composition hot swap or mixed-behaviour rolling-upgrade protocol.
+
+Cluster removal/probe/grant/recovery envelopes and snapshot manifests are versioned
+cluster protocol, not new entity ids or client-visible behaviour metadata. Bind exact
+admission/boot and ownership/recovery generations, source cuts and world barriers; reject
+unsupported fields/versions under the negotiated contract. Recovery peers additionally
+match the fixed simulation tick duration and application/content contract. Codec/version
+and stale-envelope tests precede implementation; see [Cluster recovery](ClusterRecovery.md).
+
+Named definition constructors intern by kind and name **within their schema**: a repeat
+returns the same definition without resetting its fields or configuration. This preserves
+shared class tables for server/client files; the same name in another schema is independent.
+Calling a constructor for an already-known definition after freeze is a lookup only; creating
+a new definition or modifying an existing one after freeze is an error. Repeating an
+attribute or operation declaration is still an error, not an implicit reconfiguration.
+Schema-owned declaration methods such as `schema:event(name)` are convenient builders over
+the same registry, with the same identity and freeze rules.
+
+```lua
+local schema = sync.Schema:new()
+local entityClass = sync.EntityClass:new("Example", { schema = schema })
+assert(sync.EntityClass:new("Example", { schema = schema }) == entityClass)
+```
+
+Constructors accept options for concise setup. Declaration builders such as `:attribute`,
+`:with`, and operation `:param` return their declaration for chaining. For configurable
+objects, named `setX`/`getX` pairs may be provided where useful; setters validate and apply
+the same rules as constructor options. A setter returns `self` only when its API says it is
+fluent. Getters do not advance time or mutate state. Actions that can fail or return a
+handle/result retain those return contracts; fluent chaining must not conceal errors.
+
+Schema identifiers (definition, field, operation, service, event, and stream names) are
+valid UTF-8 strings without NUL or control characters. They are case-sensitive and compare
+by their exact UTF-8 bytes; the library performs no locale-sensitive case folding or
+Unicode normalization. Canonical ordering is bytewise UTF-8 ordering. Human-facing display
+text belongs in typed data fields, not identifiers. This makes duplicate checks and hashes
+independent of host locale and avoids silently merging distinct spellings.
+
+## Message types
+
+A message type is what the request calls a "packet class": an id, a name, a delivery mode, a
+stream, and a format. Message types come from four places.
+
+| Origin | Examples | Format source |
+| --- | --- | --- |
+| Built-in control | manifest transfer, ready, baseline markers, time sync, redirect | Fixed bootstrap formats, known to both sides before any schema exists |
+| Operations | one per entity or service operation | The operation's parameter list |
+| Replication | spawn, update, despawn, baseline block | Generated per entity class from its attribute list |
+| Session state | observer-filtered create, update, remove and snapshot | Generated from the configured session-state class; see [Session state](SessionState.md) |
+| Typed events | one occurrence payload type per event class; subscription/replay controls are fixed envelopes | Ordered event attributes, independent of entity classes and net ids |
+
+Entity-associated cluster event definitions additionally declare a historical-identity
+subject field and retention/delivery contract in the manifest. Bind and negotiate that
+contract and its bounded codec before use; the ordinary live `entity` reference type is
+not interchangeable. See [Typed events](Events.md#entity-associated-events-after-despawn).
+
+## Identifier spaces
+
+Ids are assigned deterministically at schema freeze. Except for the stream mapping below,
+the compiler assigns them densely from zero in declaration order, with name order as the
+tie-breaker, so the same declarations produce the same ids and hash.
+
+| Id | Identifies | On the wire |
+| --- | --- | --- |
+| Message id | A message type | Profiled bit width; ids 0–15 are reserved for built-in control messages |
+| Class id | An entity class | Profiled bit width in spawn and baseline records |
+| Attribute slot | An attribute within a class | A bit position in the class's change mask |
+| Net id | A live entity in a zone | Profiled bit width, recycled with generation; see [Entities](Entities.md) |
+| Session-state reference | One subject's visible view for one observer | Profiled connection-local reference, never reused within that connection; see [Session state](SessionState.md) |
+| Symbol id | An interned string | `varuint` |
+| Stream id | A named ordering stream or reserved pool slot | 5–24 bits selected during connection bootstrap |
+| Zone id | A zone in a cluster; assigned when the zone joins and never reused | Stable cluster identity, separate from optional compact connection references |
+| World instance id | A distinct registered simulation world, not a map name | Stable incarnation-qualified identity; optional profiled connection reference |
+| World-switch epoch | A session's authorized active-world generation | Monotonic value on client entity state, inputs, operations, and baseline envelopes |
+
+Every compact reference space has three distinct values: the number of allocated entries,
+the largest assigned id, and the configured maximum lifetime value. Freeze validates
+schema-derived spaces against the negotiated profile; runtime allocators validate
+connection/world limits before reserving an id. No peer-provided id or count is an
+allocation size. Identifiers that are specified as non-reusable remain retired until their
+connection or cluster incarnation ends. A counter reaching its configured maximum returns
+`capacity_exhausted`; it never wraps, aliases an existing object, or silently widens the
+wire format. Net-id reuse is permitted only with a new generation, and a slot is retired
+before its generation could wrap.
+
+Operations do not have their own id space: each operation **is** a message type, so one
+profiled message type id selects both the entity class and the operation.
+
+### Named ordering streams
+
+The schema declares distinct application stream names. At freeze, reserve id 0 for control,
+sort the distinct names by their canonical UTF-8 bytes, assign ids from 1, then assign
+the fixed entity-hash pool slots after the named streams. Names are unique within the
+schema; `"entity"` is reserved for the entity-pool selector. A schema using that selector
+must reserve a nonzero pool size at freeze. Pool size and slot ids are in the manifest and
+count toward capacity. Names and pool slots retain these ids for the lifetime of that
+frozen schema, not necessarily across a schema revision.
+
+Different message types binding the same named definition use the same id and, for the same
+connection, direction and delivery mode, the same sequence. Binding different definitions
+uses distinct ids; no hash maps distinct named definitions onto a common stream. The
+`"entity"` pool is explicitly shared on hash collision and can cause head-of-line blocking.
+See [Packet layer](PacketLayer.md#ordering-streams).
+
+```lua
+-- Sketch: game schema declarations, not library game classes.
+local updates = schema:stream("actor-updates")
+firstOperation:stream(updates)
+secondOperation:stream(updates) -- shares ordering with firstOperation
+thirdOperation:stream(schema:stream("inventory"))
+```
+
+The manifest records each stream's name/id, the entity-pool mapping and every message's
+binding; all are included in `schemaHash`. Reject duplicate or reserved names, dangling
+bindings, duplicate ids, gaps inconsistent with the canonical mapping, or an out-of-range
+id. Clients validate the mapping and its required count before accepting application
+messages. Never trust a received id as an allocation size.
+
+Class definitions also identify their spatial-transform component and required semantic
+version. A name-only generic client class must bind a real entity transform for a spatial
+class; it must not substitute a no-op. The client may use only an already installed,
+registered compatible spatial implementation, never download executable code from the
+manifest. If that capability is unavailable or incompatible, fail binding explicitly.
+Classes without the component use the baseline no-op transform; they do not need to load
+`spatial/`. Validate parent references against the bound spatial capability.
+
+## Bootstrap format
+
+The manifest cannot be described by the schema it carries, so it uses a hand-written,
+versioned **bootstrap format** that never changes meaning within a bootstrap version. This is
+the "standard first packet format" from the requirements.
+
+```text
+  Manifest
+  +-- header        bootstrapVersion, schemaHash, game name, game version
+  +-- types[]       composed custom types (enum names, quantization ranges, structs)
+  +-- symbols[]     initial interned strings
+  +-- streams[]     named stream ids, plus reserved entity-pool slots
+  +-- components[]  name, attributes[], operations[]
+  +-- classes[]     id, name, components[], attributes[], operations[], options
+  +-- sessionState  optional class name and client-visible attribute definitions
+  +-- services[]    id, name, operations[]
+  +-- events[]      name, message id, attributes[], publisher, delivery, stream, replay policy
+  +-- messages[]    id, name, origin, delivery, stream, fields[]
+
+  attribute  = slot, name, type ref, audience, send policy, hints
+  operation  = name, direction, default audience, message id, limits
+  field      = name, type ref
+```
+
+- The manifest is a single block on the ordered control stream. It is fragmented by the
+  connection layer and compressed through the `Compressor` interface when one is available.
+- Its size is bounded by `Limits.maxManifestBytes`; a server whose schema exceeds the bound
+  fails at start, not at the first client.
+- The initial `maxManifestBytes` default is 256 KiB, matching the maximum manifest block.
+  Configuration must satisfy `maxManifestBytes <= maxBlockSize`; if compression or the
+  selected profile cannot carry the manifest within that bound, startup or negotiation
+  fails explicitly rather than splitting it into unbounded work.
+- `schemaHash` is a digest of the canonical uncompressed bytes. It identifies the schema for
+  caching and for the fast path below.
+- A client never trusts an announced hash. It hashes the manifest bytes it actually received
+  and rejects a manifest that does not match; the cache is keyed by that computed hash, and a
+  cached manifest is verified again when it is loaded. A server can therefore not plant a
+  manifest under another schema's identity.
+- Binding is staged and installed atomically in both modes. A failed parse, capacity check,
+  or codec compilation leaves no active partial binding. `strict` mode rejects missing
+  required handlers before installation; `lenient` mode may install explicitly reported
+  generic data views or unavailable handler stubs, but never a half-built codec/id map.
+- Only attributes that clients may receive are listed. Server-only attributes appear in the
+  cluster manifest exchanged between zones, never in the client manifest.
+
+## Negotiation
+
+The following is the default **single-session** path. A multi-session connection
+negotiates the capability and uses the separately bounded group-authentication exchange;
+its shared schema binding never combines per-session authority or visibility. See
+[Multiple sessions](MultiSession.md#protocol-and-lifecycle).
+
+```text
+   Client                                                      Server
+     |                                                            |
+     |-- hello: bootstrapVersion, cachedSchemaHash, ------------->|
+     |          resumeToken?, credentials                         |
+     |                                                            |
+     |<-- accept: sessionId, resumeToken, schemaHash, ------------|
+     |            manifestBytes (0 = cache is current),           |
+     |            tickRate, sendRate, serverTick, limits          |
+     |                                                            |
+     |   if the hashes differ:                                    |
+     |<== Manifest block (ordered, stream 0, fragmented) =========|
+     |                                                            |
+     |   Binder: build codecs, map classes, resolve handlers      |
+     |                                                            |
+     |   initial world selected by server                         |
+     |   optional: authorized assets, checks and approval         |
+     |<== Catalog, Chunks (see File transfer) ====================|
+     |                                                            |
+     |-- Ready(bindStatus, unboundCount) ------------------------>|
+     |                                                            |
+     |<== Baseline (see Replication) =============================|
+     |<-- Joined(tick) -------------------------------------------|
+```
+
+- **Cache.** The client keeps manifests by hash in memory and, through the `SchemaCache`
+  interface, on disk. A reconnect or a move to another zone with the same schema skips the
+  transfer.
+- **Wire profile.** A fixed-format packet handshake selects the complete per-connection
+  header, delivery and reference profile before manifest/control traffic. Schema-derived
+  highest ids and configured runtime maxima must fit. The same canonical schema hash and
+  ids can use different profiles on different connections; the profile is connection state,
+  not part of the schema hash. Key framed/compiled profile-dependent artifacts by schema
+  hash **and the complete canonical negotiated protocol/profile**, not just one width.
+  Validate a cached or received manifest against all selected capacities before binding.
+  Client and optional cluster endpoints negotiate independently.
+- **Version gate.** A client whose bootstrap version the server does not support is rejected
+  in the handshake with `version`, before any manifest is sent.
+
+## Binding on the client
+
+For every item in the manifest the `Binder` looks for a local counterpart by name.
+
+| Manifest item | Local counterpart | When it is missing |
+| --- | --- | --- |
+| Entity class | A class declared with the same name | A generic class is created so entities still replicate as data (`lenient`), or the connection fails (`strict`) |
+| Session state class | A local class with the same name | Bind a generic data view (`lenient`), or fail (`strict`); lack of protocol support fails either mode. |
+| Attribute | Nothing is required | Always bound; the client may add presentation hints and change hooks |
+| Operation that runs on clients | A method with the operation's name on the class or one of its components | Reported; calls are dropped and counted (`lenient`) or the connection fails (`strict`) |
+| Operation that runs on the server | Nothing | A callable stub is created; a local method with the same name is a conflict and is reported |
+| Event class | An optional local name/expected payload contract | Decode from the manifest without a class handler; zero listeners is valid. Strict mode checks only event contracts declared required by the client. |
+| Custom type without a composition | A registered type with the same name | The connection fails: the client cannot decode it |
+
+The result is a **bind report**: bound, defaulted, missing, and conflicting items. It is
+available on the client, summarized in `Ready`, logged, and exposed to telemetry. Binding
+mode defaults to `strict` in every build (R027). There is no implicit release-build
+detection. A game explicitly selects `lenient` only for development, retains the complete
+degraded bind report, and cannot bypass required protocol/custom-codec/spatial capabilities
+or privacy checks. Optional event contracts with zero listeners remain valid.
+
+A client may also load the server's declarations (for editor completion, offline play, or a
+listen server). They are then treated as expectations: if they differ from the manifest, the
+manifest wins and the difference is listed in the bind report.
+
+## Evolution and versioning
+
+Wire layout and application semantics are different compatibility dimensions (R026).
+Games declare an application compatibility revision covering handlers, behaviour
+configuration, mappings, tick rules and recovery interpretation. Cluster admission and
+restore require compatible application revisions in addition to the existing exact schema
+hash. Client-required semantic capabilities are explicit binding expectations, not an
+inference from matching field widths. Deployments pin compatible artifacts; no downloaded
+code or mixed-schema migration is introduced.
+
+Before draining old capacity, a rollout preflight compares both compatibility dimensions.
+Matching deployments may roll normally; incompatible deployments need an explicit fenced
+replacement and supported migration procedure. A Kubernetes rolling update does not supply
+that protocol (R066). See [risk resolutions](RiskResolutionPlan.md#protocol-and-schema).
+
+Phase 9b plans generic composite interpolation-frame keys and coherent sample groups for
+independently changing dependencies. Their declarations, validation, manifest and wire
+compatibility must be specified and versioned before use; they must not require the optional
+physics module. See [Physics](Physics.md#replication-prediction-and-interest).
+
+Atomic/durable operation options, result schemas, request envelopes, event attributes, and
+event delivery/retention capabilities are explicit schema/negotiation contracts. A client
+must not silently downgrade an unsupported durable request or subscribe to an incompatible
+required event. See [Events](Events.md) and [Durable operations](DurableOperations.md).
+
+Control declarations and permission revisions require explicit versioned manifest and
+wire contracts. The server declares entity-operation access modes and predictable
+attributes; clients cannot add permissions locally. Reject unsupported peers rather than
+downgrading grant checks. See [Entity control](Control.md).
+
+| Number | Changes when | Effect of a mismatch |
+| --- | --- | --- |
+| `protocolId` | Never, per game | Traffic is ignored |
+| Library protocol version | The packet layer's wire changes | Handshake `Reject(version)` |
+| Bootstrap version | The manifest layout changes | Handshake `Reject(version)` |
+| Schema hash | Any declaration changes | The client downloads the new manifest |
+
+Compatibility is decided by the protocol/bootstrap version first and by the schema bind
+report second. There is no implicit backward compatibility just because a change appears
+additive.
+
+| Change | Default compatibility rule |
+| --- | --- |
+| Add a server-only declaration or an optional field | Compatible only if the negotiated protocol understands the declaration and the client bind mode allows the resulting generic/unbound entry. |
+| Add a required client handler, required event, or required operation result | Incompatible with a client that does not declare the required contract; reject before `Ready`. |
+| Rename/remove a declaration or alter its wire type/order | Schema-breaking for clients depending on it; require a new schema hash and an explicit compatibility/migration policy. |
+| Change delivery, permissions, durability, audience, identity, or reference semantics | Protocol-contract change; version it and reject unsupported peers rather than treating it as a data-only addition. |
+| Change the manifest/bootstrap encoding or profile interpretation | Bump the relevant bootstrap and library protocol versions; no mixed interpretation is allowed. |
+
+Because formats travel with the connection, a server can add attributes, add operations,
+reorder fields, or change widths without shipping a client patch, as long as the client's
+handlers still make sense. Removing or renaming something a client depends on shows up in the
+bind report instead of as corrupted state.
+
+The complete negotiated profile and routing envelope change the earlier fixed-field layout;
+the profile and stream mapping also change bootstrap/manifest contracts. Assign new library
+protocol **and** bootstrap versions before implementation/interoperability testing. A peer
+that only understands an older layout must be explicitly version-rejected unless a
+separately specified legacy implementation exists.
+
+### Cluster schema upgrade investigation
+
+The initial cluster requires the same schema hash on every zone and rejects a mismatch.
+Client manifest negotiation does not establish compatibility between server schemas or
+allow a zone to join a mixed-version cluster. There is no rolling schema-upgrade protocol
+yet; deploy a replacement cluster under an explicit migration plan instead.
+
+After the standalone and fixed-schema cluster paths are working, investigate whether a
+bounded compatibility window can support mixed versions. A proposal must define:
+
+- Which schema, operation, event, protocol and application-behavior changes are compatible;
+  how each zone advertises and binds versions; and when incompatible joins are rejected.
+- Versioned identity, field and reference mappings for all-world replicas, baselines and
+  handoffs, including server-only state and authorization. No game server may silently
+  omit a world or expose fields outside their audience.
+- Ownership grants, fencing, durable log/receipt/outbox formats and prepared transactions
+  across versions, including recovery if an old or new manager fails mid-upgrade.
+- Capacity for simultaneous versions and catch-up, plus observable progress, abort and
+  rollback rules. A rollback must not discard committed state or reuse an old encoding
+  that cannot represent it.
+- Deterministic compatibility, partition, failover and restart tests, followed by backend
+  and deployment tests using the supported storage and control providers.
+
+Keep exact-hash rejection and existing safety contracts until such a protocol is specified,
+reviewed and tested. A compatible rolling upgrade is a research goal, not a feature or a
+promise that arbitrary schema changes can be rolled out without downtime.
+
+## Validation at freeze
+
+Freezing a schema fails with a precise error for:
+
+- duplicate class, component, service, attribute, or operation names;
+- attribute and operation names that collide with each other or with reserved entity members;
+- unknown types, arrays without a maximum, formats whose maximum size exceeds what their
+  delivery mode allows;
+- server-run operations without a handler on the server;
+- server-run entity operations without an explicit valid access mode, or incompatible
+  control/prediction declarations;
+- duplicate/reserved stream names, invalid pool size, or stream counts above configured or
+  supported limits;
+- more attributes in a class than the change mask supports.
+
+The accompanying world-binding validation additionally rejects wrong behaviour bases,
+duplicate attachment names, invalid inherited replacements, role-inaccessible requirements,
+invalid `enabledBy`/`observes` fields, mutable/executable configuration and over-cap
+descriptor/activation resources. Client-local dependency errors fail binding explicitly.
+Keep this runtime-role validation outside the schema module's dependency graph.
+
+Declaration mistakes are programmer errors and raise. Nothing received from the network can
+trigger these paths.

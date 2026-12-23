@@ -1,0 +1,140 @@
+--- Selects one immutable library-wide logging representation profile per loaded Lua-state copy.
+
+local Class = require("statesync.core.Class")
+local Limits = require("statesync.core.Limits")
+local LogFormatter = require("statesync.telemetry.logging.LogFormatter")
+local maximumNameBytes = Limits.bootstrap():get("logNameBytes")
+
+--- @class SyncLogFormatInfo
+--- @field name string Captured representation name.
+--- @field version integer Captured representation version.
+--- @field contentType string Captured printable ASCII media-type label.
+--- @field framing "line"|"record" Complete line or record-buffer framing.
+--- @field explicit boolean Whether the game supplied a non-nil format selection.
+--- @field frozen boolean Whether configuration has been irreversibly locked.
+
+--- @class SyncLibraryLogProfile
+--- @field info SyncLogFormatInfo Immutable captured metadata.
+--- @field formatter SyncLogFormatter? Borrowed custom provider; nil for built-in selections.
+
+--- @class SyncLogging
+--- @field private _current SyncLibraryLogProfile Current library-copy profile.
+--- @field private _configuring boolean Whether a custom declaration is being validated.
+--- @field private _builtins table<string, string> Fixed built-in names mapped to their content types.
+local Logging = Class.define("SyncLogging")
+Logging._configuring = false
+Logging._builtins = {
+    text = "text/plain; charset=utf-8",
+    jsonl = "application/x-ndjson",
+    logfmt = "text/plain; charset=utf-8",
+}
+
+--- Rejects ordinary mutation of captured public metadata.
+--- @param _self SyncLogFormatInfo Target snapshot, ignored.
+--- @param _key any Attempted key, ignored.
+--- @param _value any Attempted value, ignored.
+--- @return nil
+function Logging._immutable(_self, _key, _value)
+    error("logging_profile_is_immutable", 2)
+end
+
+--- Captures metadata without retaining a caller-owned descriptor.
+--- @param descriptor SyncLogFormatterDescriptor Previously validated representation metadata.
+--- @param explicit boolean Whether selection was explicit.
+--- @param frozen boolean Whether configuration is locked.
+--- @return SyncLogFormatInfo info Immutable independent snapshot.
+function Logging._snapshot(descriptor, explicit, frozen)
+    local state = {
+        name = descriptor.name, version = descriptor.version, contentType = descriptor.contentType,
+        framing = descriptor.framing, explicit = explicit, frozen = frozen,
+    }
+    return setmetatable({}, { __index = state, __newindex = Logging._immutable, __metatable = false })
+end
+
+--- Copies the built-in representation declaration without selecting or freezing a profile.
+--- @param name string Supported built-in name.
+--- @return SyncLogFormatterDescriptor descriptor Independent canonical metadata.
+function Logging._describeBuiltin(name)
+    assert(type(name) == "string" and Logging._builtins[name], "unsupported_logging_format")
+    return { name = name, version = 1, contentType = Logging._builtins[name], framing = "line" }
+end
+
+--- Validates and copies one selection without publishing partial configuration.
+--- @param options table Plain configuration containing only an optional format.
+--- @return SyncLibraryLogProfile profile Independently captured proposed profile.
+function Logging._capture(options)
+    assert(type(options) == "table" and getmetatable(options) == nil, "invalid_logging_configuration")
+    for key in next, options do assert(key == "format", "invalid_logging_configuration") end
+    local selected, formatter = options.format
+    local explicit = selected ~= nil
+    if selected == nil then selected = "text" end
+    local descriptor
+    if type(selected) == "string" then
+        descriptor = Logging._describeBuiltin(selected)
+    else
+        formatter = LogFormatter.validate(selected)
+        descriptor = formatter:describe()
+        assert(type(descriptor) == "table" and getmetatable(descriptor) == nil, "invalid_log_formatter_descriptor")
+        for key in next, descriptor do
+            assert(key == "name" or key == "version" or key == "contentType" or key == "framing",
+                "invalid_log_formatter_descriptor")
+        end
+        assert(type(descriptor.name) == "string" and #descriptor.name <= maximumNameBytes
+            and descriptor.name:match("^[A-Za-z][A-Za-z0-9_.-]*$"), "invalid_log_formatter_name")
+        assert(not Logging._builtins[descriptor.name], "reserved_log_formatter_name")
+        assert(type(descriptor.version) == "number" and descriptor.version >= 1
+            and descriptor.version <= 65535 and descriptor.version % 1 == 0, "invalid_log_formatter_version")
+        assert(type(descriptor.contentType) == "string" and #descriptor.contentType >= 1
+            and #descriptor.contentType <= 128 and not descriptor.contentType:find("[^\032-\126]"),
+            "invalid_log_formatter_content_type")
+        assert(descriptor.framing == "line" or descriptor.framing == "record", "invalid_log_formatter_framing")
+    end
+    return { info = Logging._snapshot(descriptor, explicit, false), formatter = formatter }
+end
+
+--- Rejects per-object instances of library-copy configuration.
+--- @param _self SyncLogging Class receiver, ignored.
+--- @return SyncLogging logging Never returned.
+function Logging.new(_self)
+    error("logging_is_library_configuration", 2)
+end
+
+--- Replaces the pre-freeze profile transactionally; empty options restore the default.
+--- @param options table Plain optional format selection; omission of format selects default text.
+--- @return SyncLogFormatInfo info Captured selection, without enabling output.
+function Logging:configure(options)
+    assert(self == Logging, "invalid_logging_receiver")
+    assert(not Logging._configuring, "logging_configuration_in_use")
+    assert(not Logging._current.info.frozen, "logging_configuration_locked")
+    Logging._configuring = true
+    local ok, profile = pcall(Logging._capture, options)
+    Logging._configuring = false
+    if not ok then error(profile, 0) end
+    Logging._current = profile
+    return profile.info
+end
+
+--- Reads an immutable snapshot without freezing configuration or allocating a new value.
+--- @return SyncLogFormatInfo info Current default or explicit representation metadata.
+function Logging:formatInfo()
+    assert(self == Logging, "invalid_logging_receiver")
+    return Logging._current.info
+end
+
+--- Locks the selected profile for future Telemetry construction without executing a formatter.
+--- @return SyncLogFormatInfo info Frozen captured representation contract.
+--- @return SyncLogFormatter? formatter Borrowed custom provider, absent for built-in selections.
+function Logging:_freeze()
+    assert(self == Logging, "invalid_logging_receiver")
+    assert(not Logging._configuring, "logging_configuration_in_use")
+    local profile = Logging._current
+    if not profile.info.frozen then
+        profile = { info = Logging._snapshot(profile.info, profile.info.explicit, true), formatter = profile.formatter }
+        Logging._current = profile
+    end
+    return profile.info, profile.formatter
+end
+
+Logging._current = Logging._capture({})
+
+return Logging
