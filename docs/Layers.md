@@ -6,7 +6,8 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association,
 > round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
-> acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
+> acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention
+> and unfragmented packet-admission coordination,
 > bounded fragment reassembly and sequenced filtering,
 > local message declarations and bindings,
 > bounded type-descriptor reconstruction, standalone message-catalog transfer,

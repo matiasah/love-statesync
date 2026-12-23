@@ -96,6 +96,11 @@ rollback, invalid IDs and cleanup retry. It does not test stream allocation or d
 local message bindings, packet associations, reliable send and ordered/unordered receive retention,
 acknowledgements and a round-trip sample over an in-memory datagram pair; it does not test
 authentication, handshake or a connection runtime.
+`spec/statesync/connection/PacketAdmission_spec.lua` sends a coalesced reliable and
+ordered packet over an in-memory datagram pair, verifies all-or-none admission when
+one owner is full, retries the packet, and checks participant limits and rollback
+cleanup. The fixture supplies framing manually and does not test authentication,
+fragment obligations or a connection runtime.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
 cleanup retry. It does not test a schema compiler or manifest.

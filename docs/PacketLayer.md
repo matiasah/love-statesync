@@ -1371,6 +1371,30 @@ authenticate and validate complete packets, admit all other reliable frames and 
 obligations, then commit all admissions before recording a packet ACK. This helper does
 not implement reassembly, authentication, packet ACKs or an endpoint.
 
+#### Implemented unfragmented packet admission
+
+`statesync.connection.PacketAdmission:new({ budget = budget,
+acknowledgements = ackWindow, maximumOwners = count })` coordinates the existing
+reliable-unordered and ordered receive owners for one packet. It reserves `count + 1`
+metadata items, with 1–256 owners per packet. It borrows the ACK window and each
+participating receiver exclusively until the transaction ends.
+
+`begin(sequence)` classifies the packet without recording an ACK; a duplicate opens no
+transaction. After authenticating the packet, the caller validates its complete framing
+and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame.
+Repeated use of an owner consumes only one participant slot. Any refusal fences the
+packet until `abort()` rolls back every staged owner; failed rollback must be retried.
+After all other packet obligations have also been admitted, `commit()` publishes the
+staged owners and records the ACK. A changed borrowed owner or ACK window, or an
+invariant failure during publication, requires terminal connection failure;
+`abort()` releases any still-staged owners, but already committed owners must be
+failed and cleaned up separately. `dispose()` requires no pending transaction.
+
+This coordinator does **not** authenticate packets, parse frames, handle sequenced
+traffic or reassembly, pre-admit completed fragment output, or provide an endpoint.
+The eventual connection must ensure those other obligations succeed before calling
+`commit()`; using it alone does not make fragment ACKs safe.
+
 #### Implemented unreliable-sequenced filtering
 
 `statesync.connection.SequencedWindow:new({ budget = budget, maximumSequence = maximum })`

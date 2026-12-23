@@ -147,7 +147,8 @@ and offer-bound numeric selection validation,
 packet-outcome and message associations,
 round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side
-acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
+acknowledgement-window, reliable sender/block retention, transactional reliable-message receive
+and unfragmented packet-admission coordination,
 bounded fragment reassembly and sequenced-filter primitives,
 local message declarations, freeze, per-owner bindings, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
