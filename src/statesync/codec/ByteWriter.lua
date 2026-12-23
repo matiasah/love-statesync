@@ -376,6 +376,24 @@ function ByteWriter:writeBytes(bytes)
     return true
 end
 
+--- Copies a validated byte slice without constructing an intermediate substring.
+--- @param bytes any Candidate raw string, without text/UTF-8 interpretation.
+--- @param offset any One-based slice start, through one past the input.
+--- @param length any Nonnegative byte count contained within the input.
+--- @return boolean accepted Whether the complete slice was written.
+--- @return string? reason First sticky semantic, lifetime or capacity failure.
+function ByteWriter:writeBytesSlice(bytes, offset, length)
+    if not self:_active() then return false, self._error end
+    if type(bytes) ~= "string" then return self:_fail("invalid_bytes") end
+    if type(offset) ~= "number" or offset < 1 or offset > #bytes + 1 or offset % 1 ~= 0
+        or type(length) ~= "number" or length < 0 or length > #bytes - offset + 1 or length % 1 ~= 0 then
+        return self:_fail("invalid_byte_slice")
+    end
+    if not self:_align(length) then return false, self._error end
+    for index = offset, offset + length - 1 do self:_put(bytes:byte(index)) end
+    return true
+end
+
 --- Admits and appends a complete length-prefixed field without intermediate strings.
 --- @param bytes any Candidate content, never coerced or repaired.
 --- @param width integer Length prefix width, one, two or four bytes.

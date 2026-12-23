@@ -1,8 +1,10 @@
 # Packet layer
 
-> **Status: L1 datagram transports, bounded network conditioning and fixed routing-prefix
-> helper implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
-> datagrams. Bootstrap bodies, negotiation, packet framing, delivery and connected message
+> **Status: L1 datagram transports, bounded network conditioning, routing-prefix,
+> connected-header, message/fragment headers, packet-outcome and message-association, round-trip estimator,
+> adaptive send-budget, reliable send/block retention,
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> datagrams. Bootstrap bodies, negotiation, complete packet framing, delivery and connected message
 > handling do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
 
@@ -618,8 +620,8 @@ slices, binary-token golden bytes and unchanged output on complete-prefix reject
 Actual prefix construction plus inspection has a fixed 10,000-cycle/4 KiB isolated warmed
 Lua-heap fixture on both byte backends. Cold owners, final output strings, token extraction,
 native/RSS, connection lookup, authentication and whole-frame JIT churn remain separate.
-No endpoint uses the helper yet. The following connected header and frame specifications
-remain planned rather than implications of prefix classification.
+No endpoint uses the helper yet. Connected and message header encoding are available
+separately as described below; complete message frames and connection handling remain planned.
 
 The connected header is generated from a canonical profile, in this order:
 
@@ -635,6 +637,36 @@ admitted for acknowledgement; bitmap bit n acknowledges `ack - 1 - n`. A require
 selected protocol version and feature set. `tag` length and algorithm come from the selected
 sealer, not an arbitrary width; the sealer authenticates the envelope, token, header and
 payload as associated/protected data when authenticated mode is selected.
+
+### Implemented connected-header API
+
+`statesync.connection.PacketHeader:new({ budget = budget, kindBits = K, flagBits = F,
+packetBits = P, ackBits = A, ackValidBit = bit })` creates a bounded codec for one
+caller-selected profile. The acknowledgement flag position is zero-based and must be
+selected by the protocol version; this codec does not assign flag meanings or negotiate
+a profile. It reserves `1 + 2 * ceil(A / 8)` budget `items` for the owner and two
+bitmap buffers, owns a diagnostic logger, and borrows the budget and parent logger.
+
+`header:write(writer, kind, flags, sequence, ackWindow)` appends a complete header to a
+byte-aligned `ByteWriter`. The acknowledgement window must have exactly the selected
+width. The caller supplies other flags with the acknowledgement-valid bit clear; the
+codec sets it from the window. It validates all inputs and the complete output capacity
+before writing. `header:read(reader)` returns
+`true, kind, flags, sequence, ackValid, ack`, or `false, reason` with the reader's sticky
+failure and its cursor restored. `getAckByte(index)` reads a zero-based bitmap byte
+after a successful parse; failed parses invalidate the previously decoded bitmap.
+`header:getAck()` reads the last valid header's acknowledgement, and `getAckWidth()`
+reads the configured bitmap width.
+Padding must be zero, an absent acknowledgement must have zero sequence and bitmap,
+and set bits cannot refer to negative packet sequences. `dispose()` fences the codec
+and releases its owned resources; failed cleanup is retryable.
+
+This helper neither authenticates a header nor decides whether its kind, other flags,
+acknowledged packets, or source are authorized. Do not act on its decoded values until
+the selected packet-protection and connection checks succeed. The helper does not frame
+messages, generate a routing token, establish a connection, or provide replay protection.
+
+### Message frames
 
 A data message frame uses a profiled type id, padded to a byte boundary, then its profiled
 delivery fields and body:
@@ -655,6 +687,48 @@ reassembly. Delivery mode is a type property, not an extra per-frame flag. A com
 format is self-delimiting; see [Codec](Codec.md). Control message formats are known before
 manifest binding. All padding bits must be zero. No per-packet profile descriptor is needed:
 one validated immutable profile governs both directions until disconnect.
+
+#### Implemented message-header API
+
+`statesync.connection.MessageHeader:new(options)` borrows an `items` budget, reserves one
+item and owns a diagnostic handle. Options contain explicit pairs of width and semantic
+maximum: `typeBits`/`typeMaximum`, `streamBits`/`streamMaximum`,
+`sequencedBits`/`sequencedMaximum`, `reliableBits`/`reliableMaximum`, and
+`orderedBits`/`orderedMaximum`. Width ranges match the profile table below; every maximum
+must fit its field. These supplied values are not negotiation or schema validation.
+
+| Method | Contract |
+| --- | --- |
+| `write(writer, mode, typeId, stream, id)` | Append the type and delivery fields with separate zero padding, after validating all fields and whole-header capacity. Stream is required only for sequenced/ordered; ID is absent only for unreliable. |
+| `readType(reader)` | Parse the byte-aligned type and its padding, rejecting values above the selected maximum. Failure restores the type-phase cursor and leaves the reader error sticky. |
+| `readDelivery(reader, mode)` | After resolving the type's mode from the bound schema, parse its delivery fields and padding. Failure restores the delivery-phase cursor, not the previously consumed type field. |
+| `dispose()` | Fence the helper and release its owned logger and item; failed retirement can be retried. |
+
+Supported `mode` values are `"unreliable"`, `"sequenced"`, `"reliable"` and `"ordered"`.
+The helper does not resolve message types or modes, validate the body or a whole packet,
+encode fragment envelopes, authenticate input, or implement delivery. The caller must
+authenticate and authorize the packet, resolve the type against the active binding, and
+reject the whole packet on any failed phase before admitting messages or acknowledging it.
+
+#### Implemented fragment identity fields
+
+`statesync.connection.FragmentHeader:new({ budget = budget, blockBits = B,
+blockMaximum = maximumBlock, indexBits = I, indexMaximum = maximumIndex,
+countBits = C, countMaximum = maximumCount })` owns one budget item and a logger.
+`B` is 8–48 bits; `I` and `C` are 1–32 bits. Explicit semantic maxima must fit
+their widths, and the count maximum must be positive.
+
+`write(writer, block, index, count)` writes the three fields least-significant-bit first
+and pads them together to a byte boundary. It preflights the complete extent and requires
+`0 <= index < count`. `read(reader)` returns `true, block, index, count`, rejecting
+truncation, invalid ranges, zero count and nonzero padding while restoring the phase
+cursor on failure. `dispose()` retires the codec with retryable cleanup.
+
+These are only the profiled block/index/count fields following a separately resolved
+fragment type. The caller must enforce the negotiated fragment-count and block-size
+limits and validate the versioned parent-message identity, geometry, payload, packet
+authentication and all other packet frames. This codec does not define or parse the
+complete fragment envelope, negotiate a profile, or establish a connection.
 
 The default one-session profile preserves this framing. Explicitly negotiated
 multi-session framing uses a versioned session-qualified envelope or bound stream for
@@ -946,6 +1020,38 @@ version change; negotiation cannot make an old implementation understand an unkn
 Authenticated connections bind the transcript and a fresh connection epoch/key; checksum
 mode cannot guarantee rejection of replayed traffic across token reuse.
 
+### Implemented receive acknowledgement window
+
+`statesync.connection.AckWindow` is a standalone bounded packet-identity primitive, not
+an endpoint or reliable delivery implementation. Construct it with
+`AckWindow:new({ budget = budget, width = bits, maximum = maximumSequence })` and
+optionally `logger`. The bitmap width is an integer from 8 through 128, including
+non-byte-aligned widths; `maximum` is a non-wrapping integer through 2^48-1. It reserves
+`width + 2` budget `items` for the owner and fixed identity slots and owns a dedicated
+logger. It borrows the budget and parent logger.
+
+| Method | Contract |
+| --- | --- |
+| `classify(sequence)` | Classify a sequence as new, duplicate, stale or invalid without changing the acknowledgement state. |
+| `record(sequence)` | Returns `true, "new"` or `true, "duplicate"` for a valid sequence inside the current horizon. Returns `false, reason` for an invalid, stale or closed window; refusal does not mutate it. |
+| `getAck()` | Returns `valid, highest`, with `false, 0` before any admission, or `nil, "ack_window_closed"` after retirement begins. |
+| `getWidth()` | Returns the configured bitmap width, or `nil, "ack_window_closed"` after retirement begins. |
+| `getByte(index)` | Returns one zero-based, least-significant-bit-first bitmap byte, with unused high bits zero; invalid indices or a retired window return `nil, reason`. |
+| `dispose()` | Fences the window, releases its logger and slots, then releases accounting; failed cleanup raises and can be retried. |
+
+After packet authentication, the caller classifies its sequence before processing frames
+and suppresses duplicate or stale packet delivery. For a new packet, it must validate
+the packet and retain **all** its new reliable contents before calling `record`. Serialize
+classification, staging, commit and recording without another packet changing the window.
+No verification, retention, packet parsing, sender ACK processing,
+retransmission or connection is implemented by this primitive. Sequences older than the
+highest admitted value minus the bitmap width return `packet_out_of_window`; the caller
+must not deliver them as new unreliable traffic. The highest value itself and each bit
+only report admission, not handler execution or durable commit. Once a bit leaves the
+window it cannot be recovered. The owner must negotiate an appropriate horizon and handle
+packet sequence exhaustion without wraparound. `AckWindow_spec.lua` checks exact bits,
+gaps, duplicates, stale refusals, bounded admission and repeated circular reuse.
+
 ### Reliability algorithm
 
 Reliability is per message, not per packet (the approach of yojimbo and Gaffer on Games):
@@ -1010,7 +1116,228 @@ For every sent packet, the connection eventually reports exactly one of `onAcked
 `onLost(seq)` to the layer above. Replication uses this to resend only state that is still
 current, instead of resending stale bytes; see [Replication](Replication.md).
 
+#### Implemented sender packet tracker
+
+`statesync.connection.PacketTracker:new({ budget = budget, capacity = count,
+maximumSequence = maximum })` tracks up to 1,024 sent packets and unconsumed outcomes
+in fixed storage, borrowing an `items` budget and reserving `4 * count + 1` items.
+It owns a dedicated logger and borrows the parent logger. `maximumSequence` is an
+exact nonnegative value at most 2^48-1. The tracker neither retains messages nor sends
+datagrams, and its accounting covers metadata, not message payloads.
+
+| Method | Contract |
+| --- | --- |
+| `begin(sequence, sentAt)` | Reserve an outcome slot **before** a transport send; return the slot or `nil, reason`. Sequences must increase and never wrap. The finite nondecreasing time is a caller-supplied monotonic observation. |
+| `commit(slot, sequence)` | After complete local transport acceptance, mark that exact pending attempt outstanding. |
+| `cancel(slot, sequence)` | After a failed local send, release the pending slot but never reuse its sequence. Stale slot/sequence pairs are rejected. |
+| `acknowledge(header)` | Apply the most recently parsed header's acknowledgement and return the number of newly acknowledged outstanding packets. An ACK beyond the greatest transport-accepted sequence fails without changing outcomes. A caller must first authenticate and authorize the packet. |
+| `markLost(sequence)` | Resolve one outstanding packet as lost according to the caller's independent loss policy. Pending, absent and already-resolved packets are explicitly rejected. |
+| `poll()` | Consume exactly one acknowledged or lost packet outcome with its original sequence and send time, or return an explicit empty/closed reason. A resolved packet retains its slot until consumed. |
+| `getCounts()` / `dispose()` | Inspect retained slots or retire an empty tracker. Disposal refuses pending packets, outstanding sends and unconsumed outcomes; cleanup failure is retryable. |
+
+Duplicate and late ACKs cannot create a second outcome. A packet marked lost remains
+lost even if a late ACK arrives; its logical messages remain the separate reliability
+owner's responsibility. The tracker does not calculate loss, retransmit, verify packet
+authentication, process ACK hold times, or claim application handling or commit. Slots
+are pre-reserved before I/O, so a full tracker refuses a new send rather than losing its
+notification after transport admission.
+Only one send attempt may be pending at a time; further reservations and ACK processing
+return `packet_send_pending` until it is committed or canceled, preventing an ACK from
+passing a transport-accepted packet before the caller records it.
+
+#### Implemented packet-to-message associations
+
+`statesync.connection.PacketReferences:new({ budget = budget, capacity = packets,
+referencesPerPacket = count, maximumSequence = maximum })` preallocates associations for
+up to 1,024 packets, with 1–32 references each. It reserves
+`1 + packets * (11 + 3 * count)` budget items, borrows the budget and owns a logger.
+An association contains a connection-local ID-space identity, a message ID and an
+optional zero-based fragment index. The
+connection must never reuse an identity within the epoch and must keep its identity-to-sender
+mapping valid until all references to it have been consumed.
+
+| Method | Contract |
+| --- | --- |
+| `begin(sequence)` / `add(owner, message, fragment?)` | Reserve a packet slot before submission, then capture each complete message or fragment identity. An omitted index denotes an unfragmented message. Invalid, duplicate or excessive references reject the whole transaction until cancellation. |
+| `commit(sequence)` / `cancel(sequence)` | Commit only after transport accepts the entire datagram, or cancel a failed local attempt. A canceled sequence is not reused. |
+| `resolve(sequence, outcome)` | Feed exactly one `PacketTracker` outcome (`"acked"` or `"lost"`) after authenticating the ACK or applying the connection's loss policy. A packet without references retires immediately. |
+| `poll()` | Transfer one resolved packet reference as `outcome, sequence, owner, message, fragment`; the index is nil for a complete message. Records remain charged until every reference is consumed. The caller must retain and retry any reference whose downstream processing cannot complete. |
+| `getCounts()` / `dispose()` | Inspect retained packet records or retire only after every transaction, packet and outcome is consumed. Failed cleanup is retryable. |
+
+Packet submission, tracker commitment, sender-attempt commitment and association
+commitment must be coordinated without yielding. All required capacity must be admitted
+before transport submission; after acceptance, none may be canceled as if no datagram
+was sent. Outstanding references can include multiple attempts for the same message:
+an ACK of any one accepted carrying packet retires the message, while later ACKs are
+duplicates and losses alone do not retire it. The caller applies each polled outcome to
+the matching sender and separately owns connection failure and send handles. A fragment
+outcome applies only to its index; the separate block owner described below retains the
+parent until all fragment indices are acknowledged. This helper does not connect the
+two owners automatically or establish packet authentication.
+
+#### Implemented reliable sender retention
+
+`statesync.connection.ReliableSender:new({ budget = budget, capacity = count,
+maximumBytes = bytes, maximumSequence = maximum, maximumRetries = retries })` owns one
+non-wrapping reliable-unordered ID space or one ordered-stream ID space. Counts and retry
+limits are bounded at 256, retained bytes at 262,144, and IDs at 2^48-1. The owner
+reserves `6 * count + 1` metadata items and separately admits one item and the actual
+payload bytes per message. It borrows the budget and owns a diagnostic handle.
+
+| Method | Contract |
+| --- | --- |
+| `enqueue(payload, now, deadline)` | Reserve complete immutable unfragmented bytes and assign a contiguous ID only after successful admission. The absolute deadline must be later than `now`. A missing earlier acknowledgement holds the horizon even when later IDs are acknowledged. |
+| `prepare(id, now, timeout)` | Reserve one due send attempt and borrow its payload. The positive timeout must advance the finite clock. The caller must pre-admit a separate packet-to-message association before transport submission. |
+| `commit(id)` / `cancel(id)` | Commit only after the entire datagram is accepted, or cancel a failed local submission without consuming a retry. The caller must resolve this pending attempt promptly without yielding; acknowledgement and timeout processing are fenced while it is pending. |
+| `acknowledge(id)` | After authenticating an ACK and resolving an accepted carrying packet, retire its sent message. Duplicate acknowledgements are harmless; an unsent message cannot be acknowledged. Failed payload release retains ownership for retry. |
+| `checkTimeout(now)` | Scan at most `capacity` slots using a finite nondecreasing clock. An absolute deadline or elapsed final-attempt timeout fences the sender with `delivery_timeout`; it never silently discards a message. The connection must drive this for every live sender and fail the whole connection on that result. |
+| `getStatus()` | Inspect the oldest retained ID, next unissued ID, retained count and bytes without progressing time. |
+| `getAttempts(id)` | Inspect the number of accepted sends for a retained message; cancellation does not increment it. |
+| `fail()` / `dispose()` | Terminal failure releases retained bytes with retryable cleanup; normal disposal refuses live messages. The connection owns send handles and must report unknown delivery outcomes before retiring them. |
+
+`maximumRetries` counts retransmissions after the initial accepted attempt. The caller
+chooses deadlines and an RTO derived from the connection's estimator, resolves pending
+attempts before processing ACKs or timers, and supplies packet associations and fair
+scheduling. It must not pass an ID to `acknowledge` merely because an unrelated packet was
+acknowledged. The separate association helper above can retain those identities; this sender
+does not itself implement associations, fragmentation, send handles,
+authentication, an endpoint, or connection-wide failure propagation.
+
+#### Implemented ordered receive window
+
+`statesync.connection.OrderedWindow:new({ budget = budget, capacity = count,
+maximumBytes = bytes, maximumSequence = maximum })` owns a bounded window beginning at
+message ID zero. It reserves `7 * count + 1` metadata `items` for at most 256 slots and
+borrows an `items`/`bytes` budget. Each staged payload reserves one additional item and
+its actual byte length; aggregate retained bytes are limited by `maximumBytes`, at most
+262,144. The caller must bound and validate the complete packet, authenticate and authorize
+its sender, and supply complete immutable payload strings before admitting frames.
+
+| Method | Contract |
+| --- | --- |
+| `beginPacket()` | Open one packet transaction; no consumer can pop during staging. |
+| `stage(id, payload)` | Retain a frame, or report a duplicate; IDs outside the fixed horizon, conflicting retained duplicates, invalid input and insufficient capacity reject the transaction until it is aborted. |
+| `commitPacket()` | Publish the complete staged set only after every packet frame has been validated and admitted. |
+| `abortPacket()` | Roll back a rejected packet. Failed reservation release fences staging and must be retried before use. |
+| `pop()` | Transfer the next in-order ID, payload and payload reservation to an already-admitted consumer. The consumer must retain and eventually release that reservation. A gap does not advance the stream. |
+| `getStatus()` | Return the next ID, committed count, retained byte count and staged count. |
+| `fail()` / `dispose()` | After terminal connection failure, fence the window and explicitly release retained payloads, with retry on failure; ordinary disposal refuses to discard them. |
+
+IDs do not wrap. IDs below the delivered horizon but no more than `capacity` behind it
+are treated as duplicates without retaining old payloads for comparison; older IDs
+reject the packet as outside the replay horizon. The future connection must abort on any failed
+frame, acknowledge only after all reliable frames and any reassembly/output obligations
+have been admitted, and supply a separately bounded ready consumer before `pop()`.
+This window alone does not provide fragmentation, retransmission, ACK generation,
+authentication, an endpoint or a reliable-delivery implementation.
+
+#### Implemented reliable-unordered receive retention
+
+`statesync.connection.ReliableReceiver:new({ budget = budget, capacity = count,
+maximumBytes = bytes, maximumSequence = maximum })` tracks one reliable-unordered ID
+space beginning at zero. It reserves `8 * count + 1` metadata items for at most 256
+identities and delivery slots, and borrows an `items`/`bytes` budget. Each staged payload
+reserves one additional item and its actual byte length, up to 262,144 aggregate bytes.
+
+| Method | Contract |
+| --- | --- |
+| `beginPacket()` / `stage(id, payload)` | Open a transaction and retain a complete immutable frame, or recognize an already accepted ID. A bad frame, conflicting staged duplicate or exhausted horizon, delivery queue, bytes or budget rejects the transaction until aborted. |
+| `commitPacket()` | Publish the whole staged set and advance the deduplication floor across contiguous accepted IDs. Acceptance does not wait for missing IDs; delivery follows packet/frame admission order rather than ID order. |
+| `abortPacket()` | Roll back staged payloads without changing accepted IDs. Failed releases retain ownership and fence the transaction for retry. |
+| `pop()` | Transfer a queued ID, payload and reservation to an already-admitted consumer. The receiver remembers accepted IDs independently of whether payloads have been popped. |
+| `getStatus()` | Read the deduplication floor, committed delivery count, retained bytes and staged count. |
+| `fail()` / `dispose()` | Release retained payloads only after terminal connection failure; ordinary disposal refuses live messages. Failed cleanup remains retryable. |
+
+IDs below the floor but no more than `capacity` behind it, or still recorded above it,
+are duplicates; older IDs reject the packet as outside the replay horizon. Previous payload
+bytes are not retained merely to compare later retransmissions. The fixed delivery queue is
+independently bounded even when the deduplication floor advances. The connection must
+authenticate and validate complete packets, admit all other reliable frames and output
+obligations, then commit all admissions before recording a packet ACK. This helper does
+not implement reassembly, authentication, packet ACKs or an endpoint.
+
+#### Implemented unreliable-sequenced filtering
+
+`statesync.connection.SequencedWindow:new({ budget = budget, maximumSequence = maximum })`
+tracks one stream's non-wrapping sequenced IDs, reserving one budget item and owning its
+diagnostic handle. `beginPacket()` starts a transaction; `stage(sequence)` returns
+`true, "new"` only for an ID higher than the highest already committed or staged, and
+`true, "stale"` for an older or duplicate ID. An invalid ID rejects the transaction.
+`commitPacket()` publishes the staged high-water mark, `abortPacket()` discards it,
+and `getHighest()` reads the committed mark. `dispose()` refuses an open transaction
+and supports cleanup retry.
+
+The caller supplies separately bounded payload/output admission, authenticates the
+packet, and aborts this transaction if any required packet admission fails. Only expose
+new frames after the packet's other obligations have committed. Stale frames are not
+delivered. This filter does not allocate streams, retain payloads, send messages, or
+provide an endpoint.
+
 ## Fragmentation
+
+### Implemented reliable block send retention
+
+`statesync.connection.ReliableBlock:new({ budget = budget, payload = bytes,
+fragmentBytes = size, maximumFragments = count, maximumRetries = retries,
+now = now, deadline = deadline })` retains one nonempty parent message and its fixed
+fragment state. It admits `1 + 3 * fragmentCount` items and the parent's actual bytes.
+The block is at most 262,144 bytes, the configured fragment limit at most 1,024 and
+the retry limit at most 256. The caller chooses and separately owns the parent message ID
+and non-reused block ID; construction does not allocate or negotiate either identity.
+
+| Method | Contract |
+| --- | --- |
+| `prepare(index, now, timeout)` | Reserve one due fragment attempt and borrow the complete parent string plus a one-based offset and length; no fragment string is created. The caller must pre-admit the matching packet association and any output/slice storage. Only one attempt can be pending. |
+| `commit(index)` / `cancel(index)` | Commit after complete datagram acceptance, or cancel a failed local submission without spending a retry. Each fragment's first accepted attempt is initial transmission; subsequent attempts consume the shared parent retry budget. |
+| `acknowledge(index)` | Mark only a previously sent fragment acknowledged. Duplicates are harmless; `true, "complete"` occurs only once every distinct fragment is acknowledged. |
+| `checkTimeout(now)` | Use a finite nondecreasing clock and inspect at most `fragmentCount` records. The deadline, or a due unacknowledged retry after the parent retry budget is spent, fences the whole block with `delivery_timeout`. |
+| `getStatus()` | Read the remaining fragment count, total count and consumed retries without advancing time. |
+| `getAttempts(index)` | Inspect accepted sends of one fragment for per-fragment retry backoff. |
+| `fail()` / `dispose()` | Fence after terminal connection failure; disposal refuses an incomplete live parent and releases ownership only after complete acknowledgement or explicit failure. Failed cleanup is retryable. |
+
+The connection must reserve packet associations before sending, associate each outcome
+with its exact parent and fragment index, and fail the whole connection with unknown send
+outcomes on a block timeout. It must coordinate this block's message ID with the same
+ordered or reliable-unordered sequence space used by unfragmented messages. This block
+is a retention primitive, not an integrated send queue, fragment wire envelope,
+packet scheduler or endpoint. The caller must promptly commit or cancel a
+prepared attempt without yielding, because timeout and acknowledgement processing are
+fenced while a local send is pending.
+An admitted `ByteWriter:writeBytesSlice(payload, offset, length)` can copy the borrowed
+fragment into packet storage without making a temporary substring.
+
+### Implemented single-block fragment reassembly
+
+`statesync.connection.FragmentReceiver:new({ budget = budget, totalBytes = bytes,
+fragmentBytes = size, maximumFragments = count, now = now, deadline = deadline })`
+retains one block whose fragment offsets and expected lengths are fixed at admission.
+The parent is 1–262,144 bytes and the negotiated fragment limit is at most 1,024.
+Construction reserves `1 + 6 * fragmentCount` metadata items, but no payload bytes.
+Each new fragment reserves one item and its actual received bytes.
+At full 1,024-fragment capacity, one block needs at least 1,026 simultaneous reservation
+slots for its metadata, fragments and completed output, in addition to the host's other
+owners. The default per-budget reservation limit is 1,024, so the caller must explicitly
+raise `maximumReservations` and provide sufficient parent-budget capacity.
+
+| Method | Contract |
+| --- | --- |
+| `beginPacket()` / `stage(index, payload)` | Stage any number of fragments atomically. Duplicate bytes are recognized; inconsistent duplicates, index/length errors or capacity failure reject the transaction. |
+| `prepareCompletion()` | Once all fragments are retained or staged, reserve one output item and `totalBytes` before assembling the complete parent. The caller must also pre-admit a separate complete-message queue slot. |
+| `commitPacket()` | Publish the staged set. A packet containing the final new fragment cannot commit until complete output has been reserved and assembled. |
+| `abortPacket()` | Retire staged fragments and any uncommitted assembled output, preserving previously acknowledged fragments; cleanup failure is retryable. |
+| `take()` | After completion, release redundant fragment reservations and transfer the parent bytes and their output reservation. Cleanup failure fences further packet staging and must be retried. |
+| `checkTimeout(now)` | Fence an incomplete block at its finite nondecreasing deadline without evicting retained bytes. The connection must fail before terminal cleanup. |
+| `getStatus()` / `fail()` / `dispose()` | Inspect progress, retire after terminal connection failure, or dispose only after all owned fragments and output have transferred or retired. |
+
+`prepareCompletion()` performs one synchronous concatenation of at most 1,024 fragments
+and 262,144 bytes; it is bounded but not incrementally sliced. The caller must budget that
+whole operation before invoking it. During assembly both fragment bytes and the complete
+output are charged, so completion can backpressure even after all fragments arrive.
+The connection must authenticate and validate each block description and identity, retain
+all other reliable packet contents, pre-admit the output queue, and commit all packet
+obligations before acknowledging the packet. It must keep completed-parent deduplication
+state after `take()`, so delayed fragments cannot dispatch twice. This is one block owner,
+not an aggregate reassembly manager, wire envelope, connection or automatic scheduler.
 
 - **MTU.** The default maximum datagram is 1200 bytes, which fits inside the IPv6 minimum MTU
   with headers. It is configurable. If large packets keep being lost while small ones are
@@ -1046,6 +1373,35 @@ current, instead of resending stale bytes; see [Replication](Replication.md).
 | Local stalls | Drain sockets before judging ordinary connection deadlines and compensate those deadlines locally. The remote peer may still time out; ownership leases/progress evidence are never extended. Cluster application dispatch remains behind grant revalidation; see [Resilience](Resilience.md#stall-tolerance). |
 | Explicit ping | A timestamped ping/pong pair on the control stream feeds clock synchronization in the session layer. |
 
+### Implemented round-trip estimator
+
+`statesync.connection.RttEstimator:new({ budget = budget, minimumTimeout = minimum,
+maximumTimeout = maximum, initialTimeout = initial })` creates a fixed-size estimator
+with explicit finite timeout bounds, an owned logger and one reserved budget `item`.
+It borrows its budget and optional parent logger.
+
+`observe(sentAt, ackAt, hold?)` applies an explicit monotonic send/ack observation after
+subtracting the nonnegative receiver hold (default zero). The hold cannot exceed elapsed
+time; invalid, nonfinite or regressing observations return `false, "invalid_rtt_sample"`
+without changing the estimate. The first sample sets `SRTT = sample` and
+`RTTVAR = sample / 2`; later samples use RFC 6298's 1/8 and 1/4 smoothing factors.
+`get()` returns smoothed RTT, variation and `SRTT + 4 * RTTVAR` clamped to the supplied
+timeout bounds; before the first sample RTT and variation are nil and the timeout is the
+configured initial value. Neither method samples a clock. `dispose()` fences use and
+retires owned resources with explicit retryable failure.
+
+`getBackoff(attempts)` doubles the current measured timeout once per previously accepted
+attempt, saturating at the configured maximum timeout. The argument is a whole number from
+zero through 256; zero is the initial send. `ReliableSender:getAttempts(id)` and
+`ReliableBlock:getAttempts(index)` supply the per-message or per-fragment count before
+`prepare`; canceled local sends do not spend a retry. The caller must pass the resulting
+delay into `prepare`, retain the independently configured delivery deadline, and handle
+any timeout failure. An acknowledged message's next independent message starts at zero.
+
+Only newly acknowledged packets should produce a sample, and the connection must validate
+the packet and any receiver-provided hold before calling the estimator. This helper does
+not identify ACKs, automatically schedule retries, implement stall compensation or provide security.
+
 ## Congestion and bandwidth
 
 - Each connection has a **send budget** in bytes per second, enforced by a token bucket. The
@@ -1057,6 +1413,36 @@ current, instead of resending stale bytes; see [Replication](Replication.md).
 - Receive-side protection: after socket read, bound global packets, bytes and work; perform
   minimal fixed-header checks, then bounded source-prefix and admission checks. Forged
   sources cannot create unbounded limiter entries.
+
+### Implemented adaptive send-budget primitive
+
+`statesync.connection.Congestion:new({ budget = budget, minimumRate = floor,
+maximumRate = ceiling, initialRate = rate, recoveryStep = step, burst = bytes,
+feedbackInterval = seconds, now = now })` owns one budget item and a logger.
+Rates, step and burst are positive integers no greater than 2^48−1; the initial
+rate lies within the floor and ceiling. The feedback interval is positive and all
+time values are finite and bounded by the bootstrap clock horizon.
+
+The controller starts with a full burst. `update(now)` refills cached credit at
+the current rate using a caller-supplied nondecreasing observation. `get()`
+returns cached whole-byte availability and the current rate without reading a
+clock. `begin(bytes)` reserves the complete datagram cost from cached credit;
+`commit()` consumes it after submission or an uncertain submission and
+`cancel()` refunds it only when submission definitely did not occur. Exactly one
+send may be pending. Updates, feedback and disposal refuse during that attempt.
+
+`feedback(now, lost, rtt?)` accepts at most one observation per configured
+interval. It first refills at the old rate. Loss or an RTT greater than 1.5 times
+the lowest accepted RTT halves the rate down to the floor. Otherwise a supplied
+RTT increases the rate by one recovery step up to the ceiling. With neither loss
+nor an RTT sample the rate remains unchanged; absence of evidence is not a clean
+link. Feedback is an aggregate decision supplied by the caller, not a per-packet
+callback. The caller must validate authentication, loss and RTT samples, choose
+an appropriate feedback interval, and budget all actual datagram bytes.
+Clock failure and regression must be handled by the enclosing connection; this
+primitive does not own a clock, identify packet outcomes, schedule packets,
+apply fairness, or implement an endpoint. Cleanup failure fences use and is
+explicitly retryable.
 
 ## Disconnect
 

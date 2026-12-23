@@ -1,6 +1,8 @@
 # Schema
 
-> **Status: plan.**
+> **Status: local message declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> and canonical named-stream mapping implemented;
+> full schema runtime and manifest planned.**
 
 The schema is everything a server can say on the wire: components, entity classes, session
 state classes, services, event classes, attributes, operations, and the message types derived from them. The server compiles its
@@ -39,6 +41,121 @@ format is data, owned by the server.
 ```
 
 ## Definitions and bindings
+
+### Implemented local message declarations
+
+`statesync.schema.Schema` currently supports independent local **message** definitions,
+not the complete entity, operation, service or event declaration model. It has no facade,
+manifest, schema digest or remote-manifest binder. For example:
+
+```lua
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local Schema = require("statesync.schema.Schema")
+local T = require("statesync.codec.WireTypes")
+
+local budget = Budget:new({ limits = Limits:new({ items = 4096, bytes = 8192 }) })
+local schema = Schema:new({
+    budget = budget, maximumMessages = 3, maximumFields = 3,
+    maximumBytes = 1024, poolSize = 2,
+})
+local message = schema:message("Position", "ordered", "updates")
+message:field("x", T.int16):field("y", T.int16)
+assert(schema:freeze())
+local format = assert(message:getFormat()) -- borrowed until schema disposal
+assert(schema:getStreamId("updates") == 1)
+-- Compile independent codecs from format before using them in separate bindings.
+schema:dispose()
+assert(budget:dispose().ok)
+```
+
+`Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
+`maximumFields`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
+Defaults are 32 messages, 16 fields per message, 65,536 logical bytes, zero entity-pool
+slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
+`formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
+The registry reserves `1 + maximumMessages * (7 + 8 * maximumFields)` items and the
+entire configured byte capacity up front. These are logical charges, not exact heap
+measurement; the frozen stream map makes its own additional budget admission.
+
+| Method | Implemented contract |
+| --- | --- |
+| `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
+| `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
+| `freeze()` | Validate all message formats and construct the canonical stream mapping before publishing either. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
+| `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
+| `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
+| `message:getFormat()` | Borrow its immutable frozen positional `Format`; before freeze it returns `nil, "schema_not_frozen"`. Format diagnostic fields use ASCII `f1`, `f2`, and so on; semantic field names remain on the definition. Each binding must independently compile and own its codec. |
+| `getStreamId(name)` / `getEntityStreamId(slot)` | Resolve the frozen named or zero-based pool stream without exposing the owned stream-map handle. |
+| `dispose()` | Refuse while local message bindings remain; otherwise fence the schema and child definitions, then retire its stream map, diagnostics and reservations. Failed cleanup raises and can be retried. |
+
+Freeze is a bounded synchronous cold operation, not an incremental startup scheduler.
+The map has a separate admission, so it can fail even when the schema's fixed reservation
+succeeded. If map construction and its rollback both fail, the error is the fenced partial
+`StreamMap`; the caller must dispose it before retrying. Do not retain borrowed formats
+after disposing the schema. Identifiers use exact UTF-8 byte identity; no normalization
+or locale folding is performed.
+
+### Implemented local message bindings
+
+`statesync.schema.MessageBinding:new({ schema = frozenSchema, budget = budget,
+maximumTypeId = maximumId, maximumUnreliableBytes = datagramBodyLimit,
+maximumReliableBytes = blockBodyLimit })` creates one **pending** local binding.
+It retains the frozen schema and owns a compiler and independent codecs. The supplied
+type maximum must cover reserved IDs 0–15 plus all declarations. Body limits are
+selected profile limits; the caller must account for the actual headers, protection
+overhead, datagram and fragmentation constraints before providing them.
+
+`step(maximumWork)` explicitly compiles at most that many definitions, from 1 through
+`schemaBindWork=32`, and returns `"pending", count` or `"ready", count`. Each definition
+has at most 64 fields and a separately bounded format; an oversized body or codec
+admission failure returns `nil, reason` and permanently fences the incomplete binding.
+No compiled entry is available to callers until all declarations succeed. Work is
+caller-driven; there is no connection negotiation or automatic scheduler.
+
+Once ready, `getId(name)` assigns IDs from 16 in schema declaration order. `get(id)`
+returns a **borrowed** per-binding codec, delivery mode and semantic name.
+`getStreamId(id, entitySlot?)` resolves a named stream, or a zero-based entity-pool
+slot for `"entity"`; unstreamed messages return `message_unstreamed`. Retire the binding
+with `dispose()` before disposing its schema, and do not retain its borrowed codecs
+after disposal. A failed cleanup fences the binding while retaining owned resources for
+an explicit retry.
+
+This is a binding from the **same local frozen declarations**, not a manifest-based
+client binder or a negotiated connection. Matching local IDs alone do not prove schema,
+authentication, permission or remote compatibility. Client manifest verification,
+integrating reconstructed types with manifest semantic names, and binding handlers remain
+planned.
+
+### Implemented wire-type descriptor decoder
+
+`statesync.schema.TypeDecoder` incrementally rebuilds the existing version-one
+`WireType:getSignature()` descriptors, including primitive, enum, flags, fixed, optional,
+array, struct and named types. Native integer descriptors require LuaJIT FFI; unavailable
+native support fails explicitly. It accepts a complete descriptor, not a manifest, and
+verifies that every reconstructed node's canonical signature exactly matches its
+declared slice. Unknown versions/kinds, invalid metadata, truncation, excessive depth
+and node limits fail without exposing a partial type.
+
+Construct it with `TypeDecoder:new({ budget = budget, maximumBytes = 65535,
+maximumNodes = 256 })`. The budget needs `items` and `bytes`; callers may lower the
+byte ceiling or select up to `schemaDescriptorNodes=4096` nodes. `begin(bytes)`
+retains the immutable input and reserves `64 + 16 * maximumNodes + 4 * #bytes`
+items and `19 * #bytes` bytes before parsing. These are conservative logical charges,
+not measured heap bounds. Concurrent decoders must share an appropriate parent budget.
+
+`step(maximumWork)` advances 1–`schemaDescriptorWork=32` parser transitions and returns
+`"pending", count`, `"ready", count` or `nil, reason`. A transition may construct an
+enum of up to 4,096 names or compare a descriptor of up to 65,535 bytes; the work count
+is not a per-byte CPU guarantee. Array-bound planning is independent of its element
+maximum. After success, `take()` transfers both the immutable type and its reservation;
+the consumer must retain that reservation until the type and all schemas/codecs using it
+are retired. `abort()` explicitly discards pending/failed output, and `dispose()` retires
+the decoder; failed cleanup remains fenced and retryable. Neither operation releases a
+reservation already transferred by `take()`.
+
+The decoder does not authenticate input, parse or hash a manifest, validate peer
+compatibility, bind names, or install a schema. Those remain separate required gates.
 
 | Kind | Lifetime | Contents |
 | --- | --- | --- |
@@ -183,6 +300,39 @@ Operations do not have their own id space: each operation **is** a message type,
 profiled message type id selects both the entity class and the operation.
 
 ### Named ordering streams
+
+`statesync.schema.StreamMap` implements the canonical name/pool assignment independently
+of schema freezing, manifest parsing or negotiation. Construct it with a caller-owned
+`Budget` containing `items` and `bytes` dimensions and a dense array of names:
+
+```lua
+local StreamMap = require("statesync.schema.StreamMap")
+local streams = StreamMap:new({
+    budget = budget, names = { "updates", "actions" }, poolSize = 2,
+})
+assert(streams:getId("actions") == 1)
+assert(streams:getId("updates") == 2)
+assert(streams:getPoolId(0) == 3)
+streams:dispose()
+```
+
+`maxStreams` defaults to 4,096 including control and may be configured up to 2^24.
+This initial implementation admits at most 4,095 distinct names of at most 64 UTF-8 bytes
+each; these independent bootstrap limits can prevent use of all configured stream IDs.
+Names must be nonempty, valid UTF-8, free of C0/C1 control characters and distinct by
+exact bytes; `"entity"` is reserved. The map does not normalize Unicode or use
+locale-sensitive string sorting. `poolSize` defaults to zero, consumes stream IDs but no
+per-slot objects, and must fit the configured total. Construction copies names, sorts them,
+rejects duplicates, and reserves one item per name plus one owner item and the retained
+name bytes. The parent budget and logger are borrowed.
+
+`getId(name)`, `getName(id)` and `getPoolId(zeroBasedSlot)` return a value or `nil, reason`.
+`getCounts()` returns named count, pool size, total including control, configured maximum,
+and retained name bytes. `dispose()` fences lookups and releases owned resources; failed
+cleanup raises and is retryable. If constructor rollback also fails, it throws the fenced
+partial map so its owner can retry disposal. A map does not validate manifest bytes,
+message bindings, a required nonzero entity pool, or negotiated capacities; those remain
+the responsibility of the unimplemented schema compiler and binder.
 
 The schema declares distinct application stream names. At freeze, reserve id 0 for control,
 sort the distinct names by their canonical UTF-8 bytes, assign ids from 1, then assign

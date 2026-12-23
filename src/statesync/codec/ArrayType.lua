@@ -40,6 +40,36 @@ function ArrayType._countBits(count)
     return bits
 end
 
+--- Calculates the exact maximum layout by skipping repeated bit-offset cycles.
+--- @param inner SyncWireType Qualified immutable element type.
+--- @param maximum integer Validated maximum element count.
+--- @param aligned boolean Whether each element begins at a byte boundary.
+--- @return integer bits Maximum intrinsic array bits including the count prefix.
+function ArrayType._maximumBits(inner, maximum, aligned)
+    local limit = Limits.bootstrap():get("formatBits")
+    local bits, index, seenIndexes, seenBits = ArrayType._countBits(maximum), 0, {}, {}
+    while index < maximum do
+        local state = bits % 8 + 1
+        local previous = seenIndexes[state]
+        if previous ~= nil then
+            local cycleLength, cycleBits = index - previous, bits - seenBits[state]
+            local cycles = math.floor((maximum - index) / cycleLength)
+            if cycles > 0 then
+                assert(cycleBits == 0 or cycles <= math.floor((limit - bits) / cycleBits), "format_bit_limit")
+                bits, index = bits + cycleBits * cycles, index + cycleLength * cycles
+            end
+        end
+        if index < maximum then
+            seenIndexes[state], seenBits[state] = index, bits
+            if aligned then bits = math.ceil(bits / 8) * 8 end
+            local _, amount = inner:getBitBounds(bits % 8)
+            assert(amount <= limit - bits, "format_bit_limit")
+            bits, index = bits + amount, index + 1
+        end
+    end
+    return bits
+end
+
 --- Captures a finite recursive array declaration without per-element metadata.
 --- @param _self SyncArrayType Class receiver, ignored by the immutable value factory.
 --- @param inner SyncWireType Exact qualified immutable element declaration.
@@ -56,13 +86,8 @@ function ArrayType.new(_self, inner, maximum)
     assert(decodedItems <= limits:get("codecDecodedItems"), "codec_decoded_item_limit")
     local childSignature = inner:getSignature()
     assert(#childSignature + 8 <= limits:get("typeSignatureBytes"), "array_signature_limit")
-    local bits, aligned = ArrayType._countBits(maximum), inner:isByteAligned()
-    for _ = 1, maximum do
-        if aligned then bits = math.ceil(bits / 8) * 8 end
-        local _, amount = inner:getBitBounds(bits % 8)
-        assert(amount <= limits:get("formatBits") - bits, "format_bit_limit")
-        bits = bits + amount
-    end
+    local aligned = inner:isByteAligned()
+    local bits = ArrayType._maximumBits(inner, maximum, aligned)
     local state = setmetatable({
         _inner = inner, _maximum = maximum, _maximumBits = bits,
         _nestingDepth = depth, _maximumDecodedItems = decodedItems,

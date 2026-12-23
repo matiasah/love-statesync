@@ -2,7 +2,13 @@
 
 > **Status: partially implemented.** Foundation primitives, parts of telemetry and
 > codecs, standalone spatial transforms, an initial in-memory/UDP transport, and a
-> routing-envelope primitive exist.
+> routing-envelope, connected-header, message/fragment headers, packet-outcome and message-association,
+> round-trip estimation, adaptive send-budget, receive-side
+> acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
+> bounded fragment reassembly and sequenced filtering,
+> local message declarations and bindings,
+> bounded type-descriptor reconstruction
+> and canonical named-stream mapping primitives exist.
 > The stack below describes the target architecture, not an end-to-end runtime.
 > See [README](../README.md#what-exists-today) and [Testing](Testing.md) for current
 > implementation and evidence; unimplemented responsibilities remain plans.

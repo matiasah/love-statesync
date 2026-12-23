@@ -5,7 +5,7 @@
 > has its own bounded datagram queue; connection and replication queues remain planned.
 
 The shared `core.Limits` value primitive and bootstrap no-output logging bounds are
-implemented. `Limits:new(values)` copies 1–80 ASCII-named nonnegative integer bounds,
+implemented. `Limits:new(values)` copies 1–90 ASCII-named nonnegative integer bounds,
 each at most 2^48−1. `get` rejects unknown names; `has` tests declaration. `toTable`
 returns an independent copy; `with(overrides)` creates a new profile and rejects unknown
 override names. Profiles and their nested indexes reject ordinary mutation.
@@ -14,6 +14,34 @@ configuration. Hierarchical scalar accounting is implemented as described next;
 selected codec/native/RSS workloads have focused evidence, not universal accounting.
 The connection and replication queues described below remain planned; see
 [Packet layer](PacketLayer.md#transport) for the implemented in-memory datagram queue.
+The standalone receive [acknowledgement window](PacketLayer.md#implemented-receive-acknowledgement-window)
+reserves fixed identity slots; it does not retain frames or implement connection queues.
+The local [message declaration registry](Schema.md#implemented-local-message-declarations)
+uses fixed message, field and logical-byte reservations; its frozen stream map has separate
+admission. Bootstrap ceilings are 256 messages, 64 fields per message, 64 bytes per
+identifier and 262,144 logical declaration bytes.
+Local message binding pre-admits one item plus five per declared message, then owns
+separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
+definitions; incomplete or failed bindings do not publish their staged plans.
+The [reliable sender retention](PacketLayer.md#implemented-reliable-sender-retention)
+reserves fixed window metadata and actual admitted payload bytes; acknowledgements retire
+individual messages but cannot advance past a missing earlier ID.
+The [packet association owner](PacketLayer.md#implemented-packet-to-message-associations)
+pre-admits bounded reference slots and keeps resolved records until their outcomes are polled.
+The [reliable-unordered receiver](PacketLayer.md#implemented-reliable-unordered-receive-retention)
+separately bounds its deduplication horizon, staged/queued delivery slots and payload bytes.
+The [reliable block sender](PacketLayer.md#implemented-reliable-block-send-retention)
+charges its complete parent payload and fragment state until all fragments are acknowledged
+or the owning connection has failed.
+The [fragment receiver](PacketLayer.md#implemented-single-block-fragment-reassembly)
+charges received bytes individually and reserves a second complete-output buffer before
+committing a final fragment. Its consumer queue requires separate admission.
+The [adaptive send-budget primitive](PacketLayer.md#implemented-adaptive-send-budget-primitive)
+reserves one metadata item and bounds datagram-byte credit by its configured burst; it does
+not reserve packet storage or represent a connection queue.
+The [type descriptor decoder](Schema.md#implemented-wire-type-descriptor-decoder) reserves
+result capacity before accepting input and transfers that reservation with a completed
+type. Descriptor node count and progress transitions are separately bounded.
 
 ## Implemented accounting primitives
 
@@ -42,7 +70,7 @@ Bootstrap metadata caps are 4,096 live budget nodes, depth 8, 256 direct childre
 and 65,536 active reservations per Lua state. Each node additionally caps its entire
 subtree (default 1,024 at a root, inherited by children). `maximumReservations` can
 reduce/raise the root count within the state ceiling; a child cannot exceed its parent.
-Each profile has at most 80 dimensions, each reservation request at most 64, and each bound/amount is at most
+Each profile has at most 90 dimensions, each reservation request at most 64, and each bound/amount is at most
 2^48 - 1. Constructor/overload failures are explicit, not unbounded waiting.
 
 This is allocating lifecycle/preflight accounting: admitted tokens, request copies and

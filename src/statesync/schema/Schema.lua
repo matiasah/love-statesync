@@ -1,0 +1,291 @@
+--- Owns bounded message declarations and freezes them atomically into immutable formats.
+
+local Class = require("statesync.core.Class")
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local Logger = require("statesync.core.Logger")
+local LoggerFactory = require("statesync.core.LoggerFactory")
+local Format = require("statesync.codec.Format")
+local Identifier = require("statesync.schema.Identifier")
+local MessageType = require("statesync.schema.MessageType")
+local StreamMap = require("statesync.schema.StreamMap")
+
+--- @class SyncSchemaOptions
+--- @field budget SyncBudget Borrowed items-and-bytes accounting scope.
+--- @field maximumMessages integer? Maximum message definitions, 1 through 256; defaults to 32.
+--- @field maximumFields integer? Maximum fields per message, 0 through 64; defaults to 16.
+--- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
+--- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
+--- @field maxStreams integer? Total stream count including control; defaults to 4096.
+--- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
+
+--- @class SyncSchema
+--- @field protected logger SyncLogger? Owned diagnostic handle until cleanup.
+--- @field private _budget SyncBudget Borrowed accounting scope for the frozen stream map.
+--- @field private _reservation SyncReservation? Owned fixed declaration and format admission.
+--- @field private _messages table<integer, SyncMessageType|false>? Insertion-order definition slots.
+--- @field private _maximumMessages integer Maximum number of message declarations.
+--- @field private _maximumFields integer Maximum field count per message.
+--- @field private _maximumBytes integer Reserved logical declaration/format bytes.
+--- @field private _usedBytes integer Logical name and format bytes currently declared.
+--- @field private _poolSize integer Number of entity-pool stream slots.
+--- @field private _maxStreams integer Maximum streams including the control stream.
+--- @field private _count integer Number of committed message declarations.
+--- @field private _bindingCount integer Number of live per-owner message bindings.
+--- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
+--- @field private _frozen boolean Whether all declarations have been frozen.
+--- @field private _closed boolean Whether schema use has been fenced.
+--- @field private _busy boolean Whether freeze or cleanup is active.
+--- @diagnostic disable-next-line: assign-type-mismatch
+local Schema = Class.define("SyncSchema")
+
+--- Checks a bounded whole number without coercion.
+--- @param value any Candidate number.
+--- @param minimum integer Inclusive lower bound.
+--- @param maximum integer Inclusive upper bound.
+--- @return boolean valid Whether it is a finite integer within the bounds.
+function Schema._inRange(value, minimum, maximum)
+    return type(value) == "number" and value >= minimum and value <= maximum and value % 1 == 0
+end
+
+--- Initializes fixed message slots and derives the owned diagnostic handle.
+--- @param parent SyncLogger Validated diagnostic parent.
+--- @return nil
+function Schema:_initialize(parent)
+    for index = 1, self._maximumMessages do self._messages[index] = false end
+    self.logger = LoggerFactory.derive(parent, "Schema")
+end
+
+--- Creates an independent message declaration registry with fixed lifetime capacity.
+--- Failed constructor rollback throws the fenced owner for explicit cleanup retry.
+--- @param options SyncSchemaOptions Borrowed budget and optional limits.
+--- @return SyncSchema schema Open independent declaration registry.
+function Schema:new(options)
+    assert(self == Schema, "invalid_schema_class")
+    assert(type(options) == "table" and getmetatable(options) == nil, "invalid_schema_options")
+    for key in next, options do
+        assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
+            or key == "maximumBytes" or key == "poolSize" or key == "maxStreams" or key == "logger",
+            "invalid_schema_option")
+    end
+    local budget = options.budget
+    assert(Class.isInstance(budget, Budget) and not budget._disposed, "invalid_schema_budget")
+    local budgetLimits = budget:getLimits()
+    assert(budgetLimits:has("items") and budgetLimits:has("bytes"), "schema_budget_requires_items_and_bytes")
+    local maximumMessages = options.maximumMessages
+    local maximumFields = options.maximumFields
+    local maximumBytes = options.maximumBytes
+    local poolSize, maxStreams = options.poolSize, options.maxStreams
+    if maximumMessages == nil then maximumMessages = 32 end
+    if maximumFields == nil then maximumFields = 16 end
+    if maximumBytes == nil then maximumBytes = 65536 end
+    if poolSize == nil then poolSize = 0 end
+    if maxStreams == nil then maxStreams = 4096 end
+    assert(Schema._inRange(maximumMessages, 1, Limits.bootstrap():get("schemaMessages")),
+        "invalid_schema_message_capacity")
+    assert(Schema._inRange(maximumFields, 0, Limits.bootstrap():get("formatFields")),
+        "invalid_schema_field_capacity")
+    assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
+        "invalid_schema_byte_capacity")
+    assert(Schema._inRange(maxStreams, 1, 16777216), "invalid_stream_capacity")
+    assert(Schema._inRange(poolSize, 0, maxStreams - 1), "invalid_stream_pool_size")
+    local parent = options.logger
+    if parent == nil then parent = budget.logger end
+    Logger.validate(parent)
+    local owner = setmetatable({
+        _budget = budget, _messages = {}, _maximumMessages = maximumMessages, _maximumFields = maximumFields,
+        _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
+        _count = 0, _bindingCount = 0, _frozen = false, _closed = false, _busy = false,
+    }, Schema)
+    local admitted = Budget.reserve(budget, {
+        items = 1 + maximumMessages * (7 + 8 * maximumFields), bytes = maximumBytes,
+    })
+    assert(admitted.ok, "schema_capacity_unavailable")
+    owner._reservation = admitted.value
+    local initialized = pcall(Schema._initialize, owner, parent)
+    if not initialized then
+        if not pcall(Schema.dispose, owner) then error(owner, 0) end
+        error("schema_initialization_failed", 2)
+    end
+    return owner
+end
+
+--- Finds one schema-local definition by exact semantic name.
+--- @param name string Validated semantic name.
+--- @return SyncMessageType? definition Existing definition, absent when unknown.
+function Schema:_find(name)
+    for index = 1, self._count do
+        local definition = self._messages[index]
+        if definition._name == name then return definition end
+    end
+end
+
+--- Interns a message definition or retrieves the existing compatible definition.
+--- @param name string Nonempty bounded UTF-8 message name.
+--- @param mode SyncDeliveryMode Declared delivery property.
+--- @param stream string? Named stream or entity selector for sequenced/ordered; otherwise nil.
+--- @return SyncMessageType definition Shared schema-local declaration.
+function Schema:message(name, mode, stream)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")), "invalid_schema_identifier")
+    assert(mode == "unreliable" or mode == "sequenced" or mode == "reliable" or mode == "ordered",
+        "invalid_message_delivery")
+    local hasStream = mode == "sequenced" or mode == "ordered"
+    assert((hasStream and (stream == "entity" or StreamMap._validName(stream)))
+        or (not hasStream and stream == nil), "invalid_message_stream")
+    local existing = self:_find(name)
+    if existing then
+        assert(existing._mode == mode and existing._stream == stream, "message_configuration_mismatch")
+        return existing
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._count < self._maximumMessages, "schema_message_capacity")
+    local addedBytes = #name + (stream and #stream or 0) + 2
+    assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local definition = MessageType._create(self, name, mode, stream)
+    self._count = self._count + 1
+    self._messages[self._count] = definition
+    self._usedBytes = self._usedBytes + addedBytes
+    return definition
+end
+
+--- Resolves one definition by name without creating declarations.
+--- @param name any Candidate semantic name.
+--- @return SyncMessageType? definition Existing declaration, absent on failure.
+--- @return string? reason Closed, invalid identifier or missing name.
+function Schema:getMessage(name)
+    if self._closed then return nil, "schema_closed" end
+    if not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    local definition = self:_find(name)
+    if not definition then return nil, "message_not_found" end
+    return definition
+end
+
+--- Reads one declaration in its stable schema-local declaration order.
+--- @param index any One-based declaration position, not a wire message ID.
+--- @return SyncMessageType? definition Existing definition, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Schema:getMessageAt(index)
+    if self._closed then return nil, "schema_closed" end
+    if not Schema._inRange(index, 1, self._count) then return nil, "invalid_message_index" end
+    return self._messages[index]
+end
+
+--- Builds tentative formats and the canonical stream map without mutating declarations.
+--- @return SyncFormat[] formats Tentative immutable positional formats in declaration order.
+--- @return SyncStreamMap streams Owned canonical stream map.
+function Schema:_prepareFreeze()
+    local formats, names, seen, usesEntity = {}, {}, {}, false
+    for index = 1, self._count do
+        local definition = self._messages[index]
+        local fields = {}
+        for field = 1, definition._count do fields[field] = { "f" .. field, definition._types[field] } end
+        formats[index] = Format:new(fields)
+        local stream = definition._stream
+        if stream == "entity" then
+            usesEntity = true
+        elseif stream and not seen[stream] then
+            seen[stream] = true
+            names[#names + 1] = stream
+        end
+    end
+    assert(not usesEntity or self._poolSize > 0, "schema_entity_pool_required")
+    local streams = StreamMap:new({
+        budget = self._budget, names = names, poolSize = self._poolSize,
+        maxStreams = self._maxStreams, logger = self.logger,
+    })
+    return formats, streams
+end
+
+--- Validates and freezes all message declarations atomically.
+--- @return boolean frozen Whether the schema is frozen, including a repeated call.
+function Schema:freeze()
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    if self._frozen then return true end
+    self._busy = true
+    local prepared, formats, streams = pcall(Schema._prepareFreeze, self)
+    self._busy = false
+    if not prepared then error(formats, 0) end
+    self._streamMap = streams
+    for index = 1, self._count do self._messages[index]._format = formats[index] end
+    self._frozen = true
+    return true
+end
+
+--- Resolves a frozen named stream without exposing the owned stream-map handle.
+--- @param name any Candidate named stream.
+--- @return integer? id Canonical stream ID, absent on failure.
+--- @return string? reason Closed, not frozen or stream-map refusal.
+function Schema:getStreamId(name)
+    if self._closed then return nil, "schema_closed" end
+    if not self._frozen then return nil, "schema_not_frozen" end
+    return self._streamMap:getId(name)
+end
+
+--- Resolves an entity-pool slot after freeze without allocating per-slot objects.
+--- @param index any Zero-based entity-pool slot.
+--- @return integer? id Canonical entity-pool stream ID, absent on failure.
+--- @return string? reason Closed, not frozen or stream-map refusal.
+function Schema:getEntityStreamId(index)
+    if self._closed then return nil, "schema_closed" end
+    if not self._frozen then return nil, "schema_not_frozen" end
+    return self._streamMap:getPoolId(index)
+end
+
+--- Reads finite declaration usage and freeze state without advancing work.
+--- @return integer? count Message declaration count, absent after retirement begins.
+--- @return integer|string bytes Admitted logical bytes or schema_closed.
+--- @return boolean? frozen Whether the complete schema has been frozen.
+function Schema:getStatus()
+    if self._closed then return nil, "schema_closed" end
+    return self._count, self._usedBytes, self._frozen
+end
+
+--- Retains the frozen definition owner for a dependent per-owner binding.
+--- @return nil
+function Schema:_acquireBinding()
+    assert(not self._closed and self._frozen, "schema_not_available")
+    assert(not self._busy, "schema_in_use")
+    assert(self._bindingCount < Limits.bootstrap():get("budgetReservations"), "schema_binding_capacity")
+    self._bindingCount = self._bindingCount + 1
+end
+
+--- Releases one previously acquired binding dependency without retiring this schema.
+--- @return nil
+function Schema:_releaseBinding()
+    assert(self._bindingCount > 0, "schema_binding_invariant")
+    self._bindingCount = self._bindingCount - 1
+end
+
+--- Retires the owned stream map, declarations, diagnostics and capacity in retryable stages.
+--- @return nil
+function Schema:_retire()
+    if self._streamMap then self._streamMap:dispose(); self._streamMap = nil end
+    if self._messages then
+        for index = 1, self._count do self._messages[index]:_retire() end
+        self._messages = nil
+    end
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "schema_reservation_release_failed")
+        self._reservation = nil
+    end
+end
+
+--- Fences declarations and retires only owned resources; cleanup failure can be retried.
+--- @return nil
+function Schema:dispose()
+    if self._busy then error("schema_in_use", 2) end
+    if self._bindingCount > 0 then error("schema_binding_in_use", 2) end
+    if not self._reservation then return end
+    self._closed, self._busy = true, true
+    local retired = pcall(Schema._retire, self)
+    self._busy = false
+    if not retired then error("schema_disposal_failed", 2) end
+end
+
+return Schema

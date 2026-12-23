@@ -82,6 +82,28 @@ for _, kind in ipairs({ "pure", "ffi" }) do
             assert.equals("writer_closed", reason)
         end)
 
+        --- Raw fragment slices copy exact bytes without an intermediate substring.
+        --- @return nil
+        it("writes bounded byte slices with atomic validation and capacity checks", function()
+            local writer = create(4)
+            assert.is_true(writer:writeBool(true))
+            assert.is_true(writer:writeBytesSlice("abcdef", 2, 3))
+            assert.equals("\1bcd", writer:finish())
+            assert.is_true(writer:reset())
+            assert.is_true(writer:writeBytesSlice("abc", 4, 0))
+            assert.equals("", writer:finish())
+            for _, slice in ipairs({ { 0, 1 }, { 1, -1 }, { 4, 1 }, { 1.5, 1 }, { 1, 0 / 0 } }) do
+                assert.is_true(writer:reset())
+                assert.is_true(writer:writeBool(true))
+                assert.same({ false, "invalid_byte_slice" }, { writer:writeBytesSlice("abc", slice[1], slice[2]) })
+                assert.equals(1, writer:getBitOffset())
+            end
+            assert.is_true(writer:reset())
+            assert.is_true(writer:writeBool(true))
+            assert.same({ false, "writer_capacity" }, { writer:writeBytesSlice("abcd", 1, 4) })
+            assert.equals(1, writer:getBitOffset())
+        end)
+
         --- Capacity checks are nonreserving and cannot flush bits, reopen output or accept bad lengths.
         --- @return nil
         it("checks complete aligned extents without publishing pending bytes", function()

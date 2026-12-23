@@ -16,6 +16,79 @@ deterministic explicit-pump queue without time or link simulation.
 Real sockets, native physics and external services have separate integration tests with
 bounded real-time readiness checks.
 
+`spec/statesync/codec/ArrayType_spec.lua` compares bounded constructor sizing against an
+element-by-element oracle across packed, aligned and nullable child types, and checks
+that maximum-count planning performs bounded child-bound calls. This does not bound the
+work of encoding or decoding an actual array.
+`ByteWriter_spec.lua` checks byte-slice bounds, atomic capacity refusal and exact output on
+both backends, in addition to the existing writer tests.
+
+`spec/statesync/connection/AckWindow_spec.lua` tests the standalone receive
+acknowledgement bitmap, including reordered and duplicate packets, a set-based oracle
+across repeated circular reuse, nonmutating sequence classification, invalid input and fixed accounting. It does not exercise
+packet authentication, reliable delivery or an endpoint.
+`spec/statesync/connection/PacketHeader_spec.lua` checks exact packed bytes, both byte
+backends, 48-bit sequences, 128-bit history, truncation, impossible acknowledgements and
+cursor rollback. This qualifies the header helper only, not profile negotiation or
+packet authentication.
+`spec/statesync/connection/MessageHeader_spec.lua` checks golden bytes and profile limits
+for all four delivery headers on both byte backends, including truncation, noncanonical
+padding and cleanup retry. It does not test schema binding, message bodies or delivery.
+`spec/statesync/connection/FragmentHeader_spec.lua` checks exact packed identity bytes,
+both backends, profile maxima, truncation, count/index consistency and cleanup retry.
+It does not test complete parent envelopes or negotiated profiles.
+`spec/statesync/connection/PacketTracker_spec.lua` checks pre-send slot reservation,
+canceled sequences, selective/duplicate acknowledgements, explicit loss, backpressure and
+cleanup failure. It does not test a sender loop or reliable-message delivery.
+`spec/statesync/connection/PacketReferences_spec.lua` checks bounded packet/message
+associations, rejected transaction rollback, multiple packet outcomes, identity separation
+including fragment indices, and retryable cleanup; it does not test block completion.
+`spec/statesync/connection/RttEstimator_spec.lua` checks first and subsequent samples,
+receiver-hold subtraction, timeout clamps, capped retry backoff and rejection without state
+change; the sender spec composes that backoff with accepted and canceled message attempts.
+Neither test measures real time or implements a connection timeout.
+`spec/statesync/connection/Congestion_spec.lua` checks atomic send-credit reservation,
+definite-failure refunds, bounded loss/RTT response, no-sample handling and cleanup retry;
+the manual packet composition also drives it from an acknowledged in-memory datagram and RTT
+sample. Neither is a sender loop or a real-network congestion test.
+`spec/statesync/connection/OrderedWindow_spec.lua` checks atomic staging and rollback,
+ordered release across gaps, duplicate handling, byte backpressure, transferred leases
+and retryable terminal cleanup. It does not test reassembly or end-to-end reliability.
+`spec/statesync/connection/ReliableSender_spec.lua` checks contiguous admission, horizon
+backpressure, local-send cancellation, retransmission timing, deadlines, retry exhaustion,
+profile exhaustion and retryable release. It does not test packet associations or fragmentation.
+`spec/statesync/connection/ReliableBlock_spec.lua` checks fragment slices, individual
+acknowledgements, shared retry/deadline limits, packet-reference outcomes and parent cleanup.
+It does not test a fragment wire envelope, reassembly or shared send-queue ID allocation.
+`spec/statesync/connection/FragmentReceiver_spec.lua` checks out-of-order assembly, atomic
+final-output admission, rollback, conflicting fragments, expiry, retryable cleanup and the
+full 256-KiB/1,024-fragment boundary with explicitly increased reservation capacity.
+`spec/statesync/connection/FragmentComposition_spec.lua` composes fragment identity fields,
+block send retention, packet references and reassembly through a lost/retried fragment on
+an in-memory datagram pair; it is not an endpoint or complete wire-envelope test.
+`spec/statesync/connection/ReliableReceiver_spec.lua` checks unordered delivery ahead of
+gaps, duplicate suppression, transactional rollback, independent queue backpressure,
+ring reuse and retryable cleanup. It does not test reassembly or a connection runtime.
+`spec/statesync/connection/SequencedWindow_spec.lua` checks stale filtering, packet
+rollback, invalid IDs and cleanup retry. It does not test stream allocation or delivery.
+`spec/statesync/connection/PacketComposition_spec.lua` manually composes headers,
+local message bindings, packet associations, reliable send and ordered/unordered receive retention,
+acknowledgements and a round-trip sample over an in-memory datagram pair; it does not test
+authentication, handshake or a connection runtime.
+`spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
+4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
+cleanup retry. It does not test a schema compiler or manifest.
+`spec/statesync/schema/Schema_spec.lua` checks interned local message definitions,
+semantic UTF-8 fields, all-or-none freeze, independent compiled codecs, finite capacity
+and retryable cleanup. It does not test manifest decoding or remote binding.
+`spec/statesync/schema/MessageBinding_spec.lua` checks bounded incremental binding,
+declaration-order IDs, independent codecs, profile refusal, atomic publication and
+cleanup retry. It does not test binding from remote manifests.
+`spec/statesync/schema/TypeDecoder_spec.lua` checks canonical reconstruction of all
+built-in descriptor kinds, independently bound schema interoperability, all truncated
+prefixes of a nested type, primitive-byte mutations, depth/node/capacity refusal and
+retryable ownership. It does not test a manifest parser or authentication.
+
 ## Harness
 
 - Prefer small Lua [Busted](https://lunarmodules.github.io/busted/) specs under `spec/`,

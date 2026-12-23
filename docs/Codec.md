@@ -202,6 +202,7 @@ Capacity is fixed (1–262,144 bytes); excess is `writer_capacity`, not implicit
 | `writeBits(value, count)` | Exact unsigned 0–48-bit value, least-significant-first packing. Zero-width accepts only zero. |
 | `writeBool(value)` | Packed boolean only, not a truthy conversion. |
 | `writeBytes(bytes)` | Whole raw string, no implied length prefix or UTF-8 conversion. |
+| `writeBytesSlice(bytes, offset, length)` | Copy a validated one-based raw byte slice directly into reserved storage without creating an intermediate substring; an empty slice may start one byte past the input. |
 | `writeString(text, prefixBytes, maximumBytes)` | Complete UTF-8 admission, little-endian byte length and text without intermediate strings. |
 | `writeBlob(bytes, prefixBytes, maximumBytes)` | Complete binary length/prefix/space admission before mutation; no UTF-8 interpretation or intermediate string. |
 | `getLength()`, `ok()`, `getError()` | Passive eventual byte length/validity/first error; never finalize or flush. |
@@ -836,6 +837,10 @@ maximum from zero through bootstrap `codecArrayItems=65535`. Missing, noninteger
 nonfinite, negative or larger maxima fail `invalid_array_maximum`. Zero declares an
 empty-only array, still with a count prefix and all recursive representation/depth checks.
 Declarations are immutable cold values without runtime loggers/storage/workspaces.
+Maximum-bit planning detects repeated byte-offset states and skips complete cycles: it
+evaluates the child's bound at most 15 times regardless of the declared count, while
+preserving exact alignment and overflow checks. Actual value encoding and decoding
+still perform work proportional to the admitted element count.
 Exact builtin recursive qualification includes arrays, structs and nullable children, plus
 library-owned named wrappers around qualified children; arbitrary subclasses, role-only
 extensions and unresolved entity/symbol types remain unqualified.

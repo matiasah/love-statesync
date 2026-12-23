@@ -8,6 +8,7 @@ local Writer = require("statesync.codec.ByteWriter")
 local Format = require("statesync.codec.Format")
 local Compiler = require("statesync.codec.FormatCompiler")
 local PrimitiveType = require("statesync.codec.PrimitiveType")
+local OptionalType = require("statesync.codec.OptionalType")
 local WireType = require("statesync.codec.WireType")
 local T = require("statesync.codec.WireTypes")
 local AllocationProbe = require("spec.support.AllocationProbe")
@@ -79,6 +80,48 @@ describe("ArrayType declarations", function()
         --- The next array header would exceed the finite type descriptor.
         --- @return nil
         assert.has_error(function() T.array(array, 0) end, "array_signature_limit")
+    end)
+
+    --- A simple per-element oracle verifies cycle-skipped sizing across alignment patterns.
+    --- @return nil
+    it("matches exact array bounds for aligned, packed and nullable elements", function()
+        local children = {
+            T.bool, T.uintBits(0), T.uintBits(3), T.uint16,
+            T.optional(T.bool), T.optional(T.uint16), T.array(T.bool, 2),
+            T.struct({ { "value", T.bool }, { "count", T.uint16 } }),
+        }
+        for _, child in ipairs(children) do
+            local maxCount = math.floor(65535 / child:getMaximumDecodedItems())
+            for _, count in ipairs({ 0, 1, 2, 7, 8, 9, 127, 128, 257, maxCount }) do
+                if count <= maxCount then
+                    local prefix = count < 128 and 8 or (count < 16384 and 16 or 24)
+                    local expected = prefix
+                    for _ = 1, count do
+                        if child:isByteAligned() then expected = math.ceil(expected / 8) * 8 end
+                        local _, amount = child:getBitBounds(expected % 8)
+                        expected = expected + amount
+                    end
+                    local _, actual = T.array(child, count):getBitBounds()
+                    assert.equals(expected, actual)
+                end
+            end
+        end
+    end)
+
+    --- Maximum-count construction calls the child's sizing method only for bounded offset states.
+    --- @return nil
+    it("bounds constructor sizing work independently of the array maximum", function()
+        local child = T.optional(T.uint16)
+        local original, calls = OptionalType.getBitBounds, 0
+        OptionalType.getBitBounds = function(self, offset)
+            calls = calls + 1
+            return original(self, offset)
+        end
+        local ok, array = pcall(T.array, child, 65535)
+        OptionalType.getBitBounds = original
+        assert.is_true(ok)
+        assert.equals(65536, array:getMaximumDecodedItems())
+        assert.is_true(calls <= 9, "array bound calculation exceeded the eight offset states")
     end)
 end)
 

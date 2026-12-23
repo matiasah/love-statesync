@@ -140,7 +140,13 @@ also handle connection failure, shutdown, authentication, and authorization.
 ## What exists today
 
 The repository currently contains bounded core primitives, codecs and compiled
-formats, in-memory and UDP datagram transports, a routing-envelope primitive,
+formats, in-memory and UDP datagram transports, routing-envelope, connected-header,
+profiled message/fragment headers, packet-outcome and message associations, round-trip estimation and retry backoff,
+adaptive send-budget, receive-side
+acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
+bounded fragment reassembly and sequenced-filter primitives,
+local message declarations, freeze, per-owner bindings and bounded type-descriptor reconstruction,
+and canonical named-stream mapping,
 disabled and bounded local duration tracing, bounded local metrics and history, and structured logging
 capture, bounded immediate fan-out with failure fencing, formatters, an asynchronous
 memory adapter and a bounded route pump with an optional nonclosing drain. The telemetry
@@ -169,7 +175,7 @@ documents for supported APIs and lifecycle requirements:
 - [Standalone transforms](docs/Transforms.md#implemented-standalone-spatial-transform):
   bounded spatial hierarchies and a no-op value; entity integration remains planned.
 - [Codec and compiled formats](docs/Codec.md), including exact constructed-type identity checks,
-  a bounded local named-composition registry, reusable layout plans and numeric or
+  bounded array-bound planning, raw byte-slice writes, a bounded local named-composition registry, reusable layout plans and numeric or
   named-boolean flag inputs. Flag reads return numeric masks; flag-free compiled plans
   avoid repeatedly scanning nested declarations for flags.
 - [Telemetry](docs/Telemetry.md): a scoped host with optional active memory-route

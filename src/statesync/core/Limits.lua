@@ -32,14 +32,14 @@ end
 
 --- Copies a bounded profile of named nonnegative integers through 48 bits.
 --- @param _self SyncLimits Class receiver, ignored by the value factory.
---- @param values table<string, integer> One through 80 bounds with ASCII identifier names.
+--- @param values table<string, integer> One through 90 bounds with ASCII identifier names.
 --- @return SyncLimits limits Immutable independent profile.
 function Limits.new(_self, values)
     assert(type(values) == "table" and getmetatable(values) == nil, "invalid_limits")
     local copied, names, count = {}, {}, 0
     for name, value in next, values do
         count = count + 1
-        assert(count <= 80, "limit_profile_capacity")
+        assert(count <= 90, "limit_profile_capacity")
         assert(type(name) == "string" and #name <= 64
             and name:match("^[A-Za-z_][A-Za-z0-9_]*$"), "invalid_limit_name")
         assert(type(value) == "number" and value >= 0 and value <= 281474976710655
@@ -168,6 +168,17 @@ Limits._bootstrap = Limits:new({
     codecStringBytes = 65535,
     codecBlobBytes = 262144,
     bootstrapDatagramBytes = 1200,
+    ackBitmapBits = 128,
+    packetSendWindow = 1024,
+    orderedStreamWindow = 256,
+    schemaNamedStreams = 4095,
+    schemaStreamNameBytes = 64,
+    schemaMessages = 256,
+    schemaIdentifierBytes = 64,
+    schemaDeclarationBytes = 262144,
+    schemaBindWork = 32,
+    schemaDescriptorNodes = 4096,
+    schemaDescriptorWork = 32,
     transportAddressBytes = 255,
     transportEndpoints = 256,
     transportQueuedDatagrams = 1024,
