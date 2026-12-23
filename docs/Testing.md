@@ -51,6 +51,11 @@ Neither test measures real time or implements a connection timeout.
 definite-failure refunds, bounded loss/RTT response, no-sample handling and cleanup retry;
 the manual packet composition also drives it from an acknowledged in-memory datagram and RTT
 sample. Neither is a sender loop or a real-network congestion test.
+`spec/statesync/connection/Liveness_spec.lua` checks the explicit drain barrier, compensated
+idle time, uncompensated progress, keep-alive scheduling, reliable retry/deadline composition
+and cleanup retry. It does not establish peer freshness or exercise a connection endpoint.
+`spec/statesync/connection/ProfileWidth_spec.lua` checks numeric width selection, symmetry,
+malformed offers and exact 48-bit boundaries. It does not negotiate a complete profile.
 `spec/statesync/connection/OrderedWindow_spec.lua` checks atomic staging and rollback,
 ordered release across gaps, duplicate handling, byte backpressure, transferred leases
 and retryable terminal cleanup. It does not test reassembly or end-to-end reliability.

@@ -39,6 +39,8 @@ committing a final fragment. Its consumer queue requires separate admission.
 The [adaptive send-budget primitive](PacketLayer.md#implemented-adaptive-send-budget-primitive)
 reserves one metadata item and bounds datagram-byte credit by its configured burst; it does
 not reserve packet storage or represent a connection queue.
+The [liveness tracker](PacketLayer.md#implemented-liveness-tracker) reserves one metadata
+item and stores no packets or peer progress history beyond its latest accepted counter.
 The [type descriptor decoder](Schema.md#implemented-wire-type-descriptor-decoder) reserves
 result capacity before accepting input and transfers that reservation with a completed
 type. Descriptor node count and progress transitions are separately bounded.

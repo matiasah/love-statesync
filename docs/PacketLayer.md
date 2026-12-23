@@ -1,8 +1,9 @@
 # Packet layer
 
 > **Status: L1 datagram transports, bounded network conditioning, routing-prefix,
-> connected-header, message/fragment headers, packet-outcome and message-association, round-trip estimator,
-> adaptive send-budget, reliable send/block retention,
+> connected-header, message/fragment headers, numeric profile-width selection,
+> packet-outcome and message-association, round-trip estimator,
+> adaptive send-budget, explicit liveness tracking, reliable send/block retention,
 > ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
 > datagrams. Bootstrap bodies, negotiation, complete packet framing, delivery and connected message
 > handling do not exist yet. Profiled layouts and endpoint examples below remain design
@@ -931,6 +932,22 @@ other headers. The initial canonical solver (R021) operates as follows:
    cross-product. Reject insufficient payload/count capacity rather than silently shrinking
    a required semantic maximum. Both peers validate the resulting canonical vector.
 
+#### Implemented numeric width selection
+
+`statesync.connection.ProfileWidth.select(localMinimum, localMaximum, localCeiling,
+remoteMinimum, remoteMaximum, remoteCeiling, required)` chooses one numeric field width.
+Both width ranges are contiguous subsets of 1–48 bits, each advertised semantic ceiling
+must fit its own maximum width, and `required` is the actual highest required value, not
+a count. Invalid offers return `nil, "invalid_profile_width_offer"`; incompatible offers
+or an unrepresentable requirement return `nil, "unsupported_wire_profile"`. Success
+returns the smallest common width representing `required` and the minimum of both
+semantic ceilings and the selected width's representable maximum. Selection uses at
+most 48 exact-integer iterations and is symmetric in the two offers.
+
+The caller must validate version-specific field width ranges and select the whole vector,
+including acknowledgements, features, security providers, MTU and fragment fixed point.
+This helper neither parses bootstrap traffic nor authenticates or binds a profile.
+
 Include the
 largest mandatory control/fragment header plus at least one payload byte in the MTU check;
 never accept a profile in which bootstrap control, retransmission or fragmentation cannot
@@ -1372,6 +1389,44 @@ not an aggregate reassembly manager, wire envelope, connection or automatic sche
 | Idle timeout | No valid packet for `idleTimeout` moves the connection to `timed out` and emits `onDisconnected("timeout")`. |
 | Local stalls | Drain sockets before judging ordinary connection deadlines and compensate those deadlines locally. The remote peer may still time out; ownership leases/progress evidence are never extended. Cluster application dispatch remains behind grant revalidation; see [Resilience](Resilience.md#stall-tolerance). |
 | Explicit ping | A timestamped ping/pong pair on the control stream feeds clock synchronization in the session layer. |
+
+### Implemented liveness tracker
+
+`statesync.connection.Liveness:new({ budget = budget, now = now, idleTimeout = idle,
+progressTimeout = progress, keepAliveInterval = keepAlive, stallThreshold = stall })`
+owns one accounting item and a logger. All times are finite within the bootstrap clock
+horizon; intervals must be positive. The supplied time is a guarded monotonic observation.
+
+The connection calls `beginUpdate(now)` before receiving, calls `recordPacket(progress?,
+fresh?)` only for fully validated packets, and calls `finishUpdate(true)` after completing
+its bounded receive drain. `finishUpdate(false)` refuses to judge deadlines and keeps the
+receive phase open. Invalid packets must not be recorded. Valid traffic resets ordinary
+idle time, while progress advances only when the caller provides a strictly increasing
+counter and independently establishes its freshness. A larger counter in buffered or
+replayed traffic alone is not proof of fresh peer progress. The tracker cannot establish
+freshness or authenticate packets itself.
+
+Frame intervals strictly greater than `stallThreshold` do not advance ordinary idle time;
+they never extend the progress deadline. If no fresh progress is proved within
+`progressTimeout`, a long local stall can therefore still trigger `progress_timeout`, even
+when the ordinary idle timer is compensated. Once the drain finishes, expiry returns
+`idle_timeout` or `progress_timeout` and fences further use. The connection must map the
+result to its lifecycle and send-handle outcomes; this helper does not disconnect a peer.
+
+After a successful `finishUpdate(true)`, `getActiveTime()` returns nondecreasing seconds
+since construction excluding compensated stalls. Use this same time domain for admission,
+retry and delivery deadlines on ordinary reliable-message and fragment owners; do not mix
+it with absolute wall-clock observations. It refuses while a receive drain is pending or
+after timeout. The connection must still drive each reliable owner and fail the whole
+connection when a delivery expires.
+
+`keepAliveDue()` reads whether the current observation is at least one interval after the
+last accepted send. After the drain and timeout decision, `recordSent()` records an accepted
+datagram at that observation; a rejected send must not reset the timer. Neither method sends
+a packet. The caller must provide packet construction, progress fields, actual clock
+observations and work budgets. This helper does not automatically drive retransmission,
+prove a drain barrier, or extend authority leases. Disposal releases owned resources with
+explicit retryable failure.
 
 ### Implemented round-trip estimator
 

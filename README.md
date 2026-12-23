@@ -141,8 +141,9 @@ also handle connection failure, shutdown, authentication, and authorization.
 
 The repository currently contains bounded core primitives, codecs and compiled
 formats, in-memory and UDP datagram transports, routing-envelope, connected-header,
-profiled message/fragment headers, packet-outcome and message associations, round-trip estimation and retry backoff,
-adaptive send-budget, receive-side
+profiled message/fragment headers, numeric profile-width selection, packet-outcome and message associations,
+round-trip estimation and retry backoff,
+adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
 bounded fragment reassembly and sequenced-filter primitives,
 local message declarations, freeze, per-owner bindings and bounded type-descriptor reconstruction,
