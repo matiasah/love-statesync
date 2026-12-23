@@ -92,6 +92,7 @@ build = {
         ["statesync.connection.SequencedWindow"] = "src/statesync/connection/SequencedWindow.lua",
         ["statesync.connection.MessageHeader"] = "src/statesync/connection/MessageHeader.lua",
         ["statesync.connection.FragmentHeader"] = "src/statesync/connection/FragmentHeader.lua",
+        ["statesync.connection.FragmentEnvelope"] = "src/statesync/connection/FragmentEnvelope.lua",
         ["statesync.schema.StreamMap"] = "src/statesync/schema/StreamMap.lua",
         ["statesync.schema.Identifier"] = "src/statesync/schema/Identifier.lua",
         ["statesync.schema.MessageType"] = "src/statesync/schema/MessageType.lua",

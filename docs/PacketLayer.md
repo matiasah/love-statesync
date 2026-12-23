@@ -1,7 +1,8 @@
 # Packet layer
 
 > **Status: L1 datagram transports, bounded network conditioning, routing-prefix,
-> connected-header, message/fragment headers, numeric bootstrap offers and profile-width/vector/fragment selection,
+> connected-header, message/fragment headers, versioned fragment-envelope framing,
+> numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
 > ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
@@ -730,6 +731,37 @@ fragment type. The caller must enforce the negotiated fragment-count and block-s
 limits and validate the versioned parent-message identity, geometry, payload, packet
 authentication and all other packet frames. This codec does not define or parse the
 complete fragment envelope, negotiate a profile, or establish a connection.
+
+#### Implemented fragment parent envelope
+
+`statesync.connection.FragmentEnvelope:new({ budget = budget, fragments = fragmentHeader,
+messages = messageHeader, maximumBytes = blockLimit, maximumFragments = countLimit,
+maximumFragmentBytes = fragmentLimit })` borrows the two selected profile codecs and owns
+one metadata item and a logger. Its standalone version-one encoding follows the outer
+fragment type with the profiled fragment identity, a version byte `1`, the original
+profiled type and delivery fields, a four-byte little-endian total parent length, a
+two-byte little-endian nominal fragment length, and the exact fragment data slice.
+Only reliable and ordered parents are allowed. The declared count must equal
+`ceil(totalBytes / fragmentBytes)`, and the final slice must have the corresponding
+remaining length. The caller must include the version, parent fields and six geometry
+bytes in the fixed overhead passed to `FragmentProfile.solve`.
+
+`write(writer, block, index, parentType, mode, stream, id, parentBytes, fragmentBytes)`
+preflights the entire envelope and copies only the selected slice of the borrowed parent.
+`begin(reader)` parses the identity and returns the parent type; after resolving that
+type's delivery mode, `finish(mode)` validates the rest and returns the parent identity,
+geometry and the data's absolute offset and length in the reader's input. These offsets
+borrow the input: consumers must separately admit any retained copy. `abort()` rejects an
+unresolved type and rolls back the reader. Malformed or truncated envelopes restore the
+original cursor and leave its error sticky. The reader and both codecs are exclusively
+borrowed during a pending parse, and the caller must keep the reader's complete input
+accounted until `finish()` or `abort()` releases it. Changing the reader invalidates the parse. `dispose()`
+refuses pending reads and supports retry after cleanup failure.
+
+This framing does not authenticate packets, resolve the parent type, allocate blocks,
+compare metadata across fragments, suppress completed-parent duplicates, negotiate the
+profile, or acknowledge packets. The connection must perform those gates and pre-admit
+all reliable packet obligations before publishing or acknowledging any fragment.
 
 The default one-session profile preserves this framing. Explicitly negotiated
 multi-session framing uses a versioned session-qualified envelope or bound stream for

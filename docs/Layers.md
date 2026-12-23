@@ -2,7 +2,8 @@
 
 > **Status: partially implemented.** Foundation primitives, parts of telemetry and
 > codecs, standalone spatial transforms, an initial in-memory/UDP transport, and a
-> routing-envelope, connected-header, message/fragment headers, numeric bootstrap offers and profile-width/vector/fragment selection,
+> routing-envelope, connected-header, message/fragment headers, fragment-envelope framing,
+> numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association,
 > round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
 > acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
