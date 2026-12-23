@@ -1,0 +1,442 @@
+--- Exercises complete packet-body parsing and transactional admission.
+
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local Reservation = require("statesync.core.Reservation")
+local RingBuffer = require("statesync.core.RingBuffer")
+local Reader = require("statesync.codec.ByteReader")
+local Writer = require("statesync.codec.ByteWriter")
+local T = require("statesync.codec.WireTypes")
+local Schema = require("statesync.schema.Schema")
+local MessageBinding = require("statesync.schema.MessageBinding")
+local MemoryNetwork = require("statesync.transport.MemoryNetwork")
+local MemoryTransport = require("statesync.transport.MemoryTransport")
+local UdpTransport = require("statesync.transport.UdpTransport")
+local Envelope = require("statesync.connection.RoutingEnvelope")
+local AckWindow = require("statesync.connection.AckWindow")
+local PacketHeader = require("statesync.connection.PacketHeader")
+local MessageHeader = require("statesync.connection.MessageHeader")
+local PacketAdmission = require("statesync.connection.PacketAdmission")
+local ReliableReceiver = require("statesync.connection.ReliableReceiver")
+local OrderedWindow = require("statesync.connection.OrderedWindow")
+local SequencedWindow = require("statesync.connection.SequencedWindow")
+local PacketReceiver = require("statesync.connection.PacketReceiver")
+
+--- Registers integrated message-body and admission cases.
+--- @return nil
+describe("PacketReceiver", function()
+    local budget, schema, binding, reader, writer, header, acks, admission, reliable, ordered, receiver, output, sequenced
+    local firstCodec, secondCodec, thirdCodec, fourthCodec, declarations, release, udpOwners
+
+    --- Creates selected codecs and bounded receive owners.
+    --- @return nil
+    before_each(function()
+        budget = Budget:new({ limits = Limits:new({ items = 4096, bytes = 8192 }) })
+        udpOwners = {}
+        schema = Schema:new({ budget = budget, maximumMessages = 4, maximumFields = 1, maximumBytes = 256 })
+        schema:message("First", "reliable"):field("value", T.uint8)
+        schema:message("Second", "ordered", "events"):field("value", T.bool)
+        schema:message("Third", "unreliable"):field("value", T.uint8)
+        schema:message("Fourth", "sequenced", "latest"):field("value", T.uint8)
+        assert.is_true(schema:freeze())
+        binding = MessageBinding:new({ schema = schema, budget = budget, maximumTypeId = 31,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ "ready", 4 }, { binding:step(4) })
+        firstCodec, secondCodec = assert(binding:get(16)), assert(binding:get(17))
+        thirdCodec, fourthCodec = assert(binding:get(18)), assert(binding:get(19))
+        reader = Reader:new({ budget = budget, maximumBytes = 128 })
+        writer = Writer:new({ budget = budget, capacity = 128 })
+        header = MessageHeader:new({
+            budget = budget, typeBits = 5, typeMaximum = 31, streamBits = 5, streamMaximum = 31,
+            sequencedBits = 8, sequencedMaximum = 255, reliableBits = 8, reliableMaximum = 255,
+            orderedBits = 8, orderedMaximum = 255,
+        })
+        acks = AckWindow:new({ budget = budget, width = 8, maximum = 255 })
+        admission = PacketAdmission:new({ budget = budget, acknowledgements = acks, maximumOwners = 3 })
+        reliable = ReliableReceiver:new({ budget = budget, capacity = 2, maximumBytes = 32, maximumSequence = 255 })
+        ordered = OrderedWindow:new({ budget = budget, capacity = 2, maximumBytes = 32, maximumSequence = 255 })
+        sequenced = SequencedWindow:new({ budget = budget, maximumSequence = 255 })
+        output = RingBuffer:new({ budget = budget, capacity = 4, maximumBytes = 64 })
+        declarations = {
+            { typeId = 16, mode = "reliable", codec = firstCodec, receiver = reliable },
+            { typeId = 17, mode = "ordered", stream = 1, codec = secondCodec, receiver = ordered },
+            { typeId = 18, mode = "unreliable", codec = thirdCodec },
+            { typeId = 19, mode = "sequenced", stream = 2, codec = fourthCodec, receiver = sequenced },
+        }
+        receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+            bindings = declarations, maximumFrames = 4, maximumFrameBytes = 16 })
+        release = Reservation.release
+    end)
+
+    --- Releases all owned resources after each case.
+    --- @return nil
+    after_each(function()
+        Reservation.release = release
+        for _, transport in ipairs(udpOwners) do assert.is_true(transport:close().ok) end
+        receiver:dispose()
+        assert.is_true(reliable:fail())
+        assert.is_true(ordered:fail())
+        assert.is_true(reliable:dispose())
+        assert.is_true(ordered:dispose())
+        admission:dispose()
+        assert.is_true(sequenced:dispose())
+        while output:pop() do end
+        assert.is_true(output:dispose().ok)
+        acks:dispose()
+        header:dispose()
+        reader:dispose()
+        writer:dispose()
+        binding:dispose()
+        schema:dispose()
+        assert.equals(0, budget:getActiveReservations())
+        assert.is_true(budget:dispose().ok)
+    end)
+
+    --- Encodes a reliable message followed by an ordered boolean message.
+    --- @param stream integer Ordered stream ID.
+    --- @return string bytes Complete unfragmented packet body.
+    local function body(stream)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "reliable", 16, nil, 0))
+        assert.is_true(firstCodec:write(writer, 97))
+        assert.is_true(header:write(writer, "ordered", 17, stream, 0))
+        assert.is_true(secondCodec:write(writer, true))
+        return writer:finish()
+    end
+
+    --- Encodes all four delivery modes in a single packet body.
+    --- @param sequence integer Sequenced-message ID.
+    --- @return string bytes Complete mixed packet body.
+    local function mixed(sequence)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "reliable", 16, nil, 0))
+        assert.is_true(firstCodec:write(writer, 97))
+        assert.is_true(header:write(writer, "sequenced", 19, 2, sequence))
+        assert.is_true(fourthCodec:write(writer, 6))
+        assert.is_true(header:write(writer, "unreliable", 18, nil, nil))
+        assert.is_true(thirdCodec:write(writer, 5))
+        assert.is_true(header:write(writer, "ordered", 17, 1, 0))
+        assert.is_true(secondCodec:write(writer, true))
+        return writer:finish()
+    end
+
+    --- All four delivery modes share packet admission, while sequenced staleness is per stream.
+    --- @return nil
+    it("admits mixed delivery modes and drops stale sequenced frames", function()
+        assert.is_true(reader:reset(mixed(4)))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0) })
+        assert.same({ true, 0 }, { acks:getAck() })
+        assert.equals(4, sequenced:getHighest())
+        assert.equals("\19\130\0\6", output:pop())
+        assert.equals("\18\5", output:pop())
+        assert.is_nil(output:pop())
+        local _, _, firstLease = reliable:pop()
+        local _, _, secondLease = ordered:pop()
+        assert.is_true(firstLease:release().ok)
+        assert.is_true(secondLease:release().ok)
+
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "sequenced", 19, 2, 3))
+        assert.is_true(fourthCodec:write(writer, 7))
+        assert.is_true(header:write(writer, "unreliable", 18, nil, nil))
+        assert.is_true(thirdCodec:write(writer, 8))
+        assert.is_true(reader:reset(writer:finish()))
+        assert.same({ true, "new" }, { receiver:receive(reader, 1) })
+        assert.equals(4, sequenced:getHighest())
+        assert.equals("\18\8", output:pop())
+        assert.is_nil(output:pop())
+    end)
+
+    --- Queue pressure rejects and rolls back every delivery mode until output becomes available.
+    --- @return nil
+    it("rolls back mixed frames when unreliable output has no capacity", function()
+        for _ = 1, 4 do assert.is_true(output:push("x", 1).ok) end
+        local bytes = mixed(4)
+        assert.is_true(reader:reset(bytes))
+        assert.same({ false, "packet_output_full" }, { receiver:receive(reader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.is_nil(sequenced:getHighest())
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+        for _ = 1, 4 do assert.equals("x", output:pop()) end
+
+        assert.is_true(reader:reset(bytes))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0) })
+        assert.equals(4, sequenced:getHighest())
+        assert.equals("\19\130\0\6", output:pop())
+        assert.equals("\18\5", output:pop())
+        local _, _, firstLease = reliable:pop()
+        local _, _, secondLease = ordered:pop()
+        assert.is_true(firstLease:release().ok)
+        assert.is_true(secondLease:release().ok)
+    end)
+
+    --- A late malformed frame discards output staged earlier in the packet.
+    --- @return nil
+    it("does not publish unreliable output or sequence progress on a later parse error", function()
+        local bytes = mixed(4)
+        assert.is_true(reader:reset(bytes:sub(1, #bytes - 1)))
+        assert.same({ false, "truncated_input" }, { receiver:receive(reader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.is_nil(sequenced:getHighest())
+        assert.is_nil(output:pop())
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+    end)
+
+    --- Output appended during publication is removed if packet commit refuses.
+    --- @return nil
+    it("restores existing output if packet admission fails after appends", function()
+        assert.is_true(output:push("first", 5).ok)
+        assert.is_true(output:push("second", 6).ok)
+        assert.is_true(output:push("existing", 8).ok)
+        assert.equals("first", output:pop())
+        assert.equals("second", output:pop())
+        assert.is_true(reader:reset(mixed(4)))
+        local commit = PacketAdmission.commit
+        PacketAdmission.commit = function() return false, "injected_commit_refusal" end
+        local accepted, reason = receiver:receive(reader, 0)
+        PacketAdmission.commit = commit
+        assert.is_false(accepted)
+        assert.equals("injected_commit_refusal", reason)
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.is_nil(sequenced:getHighest())
+        assert.equals("existing", output:pop())
+        assert.is_nil(output:pop())
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+    end)
+
+    --- A real memory datagram is parsed using independently bound schema codecs.
+    --- @return nil
+    it("admits four-mode coalesced frames over memory transport and suppresses a duplicate packet", function()
+        local network = MemoryNetwork:new()
+        local client, server = MemoryTransport:new({ network = network }), MemoryTransport:new({ network = network })
+        local clientAddress = assert(client:bind("client", 24001).value)
+        local serverAddress = assert(server:bind("server", 24002).value)
+        local packet = mixed(4)
+        assert.is_true(writer:reset())
+        assert.is_true(Envelope.writeConnected(writer, "test"))
+        local senderAcks = AckWindow:new({ budget = budget, width = 8, maximum = 255 })
+        local packetHeader = PacketHeader:new({ budget = budget, kindBits = 2, flagBits = 2,
+            packetBits = 8, ackBits = 8, ackValidBit = 0 })
+        assert.is_true(packetHeader:write(writer, 1, 0, 0, senderAcks))
+        assert.is_true(writer:writeBytes(packet))
+        local datagram = writer:finish()
+
+        for attempt = 1, 2 do
+            assert.is_true(client:send(datagram, serverAddress).ok)
+            local bytes, source = server:receive()
+            assert.equals(clientAddress.key, source.key)
+            local kind, _, _, offset = Envelope.inspect(bytes)
+            assert.equals("connected", kind)
+            assert.is_true(reader:reset(bytes, offset))
+            local ok, _, _, sequence = packetHeader:read(reader)
+            assert.is_true(ok)
+            assert.same({ true, attempt == 1 and "new" or "duplicate" }, { receiver:receive(reader, sequence) })
+        end
+        assert.same({ true, 0 }, { acks:getAck() })
+        local id, payload, lease = reliable:pop()
+        assert.equals(0, id)
+        assert.equals("\16\0\97", payload)
+        assert.is_true(lease:release().ok)
+        id, payload, lease = ordered:pop()
+        assert.equals(0, id)
+        assert.equals("\17\1\0\1", payload)
+        assert.is_true(lease:release().ok)
+        assert.same({ nil, nil, nil, "ordered_message_pending" }, { ordered:pop() })
+        assert.equals("\19\130\0\6", output:pop())
+        assert.equals("\18\5", output:pop())
+        assert.is_nil(output:pop())
+        packetHeader:dispose()
+        senderAcks:dispose()
+        assert.is_true(client:close().ok)
+        assert.is_true(server:close().ok)
+        assert.is_true(network:dispose().ok)
+    end)
+
+    --- Two independent receive stacks exchange all four modes over real UDP loopback.
+    --- @return nil
+    it("admits four-mode frames in both directions over IPv4 loopback", function()
+        local available, socket = pcall(require, "socket")
+        if not available then pending("LuaSocket is unavailable"); return end
+        local client, server = UdpTransport:new(), UdpTransport:new()
+        udpOwners = { client, server }
+        local clientAddress = assert(client:bind("127.0.0.1", 0).value)
+        local serverAddress = assert(server:bind("127.0.0.1", 0).value)
+        local remoteAcks = AckWindow:new({ budget = budget, width = 8, maximum = 255 })
+        local remoteAdmission = PacketAdmission:new({ budget = budget, acknowledgements = remoteAcks, maximumOwners = 3 })
+        local remoteReliable = ReliableReceiver:new({ budget = budget, capacity = 2,
+            maximumBytes = 32, maximumSequence = 255 })
+        local remoteOrdered = OrderedWindow:new({ budget = budget, capacity = 2, maximumBytes = 32, maximumSequence = 255 })
+        local remoteSequenced = SequencedWindow:new({ budget = budget, maximumSequence = 255 })
+        local remoteOutput = RingBuffer:new({ budget = budget, capacity = 4, maximumBytes = 64 })
+        local remote = PacketReceiver:new({ budget = budget, header = header, admission = remoteAdmission,
+            output = remoteOutput, maximumFrames = 4, maximumFrameBytes = 16, bindings = {
+                { typeId = 16, mode = "reliable", codec = firstCodec, receiver = remoteReliable },
+                { typeId = 17, mode = "ordered", stream = 1, codec = secondCodec, receiver = remoteOrdered },
+                { typeId = 18, mode = "unreliable", codec = thirdCodec },
+                { typeId = 19, mode = "sequenced", stream = 2, codec = fourthCodec, receiver = remoteSequenced },
+            } })
+        local packetHeader = PacketHeader:new({ budget = budget, kindBits = 2, flagBits = 2,
+            packetBits = 8, ackBits = 8, ackValidBit = 0 })
+        local bytes = mixed(4)
+
+        --- Sends one packet and receives its four-mode body on the other stack.
+        --- @param source SyncUdpTransport Sending transport.
+        --- @param destination SyncUdpTransport Receiving transport.
+        --- @param destinationAddress SyncAddress Receiver endpoint.
+        --- @param localAcks SyncAckWindow Sender's receive acknowledgement window.
+        --- @param target SyncPacketReceiver Target body receiver.
+        --- @return nil
+        local function exchange(source, destination, destinationAddress, localAcks, target)
+            assert.is_true(writer:reset())
+            assert.is_true(Envelope.writeConnected(writer, "test"))
+            assert.is_true(packetHeader:write(writer, 1, 0, 0, localAcks))
+            assert.is_true(writer:writeBytes(bytes))
+            assert.is_true(source:send(writer:finish(), destinationAddress).ok)
+            local readable = socket.select({ destination._socket }, nil, 1)
+            assert.is_truthy(readable and readable[1], "udp_loopback_timeout")
+            local datagram, address = destination:receive()
+            assert.equals(source:getLocalAddress().key, address.key)
+            local kind, _, _, offset = Envelope.inspect(datagram)
+            assert.equals("connected", kind)
+            assert.is_true(reader:reset(datagram, offset))
+            local ok, _, _, sequence = packetHeader:read(reader)
+            assert.is_true(ok)
+            assert.same({ true, "new" }, { target:receive(reader, sequence) })
+        end
+
+        exchange(client, server, serverAddress, acks, remote)
+        exchange(server, client, clientAddress, remoteAcks, receiver)
+        for _, values in ipairs({
+            { reliable, ordered, output, sequenced }, { remoteReliable, remoteOrdered, remoteOutput, remoteSequenced },
+        }) do
+            local _, _, firstLease = values[1]:pop()
+            local _, _, secondLease = values[2]:pop()
+            assert.is_true(firstLease:release().ok)
+            assert.is_true(secondLease:release().ok)
+            assert.equals("\19\130\0\6", values[3]:pop())
+            assert.equals("\18\5", values[3]:pop())
+            assert.equals(4, values[4]:getHighest())
+        end
+        remote:dispose()
+        assert.is_true(remoteReliable:dispose())
+        assert.is_true(remoteOrdered:dispose())
+        assert.is_true(remoteSequenced:dispose())
+        remoteAdmission:dispose()
+        remoteAcks:dispose()
+        assert.is_true(remoteOutput:dispose().ok)
+        packetHeader:dispose()
+    end)
+
+    --- A malformed later frame must roll back an earlier reliable frame.
+    --- @return nil
+    it("rejects truncation, noncanonical body padding and wrong streams atomically", function()
+        local good = body(1)
+        local samples = {
+            { good:sub(1, #good - 1), "truncated_input" },
+            { good:sub(1, #good - 1) .. "\2", "nonzero_padding" },
+            { body(2), "packet_wrong_stream" },
+        }
+        for _, sample in ipairs(samples) do
+            assert.is_true(reader:reset(sample[1]))
+            assert.same({ false, sample[2] }, { receiver:receive(reader, 0) })
+            assert.same({ false, 0 }, { acks:getAck() })
+            assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+        end
+        assert.is_true(reader:reset(good))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0) })
+        local _, _, firstLease = reliable:pop()
+        local _, _, secondLease = ordered:pop()
+        assert.is_true(firstLease:release().ok)
+        assert.is_true(secondLease:release().ok)
+    end)
+
+    --- Failed rollback remains retryable and does not acknowledge the malformed packet.
+    --- @return nil
+    it("retains a failed rollback for explicit retry", function()
+        local bytes = body(1)
+        assert.is_true(reader:reset(bytes:sub(1, #bytes - 1)))
+        Reservation.release = function() error("injected_release_failure") end
+        local accepted, reason, original = receiver:receive(reader, 0)
+        Reservation.release = release
+        assert.is_false(accepted)
+        assert.equals("packet_rollback_failed", reason)
+        assert.equals("truncated_input", original)
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.is_true(receiver:abort())
+        assert.is_true(reader:reset(bytes))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0) })
+        local _, _, firstLease = reliable:pop()
+        local _, _, secondLease = ordered:pop()
+        assert.is_true(firstLease:release().ok)
+        assert.is_true(secondLease:release().ok)
+    end)
+
+    --- Ambiguous ordered namespaces and repeated type IDs cannot be bound.
+    --- @return nil
+    it("rejects duplicate types and inconsistent ordered stream ownership", function()
+        local duplicate = {
+            declarations[1], { typeId = 16, mode = "ordered", stream = 1, codec = secondCodec, receiver = ordered },
+        }
+        assert.has_error(function()
+            PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+                bindings = duplicate, maximumFrames = 2, maximumFrameBytes = 16 })
+        end, "duplicate_packet_type")
+        local aliases = {
+            declarations[2], { typeId = 18, mode = "ordered", stream = 2, codec = secondCodec, receiver = ordered },
+        }
+        assert.has_error(function()
+            PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+                bindings = aliases, maximumFrames = 2, maximumFrameBytes = 16 })
+        end, "inconsistent_ordered_packet_stream")
+    end)
+
+    --- Limits and unknown types reject the packet without publishing earlier frames.
+    --- @return nil
+    it("enforces frame count, frame size and selected type limits", function()
+        local bytes = body(1)
+        assert.is_true(reader:reset(bytes:sub(1, 3) .. "\31"))
+        assert.same({ false, "packet_unknown_type" }, { receiver:receive(reader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+
+        receiver:dispose()
+        receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+            bindings = declarations, maximumFrames = 1, maximumFrameBytes = 16 })
+        assert.is_true(reader:reset(bytes))
+        assert.same({ false, "packet_frame_limit" }, { receiver:receive(reader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+
+        receiver:dispose()
+        receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+            bindings = declarations, maximumFrames = 2, maximumFrameBytes = 2 })
+        assert.is_true(reader:reset(bytes))
+        assert.same({ false, "packet_frame_too_large" }, { receiver:receive(reader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.same({ nil, nil, nil, "reliable_message_pending" }, { reliable:pop() })
+    end)
+
+    --- The receiver keeps its own selected mapping rather than mutable caller records.
+    --- @return nil
+    it("uses the mapping snapshot even if caller declarations change", function()
+        local bytes = body(1)
+        declarations[1].typeId, declarations[1].codec = 25, secondCodec
+        declarations[2].stream = 7
+        assert.is_true(reader:reset(bytes))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0) })
+        local _, _, firstLease = reliable:pop()
+        local _, _, secondLease = ordered:pop()
+        assert.is_true(firstLease:release().ok)
+        assert.is_true(secondLease:release().ok)
+    end)
+
+    --- The body size check applies before parsing or packet admission.
+    --- @return nil
+    it("rejects oversized packet-body slices before recording an acknowledgement", function()
+        local largeReader = Reader:new({ budget = budget, maximumBytes = 1201 })
+        assert.is_true(largeReader:reset(string.rep("\0", 1201)))
+        assert.same({ false, "packet_too_large" }, { receiver:receive(largeReader, 0) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        largeReader:dispose()
+    end)
+end)

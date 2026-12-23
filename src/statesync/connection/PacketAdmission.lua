@@ -1,4 +1,4 @@
---- Coordinates reliable receive obligations before admitting a packet acknowledgement.
+--- Coordinates reliable and sequenced receive state before admitting a packet acknowledgement.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -7,18 +7,19 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 local AckWindow = require("statesync.connection.AckWindow")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
+local SequencedWindow = require("statesync.connection.SequencedWindow")
 
 --- @class SyncPacketAdmissionOptions
 --- @field budget SyncBudget Borrowed items accounting scope.
 --- @field acknowledgements SyncAckWindow Exclusively borrowed receive acknowledgement window.
---- @field maximumOwners integer Maximum reliable receive owners touched by one packet, 1 through 256.
+--- @field maximumOwners integer Maximum receive owners touched by one packet, 1 through 256.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncPacketAdmission
 --- @field protected logger SyncLogger? Owned diagnostic handle.
 --- @field private _reservation SyncReservation? Owned fixed metadata reservation.
 --- @field private _acknowledgements SyncAckWindow? Borrowed acknowledgement window.
---- @field private _owners table<integer, SyncReliableReceiver|SyncOrderedWindow|false>? Preallocated participant slots.
+--- @field private _owners table<integer, SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|false>? Participants.
 --- @field private _capacity integer Maximum participants in one packet.
 --- @field private _count integer Number of open participant transactions.
 --- @field private _sequence integer? Packet sequence being staged.
@@ -74,6 +75,15 @@ function PacketAdmission:_initialize(parent)
     self.logger = LoggerFactory.derive(parent, "PacketAdmission")
 end
 
+--- Resolves one supported receive participant without accepting unrelated owners.
+--- @param owner any Candidate receive owner.
+--- @return table? class Matching concrete owner class, absent when unsupported.
+function PacketAdmission._class(owner)
+    if Class.isInstance(owner, ReliableReceiver) then return ReliableReceiver end
+    if Class.isInstance(owner, OrderedWindow) then return OrderedWindow end
+    if Class.isInstance(owner, SequencedWindow) then return SequencedWindow end
+end
+
 --- Classifies an authenticated packet before staging its frames.
 --- The caller must validate the entire packet before commit and exclusively borrow the acknowledgement window.
 --- @param sequence any Packet sequence in the negotiated non-wrapping range.
@@ -88,22 +98,24 @@ function PacketAdmission:begin(sequence)
     return true, "new"
 end
 
---- Stages one unfragmented reliable or ordered frame in its matching receive owner.
+--- Stages one reliable, ordered or sequenced identity in its matching receive owner.
 --- Each owner is exclusively borrowed until commit or successful abort.
---- @param owner SyncReliableReceiver|SyncOrderedWindow Target receive owner.
+--- Sequenced payloads must be separately admitted before commit.
+--- @param owner SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow Target receive owner.
 --- @param id any Delivery sequence for that owner.
---- @param payload any Complete immutable retained message bytes.
---- @return boolean accepted Whether the frame was staged or already accepted.
---- @return string status new, duplicate, or a stable refusal.
+--- @param payload any Complete immutable retained message bytes, or nil for sequenced identities.
+--- @return boolean accepted Whether the identity was valid, including duplicates or stale values.
+--- @return string status new, duplicate, stale, or a stable refusal.
 function PacketAdmission:stage(owner, id, payload)
     if self._closed or self._failed then return false, "packet_admission_closed" end
     if self._busy or self._aborting then return false, "packet_admission_in_use" end
     if self._sequence == nil then return false, "packet_admission_not_started" end
     if self._rejected then return false, "packet_admission_rejected" end
-    local class
-    if Class.isInstance(owner, ReliableReceiver) then class = ReliableReceiver
-    elseif Class.isInstance(owner, OrderedWindow) then class = OrderedWindow
-    else self._rejected = true; return false, "invalid_packet_admission_owner" end
+    local class = PacketAdmission._class(owner)
+    if not class or (class == SequencedWindow and payload ~= nil) then
+        self._rejected = true
+        return false, "invalid_packet_admission_owner"
+    end
     local found = false
     for index = 1, self._count do
         if self._owners[index] == owner then found = true; break end
@@ -144,7 +156,7 @@ function PacketAdmission:commit()
     self._busy = true
     while self._count > 0 do
         local owner = self._owners[self._count]
-        local class = Class.isInstance(owner, ReliableReceiver) and ReliableReceiver or OrderedWindow
+        local class = PacketAdmission._class(owner)
         local committed = class.commitPacket(owner)
         if not committed then
             self._busy, self._failed = false, true
@@ -170,7 +182,7 @@ function PacketAdmission:abort()
     self._busy, self._aborting = true, true
     while self._count > 0 do
         local owner = self._owners[self._count]
-        local class = Class.isInstance(owner, ReliableReceiver) and ReliableReceiver or OrderedWindow
+        local class = PacketAdmission._class(owner)
         if owner._staging then
             local released = class.abortPacket(owner)
             if not released then self._busy = false; return false, "packet_admission_rollback_failed" end

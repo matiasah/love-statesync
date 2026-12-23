@@ -101,6 +101,11 @@ ordered packet over an in-memory datagram pair, verifies all-or-none admission w
 one owner is full, retries the packet, and checks participant limits and rollback
 cleanup. The fixture supplies framing manually and does not test authentication,
 fragment obligations or a connection runtime.
+`spec/statesync/connection/PacketReceiver_spec.lua` uses compiled schema codecs and
+memory datagrams plus bidirectional real IPv4 UDP loopback to check coalesced four-mode
+body parsing, duplicate and stale filtering, queue backpressure, malformed-frame
+rollback, mapping validation and rollback retry. The fixture assembles packet headers
+manually; it does not test authentication, fragmentation or an endpoint.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
 cleanup retry. It does not test a schema compiler or manifest.

@@ -75,6 +75,7 @@ build = {
         ["statesync.connection.RoutingEnvelope"] = "src/statesync/connection/RoutingEnvelope.lua",
         ["statesync.connection.AckWindow"] = "src/statesync/connection/AckWindow.lua",
         ["statesync.connection.PacketAdmission"] = "src/statesync/connection/PacketAdmission.lua",
+        ["statesync.connection.PacketReceiver"] = "src/statesync/connection/PacketReceiver.lua",
         ["statesync.connection.PacketHeader"] = "src/statesync/connection/PacketHeader.lua",
         ["statesync.connection.PacketTracker"] = "src/statesync/connection/PacketTracker.lua",
         ["statesync.connection.PacketReferences"] = "src/statesync/connection/PacketReferences.lua",

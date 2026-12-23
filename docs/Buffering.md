@@ -28,6 +28,9 @@ reserves fixed window metadata and actual admitted payload bytes; acknowledgemen
 individual messages but cannot advance past a missing earlier ID.
 The [packet association owner](PacketLayer.md#implemented-packet-to-message-associations)
 pre-admits bounded reference slots and keeps resolved records until their outcomes are polled.
+The [unfragmented packet-body receiver](PacketLayer.md#implemented-unfragmented-packet-body-receiver)
+reserves fixed mapping/staging slots and a 1200-byte temporary-frame allowance; its
+borrowed output queue and reliable receive owners account retained frames separately.
 The [reliable-unordered receiver](PacketLayer.md#implemented-reliable-unordered-receive-retention)
 separately bounds its deduplication horizon, staged/queued delivery slots and payload bytes.
 The [reliable block sender](PacketLayer.md#implemented-reliable-block-send-retention)

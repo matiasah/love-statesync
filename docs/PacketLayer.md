@@ -1375,13 +1375,14 @@ not implement reassembly, authentication, packet ACKs or an endpoint.
 
 `statesync.connection.PacketAdmission:new({ budget = budget,
 acknowledgements = ackWindow, maximumOwners = count })` coordinates the existing
-reliable-unordered and ordered receive owners for one packet. It reserves `count + 1`
+reliable-unordered, ordered and sequenced receive owners for one packet. It reserves `count + 1`
 metadata items, with 1–256 owners per packet. It borrows the ACK window and each
 participating receiver exclusively until the transaction ends.
 
 `begin(sequence)` classifies the packet without recording an ACK; a duplicate opens no
 transaction. After authenticating the packet, the caller validates its complete framing
-and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame.
+and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame;
+for a sequenced frame, pass `nil` for payload and separately admit new output.
 Repeated use of an owner consumes only one participant slot. Any refusal fences the
 packet until `abort()` rolls back every staged owner; failed rollback must be retried.
 After all other packet obligations have also been admitted, `commit()` publishes the
@@ -1390,10 +1391,56 @@ invariant failure during publication, requires terminal connection failure;
 `abort()` releases any still-staged owners, but already committed owners must be
 failed and cleaned up separately. `dispose()` requires no pending transaction.
 
-This coordinator does **not** authenticate packets, parse frames, handle sequenced
-traffic or reassembly, pre-admit completed fragment output, or provide an endpoint.
+This coordinator does **not** authenticate packets, parse frames, retain sequenced
+payloads, handle reassembly, pre-admit completed fragment output, or provide an endpoint.
 The eventual connection must ensure those other obligations succeed before calling
 `commit()`; using it alone does not make fragment ACKs safe.
+
+#### Implemented unfragmented packet-body receiver
+
+`statesync.connection.PacketReceiver` connects profiled message headers, compiled
+body codecs, `PacketAdmission`, and a bounded `RingBuffer` for packet bodies with
+unfragmented frames of all four delivery modes. Construct it with a borrowed `header`,
+an exclusively borrowed `admission` and `output` queue, an items/bytes `budget`,
+`maximumFrames` (1–256), `maximumFrameBytes` (1–1200), and a dense `bindings` array.
+Each binding contains `typeId`, `mode` and `codec`. Reliable types also supply a
+`ReliableReceiver`; ordered and sequenced types supply their `stream` and respective
+`OrderedWindow` or `SequencedWindow`; unreliable types supply neither.
+All reliable types must share one receiver; each stream within a delivery mode maps
+to exactly one corresponding owner, and an owner cannot represent two streams.
+Bindings are copied and remain tied to their borrowed codecs and receive owners.
+The receiver reserves `1 + 5 * bindingCount + maximumFrames` items and 1200 bytes
+for staged frames and temporary copies; each reliable owner and the output queue
+separately admit retained payload.
+
+After authenticating the whole datagram, checking its routing, packet kind and peer,
+the caller passes a `ByteReader` positioned at a bounded packet-body slice and the
+validated packet sequence to `receive(reader, sequence)`. The reader owns/accountably
+borrows its complete input, not just that slice. The receiver checks the body is at
+most 1200 bytes, resolves each type and delivery header, checks streams, and
+uses the compiled codec's `skip` to validate each self-delimiting body and padding.
+It stages the **complete encoded frame**, including type and delivery fields, so
+consumers can resolve it again after `pop()`. Reliable and ordered frames go to their
+owners; unreliable and fresh sequenced frames go to the output queue in packet order.
+Stale sequenced frames are validated but not delivered. The consumer must independently
+admit any retained output before popping it from the queue. If output capacity is full,
+the whole packet is refused, rather than silently dropping a frame. No packet ACK is
+recorded until every frame has passed and all applicable obligations have been admitted.
+
+`receive` returns `true, "new"` for a committed packet or `true, "duplicate"`
+without parsing an already admitted packet. Refusals return `false, reason`; malformed
+or unadmitted bodies leave a sticky reader failure and require resetting the reader.
+When rollback itself fails it returns `false, "packet_rollback_failed",
+originalReason`; call `abort()` until it succeeds before reuse or `dispose()`.
+Internal or borrowed-owner invariant failures fence the receiver and require terminal
+connection cleanup. The header, coordinator, codecs and receive owners must remain
+and output queue must remain live and exclusively borrowed while a receive is active.
+
+This receiver does not authenticate, route, parse packet headers, apply peer ACKs,
+handle fragmented frames, allocate streams, retransmit, or create an endpoint. Its
+static mapping allows only one stream per type, so entity-pooled types require a
+future dynamic stream resolver rather than this receiver.
+Unknown/control types are rejected unless explicitly bound; do not pass it a fragmented packet.
 
 #### Implemented unreliable-sequenced filtering
 
