@@ -147,8 +147,8 @@ round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
 bounded fragment reassembly and sequenced-filter primitives,
-local message declarations, freeze, per-owner bindings and bounded type-descriptor reconstruction
-from complete inputs or accounted enclosing slices,
+local message declarations, freeze, per-owner bindings, bounded type-descriptor reconstruction
+and a standalone message-catalog writer and reader,
 and canonical named-stream mapping,
 disabled and bounded local duration tracing, bounded local metrics and history, and structured logging
 capture, bounded immediate fan-out with failure fencing, formatters, an asynchronous

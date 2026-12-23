@@ -162,6 +162,47 @@ reservation already transferred by `take()`.
 The decoder does not authenticate input, parse or hash a manifest, validate peer
 compatibility, bind names, or install a schema. Those remain separate required gates.
 
+### Implemented standalone message catalog
+
+`statesync.schema.MessageCatalogWriter` and `MessageCatalogReader` transfer the current
+message-declaration subset without requiring matching local declarations. This standalone
+catalog is **not the complete manifest or its wire protocol**: it does not carry origins,
+custom-type registries, components, classes, services, events, or hashes. It is not
+connected to the handshake. Integrating a complete manifest may require a new format.
+
+The version-one catalog contains `"SMC"` and version byte 1, a three-byte little-endian
+entity-pool size and a two-byte message count. Each message contains a one-byte-length
+UTF-8 name, one-byte delivery code (`0` unreliable, `1` sequenced, `2` reliable, `3`
+ordered), one-byte-length stream name (zero for absent), and a one-byte field count.
+Each field contains a one-byte-length UTF-8 name, a two-byte descriptor length, and the
+canonical version-one type descriptor. Messages and fields remain in declaration order;
+IDs are still assigned by `MessageBinding`, starting at 16.
+
+Create a writer with `MessageCatalogWriter:new({ schema = frozenSchema, writer = byteWriter,
+budget = budget })`. It retains the schema and exclusively borrows the byte-aligned writer.
+Call `step(work)` until `"ready"`; the writer can then be finalized or extended by its
+owner. A write failure is sticky, and the caller must discard or reset the incomplete
+output. Dispose the catalog writer before disposing its schema.
+
+Create a reader with `MessageCatalogReader:new({ bytes = catalogBytes, budget = budget })`.
+It charges the entire immutable input and fixed field slots before retaining them, then
+incrementally validates declarations and reconstructs types. `step(work)` accepts 1–32
+transitions; `getSchema()` borrows the fully frozen result only when ready. The reader
+retains the type reservations and schema until disposal, which requires dependent
+`MessageBinding` instances to be disposed first. Failed parsing never exposes a partial
+schema; call `dispose()` even after failure. Cleanup failures are fenced and retryable.
+The defaults allow 32 messages, 16 fields per message, 65,536 catalog/declaration bytes,
+256 nodes per type and 4,096 total streams; the constructor permits bounded overrides.
+Schema, type-decoder and stream-map reservations are additional to the catalog input and
+slot reservation. A transition can copy or compare a descriptor up to 65,535 bytes,
+and final schema freeze is a bounded but synchronous operation over all declarations;
+work units are not a per-byte CPU guarantee.
+
+The reader checks names, duplicates, delivery/stream combinations, canonical type
+descriptors, limits, truncation and trailing bytes. It does **not** authenticate its input,
+verify a schema hash or negotiate compatibility. A higher layer must perform those gates
+before trusting the resulting schema or accepting application traffic.
+
 | Kind | Lifetime | Contents |
 | --- | --- | --- |
 | **Definition** (`Schema`, `Component`, `EntityClass`, `SessionStateClass`, `Attribute`, `Operation`, `Service`, `EventType`) | Authored by the game. Frozen when a server starts or a client connects. Shared and immutable afterwards. | Names, types, options, handler methods; event classes define payloads, not class handlers |

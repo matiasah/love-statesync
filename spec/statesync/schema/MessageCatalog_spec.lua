@@ -1,0 +1,197 @@
+--- Exercises message-catalog reconstruction, interoperability and bounded hostile input.
+
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local Reservation = require("statesync.core.Reservation")
+local ByteReader = require("statesync.codec.ByteReader")
+local ByteWriter = require("statesync.codec.ByteWriter")
+local T = require("statesync.codec.WireTypes")
+local Schema = require("statesync.schema.Schema")
+local MessageBinding = require("statesync.schema.MessageBinding")
+local CatalogWriter = require("statesync.schema.MessageCatalogWriter")
+local CatalogReader = require("statesync.schema.MessageCatalogReader")
+
+--- Registers bounded message-catalog scenarios.
+--- @return nil
+describe("Message catalog", function()
+    local budget, schema, output, encoder, decoder, serverBinding, clientBinding, release
+
+    --- Creates a small frozen local schema and a generous shared accounting scope.
+    --- @return nil
+    before_each(function()
+        budget = Budget:new({ limits = Limits:new({ items = 300000, bytes = 2000000 }) })
+        schema = Schema:new({ budget = budget, maximumMessages = 5, maximumFields = 2,
+            maximumBytes = 2048, poolSize = 2 })
+        schema:message("First", "unreliable"):field("value", T.uint8)
+        schema:message("Second", "ordered", "updates"):field("value", T.optional(T.uint16))
+        schema:message("Pooled", "ordered", "entity")
+        schema:message("Latest", "sequenced", "updates")
+        schema:message("Reliable", "reliable")
+        schema:freeze()
+        output = ByteWriter:new({ budget = budget, capacity = 2048 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
+        release = Reservation.release
+    end)
+
+    --- Retires all resources in dependency order.
+    --- @return nil
+    after_each(function()
+        Reservation.release = release
+        if clientBinding then clientBinding:dispose(); clientBinding = nil end
+        if serverBinding then serverBinding:dispose(); serverBinding = nil end
+        if decoder then decoder:dispose(); decoder = nil end
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        assert.equals(0, budget:getActiveReservations())
+        assert.is_true(budget:dispose().ok)
+    end)
+
+    --- Drives a catalog writer to completion and returns its finalized bytes.
+    --- @return string bytes Encoded message catalog.
+    local function encode()
+        local state = "pending"
+        while state == "pending" do
+            local processed
+            state, processed = encoder:step(1)
+            assert.is_not_nil(state)
+            assert.equals(1, processed)
+        end
+        return assert(output:finish())
+    end
+
+    --- Drives a catalog reader to success or a stable failure.
+    --- @param reader SyncMessageCatalogReader Pending reader.
+    --- @return string? state Ready state, absent on failure.
+    --- @return integer|string outcome Work count or failure reason.
+    local function decode(reader)
+        local state, outcome = "pending", 0
+        local total = 0
+        while state == "pending" do
+            state, outcome = reader:step(1)
+            total = total + 1
+            assert.is_true(total < 1000)
+        end
+        return state, outcome
+    end
+
+    --- A remote owner reconstructs definitions and independently binds interoperable codecs.
+    --- @return nil
+    it("round-trips an independent schema and binds its message codecs", function()
+        assert.has_error(function() schema:dispose() end, "schema_binding_in_use")
+        local bytes = encode()
+        decoder = CatalogReader:new({ bytes = bytes, budget = budget })
+        assert.same({ nil, "message_catalog_pending" }, { decoder:getSchema() })
+        assert.equals("ready", decode(decoder))
+        local remote = assert(decoder:getSchema())
+        assert.is_not.equal(schema, remote)
+        assert.equals(1, remote:getStreamId("updates"))
+        assert.equals(2, remote:getEntityStreamId(0))
+        assert.equals(3, remote:getEntityStreamId(1))
+        local name, wireType = remote:getMessage("Second"):getField(1)
+        assert.equals("value", name)
+        assert.equals(T.optional(T.uint16):getSignature(), wireType:getSignature())
+        local options = { budget = budget, maximumTypeId = 20, maximumUnreliableBytes = 8,
+            maximumReliableBytes = 8 }
+        options.schema = schema
+        serverBinding = MessageBinding:new(options)
+        options.schema = remote
+        clientBinding = MessageBinding:new(options)
+        assert.equals("ready", serverBinding:step(5))
+        assert.equals("ready", clientBinding:step(5))
+        assert.equals(17, clientBinding:getId("Second"))
+        local _, latestMode = clientBinding:get(19)
+        local _, reliableMode = clientBinding:get(20)
+        assert.equals("sequenced", latestMode)
+        assert.equals("reliable", reliableMode)
+        local serverCodec, clientCodec = serverBinding:get(17), clientBinding:get(17)
+        local payload = ByteWriter:new({ budget = budget, capacity = 8 })
+        local input = ByteReader:new({ budget = budget, maximumBytes = 8 })
+        assert.is_true(serverCodec:write(payload, 513))
+        assert.is_true(input:reset(payload:finish()))
+        assert.equals(513, clientCodec:readExact(input))
+        assert.has_error(function() decoder:dispose() end, "schema_binding_in_use")
+        input:dispose()
+        payload:dispose()
+    end)
+
+    --- Every strict truncation and trailing byte is rejected without publishing a schema.
+    --- @return nil
+    it("rejects every truncated prefix and noncanonical trailing bytes", function()
+        local bytes = encode()
+        for size = 0, #bytes - 1 do
+            local reader = CatalogReader:new({ bytes = bytes:sub(1, size), budget = budget })
+            local state, reason = decode(reader)
+            assert.is_nil(state)
+            assert.is_string(reason)
+            assert.same({ nil, reason }, { reader:getSchema() })
+            reader:dispose()
+        end
+        decoder = CatalogReader:new({ bytes = bytes .. "\0", budget = budget })
+        assert.same({ nil, "message_catalog_trailing_bytes" }, { decode(decoder) })
+    end)
+
+    --- Repeated semantic names and invalid delivery metadata cannot create partial bindings.
+    --- @return nil
+    it("rejects duplicate declarations, invalid modes and malformed descriptors", function()
+        local header = "SMC\1\0\0\0"
+        local entry = "\1A\2\0\0"
+        local cases = {
+            { header .. "\2\0" .. entry .. entry, "duplicate_message_catalog_message" },
+            { header .. "\1\0" .. "\1A\4\0\0", "invalid_message_catalog_message" },
+            { header .. "\1\0" .. "\1A\2\1x\0", "message_catalog_declaration_refused" },
+            { header .. "\1\0" .. "\1A\2\0\1\1x\2\0\255\255", "unsupported_type_descriptor_version" },
+            { header .. "\1\0" .. "\1A\2\0\2\1x\10\0" .. T.bool:getSignature()
+                .. "\1x\10\0" .. T.bool:getSignature(), "message_catalog_field_refused" },
+            { "SMC\2\0\0\0\0\0", "invalid_message_catalog_header" },
+        }
+        for _, case in ipairs(cases) do
+            local reader = CatalogReader:new({ bytes = case[1], budget = budget })
+            assert.same({ nil, case[2] }, { decode(reader) })
+            reader:dispose()
+        end
+    end)
+
+    --- A failed output reservation release remains owned and can be retried.
+    --- @return nil
+    it("retains reconstructed types until cleanup succeeds", function()
+        decoder = CatalogReader:new({ bytes = encode(), budget = budget })
+        assert.equals("ready", decode(decoder))
+        local lease = decoder._leases[1]
+        Reservation.release = function(owner)
+            if rawequal(owner, lease) then error("injected_release_failure") end
+            return release(owner)
+        end
+        assert.has_error(function() decoder:dispose() end, "message_catalog_reader_disposal_failed")
+        assert.same({ nil, "message_catalog_reader_closed" }, { decoder:getSchema() })
+        Reservation.release = release
+        decoder:dispose()
+    end)
+
+    --- Writer capacity refusal is sticky and does not publish an incomplete field.
+    --- @return nil
+    it("reports writer capacity failure before writing a partial record", function()
+        encoder:dispose()
+        output:dispose()
+        output = ByteWriter:new({ budget = budget, capacity = 9 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
+        assert.same({ "pending", 1 }, { encoder:step(1) })
+        assert.same({ nil, "writer_capacity" }, { encoder:step(1) })
+        assert.equals(9, output:getLength())
+        assert.same({ nil, "writer_capacity" }, { encoder:step(1) })
+    end)
+
+    --- Capacity and work arguments are checked before any parsing or publication.
+    --- @return nil
+    it("enforces configured catalog capacities and bounded work", function()
+        local bytes = encode()
+        decoder = CatalogReader:new({ bytes = bytes, budget = budget, maximumMessages = 4 })
+        assert.same({ nil, "invalid_message_catalog_work" }, { decoder:step(0) })
+        assert.same({ nil, "invalid_message_catalog_work" }, { decoder:step(33) })
+        assert.same({ nil, "message_catalog_capacity_exceeded" }, { decoder:step(1) })
+        assert.same({ nil, "message_catalog_capacity_exceeded" }, { decoder:getSchema() })
+        assert.has_error(function()
+            CatalogReader:new({ bytes = bytes, budget = budget, maximumNodes = false })
+        end, "invalid_message_catalog_nodes")
+    end)
+end)
