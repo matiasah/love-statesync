@@ -1,18 +1,19 @@
 # Buffering and flow control
 
 > **Status: implementation started.** Accounting primitives, local sequences, token buckets,
-> bounded slot pools, a fixed FIFO and completion ownership exist. Operational networking
-> queues remain planned.
+> bounded slot pools, a fixed FIFO and completion ownership exist. The in-memory transport
+> has its own bounded datagram queue; connection and replication queues remain planned.
 
 The shared `core.Limits` value primitive and bootstrap no-output logging bounds are
-implemented. `Limits:new(values)` copies 1–64 ASCII-named nonnegative integer bounds,
+implemented. `Limits:new(values)` copies 1–80 ASCII-named nonnegative integer bounds,
 each at most 2^48−1. `get` rejects unknown names; `has` tests declaration. `toTable`
 returns an independent copy; `with(overrides)` creates a new profile and rejects unknown
 override names. Profiles and their nested indexes reject ordinary mutation.
 `Limits.bootstrap()` returns immutable bootstrap ceilings, not a mutable game-wide
 configuration. Hierarchical scalar accounting is implemented as described next;
 selected codec/native/RSS workloads have focused evidence, not universal accounting.
-The operational queues below remain planned.
+The connection and replication queues described below remain planned; see
+[Packet layer](PacketLayer.md#transport) for the implemented in-memory datagram queue.
 
 ## Implemented accounting primitives
 
@@ -41,7 +42,7 @@ Bootstrap metadata caps are 4,096 live budget nodes, depth 8, 256 direct childre
 and 65,536 active reservations per Lua state. Each node additionally caps its entire
 subtree (default 1,024 at a root, inherited by children). `maximumReservations` can
 reduce/raise the root count within the state ceiling; a child cannot exceed its parent.
-Each profile/request has at most 64 dimensions and each bound/amount is at most
+Each profile has at most 80 dimensions, each reservation request at most 64, and each bound/amount is at most
 2^48 - 1. Constructor/overload failures are explicit, not unbounded waiting.
 
 This is allocating lifecycle/preflight accounting: admitted tokens, request copies and
@@ -54,7 +55,8 @@ reservation backend, a native-memory measurement, or an implementation of all qu
 logger = optionalParent })` admits one `items` slot before deriving its dedicated
 logger. `first` defaults to zero; `maximum` defaults to 2^48−1. Both are exact
 nonnegative integers, `first <= maximum`. Invalid declarations/admission fail before
-publishing an owner; logging initialization failure releases the slot.
+publishing an owner; logging initialization failure releases the slot unless rollback
+fails, in which case construction throws the fenced owner for disposal retry.
 
 | Method | Implemented contract |
 | --- | --- |
@@ -62,7 +64,7 @@ publishing an owner; logging initialization failure releases the slot.
 | `takeRange(count)` | Returns inclusive `first, last` or `nil, nil, reason`. The positive integer count may be at most 2^48; the entire range is admitted atomically in constant work. |
 | `peek()` | Returns the next identifier without issuing it, or `nil, reason`. |
 | `getRemaining()` | Returns the number of unissued values, including zero after exhaustion; `nil, "sequence_closed"` after retirement. |
-| `dispose()` | Idempotently closes this owner and releases its slot/logger, not borrowed parents. Never reopens or reclaims issued IDs. |
+| `dispose()` | Idempotently closes this owner and releases its slot/logger, not borrowed parents. Never reopens or reclaims issued IDs. Cleanup failure raises `sequence_disposal_failed` and retains remaining ownership for retry; recursive cleanup raises `sequence_in_use`. |
 
 Malformed range counts fail `invalid_sequence_count`. An exhausted namespace fails
 `sequence_exhausted`; an oversized batch while a smaller tail remains instead fails
@@ -118,7 +120,9 @@ Capabilities are not inspected through arbitrary supplied metamethods.
 Busy disposal fails `pool_in_use` without revoking valid outstanding loans.
 Cleanup reentrancy also fails `pool_in_use`. A throwing diagnostic cleanup returns
 `pool_disposal_failed`, keeps admission closed (`pool_closed`) and retains the reservation
-for explicit retry. Successful retirement clears capability-to-owner references so a
+for explicit retry; a refused reservation release is handled the same way. If constructor
+rollback cannot release its reservation, construction throws the fenced pool owner for
+explicit disposal retry. Successful retirement clears capability-to-owner references so a
 retained old slot does not pin the retired owner/logger graph.
 
 This is a **slot allocator**, not an object factory, payload cache, native arena, deferred
@@ -276,7 +280,9 @@ for exact sizing, finite failures and the still-pending cache/profile/native-mem
 logger = optionalParent })` requires a live Budget with `items` and `bytes` dimensions.
 It reserves the full capacity once before initializing reusable slots (at most 65,536).
 Constructor initialization failure releases that accounting before raising an explicit
-declaration error. The dedicated logger is derived from the supplied parent or Budget.
+declaration error. If rollback cannot release accounting, it instead throws the fenced
+queue owner so the caller can retain it and retry disposal. The dedicated logger is
+derived from the supplied parent or Budget.
 
 `push(value, bytes)` returns a shared admission Result, never evicts an admitted value,
 and does not allocate a new resource token or result per item. Nil is invalid; false is
@@ -293,8 +299,10 @@ indices return `nil, nil, "invalid_queue_index"`; retirement returns `queue_clos
 The bounded structured [log history](Logging.md#implemented-structured-history) uses
 this read port rather than accessing ring internals or destructively rotating the FIFO.
 
-`dispose()` refuses with `queue_in_use` until explicitly drained. It releases the capacity
-only when no admitted payload remains, without closing the parent Budget/logger.
+`dispose()` refuses with `queue_in_use` until explicitly drained, and also rejects
+recursive cleanup. It fences access before retiring diagnostics and releasing capacity.
+If cleanup fails it returns `queue_disposal_failed`, retains the outstanding reservation
+and permits explicit retry; it never closes the parent Budget/logger.
 Managed array reclamation still follows Lua GC; accounting is not a native/RSS claim.
 The focused warmed scalar-cycle fixture fixes a 4 KiB Lua-heap growth ceiling over 10,000
 push/pop cycles. It does not qualify caller-created values, native memory or elapsed time.
@@ -323,8 +331,9 @@ Defaults/ceilings are Q=1024, L=1024 and min(128,Q) initial occurrences per upda
 Full admission fails unchanged, with no eviction. Current dispatch heads and revoked
 listener snapshot records remain charged through callback return. New publications wait
 for a later update; listeners added during dispatch begin with the next occurrence.
-Drain before retiring the owner. Failed cleanup fences admission and retains accounting
-for explicit retry, including an ownership handoff if constructor rollback itself fails.
+Drain before retiring the owner. Failed cleanup, including reservation-release refusal,
+fences admission and retains accounting for explicit retry. Reentrant disposal is refused,
+including during constructor rollback, which hands off the owner if cleanup fails.
 See [local event contracts](Events.md#implemented-local-lifecycle-emitter) for the exact
 API, limits, fault codes and borrowing distinction from future typed events.
 

@@ -15,7 +15,7 @@ local UnsignedLE = require("statesync.codec.UnsignedLE")
 local OptionalType = Class.define("SyncOptionalType", WireType)
 OptionalType._fieldMeta = { __index = OptionalType }
 
---- Rejects mutation without maintaining a global owner registry.
+--- Rejects mutation of an immutable optional declaration.
 --- @param _self SyncOptionalType Target value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -41,7 +41,7 @@ function OptionalType.new(_self, inner)
         _nestingDepth = depth, _maximumDecodedItems = inner:getMaximumDecodedItems(),
         _signature = string.char(1, 15) .. assert(UnsignedLE.encode(#signature, 2)) .. signature,
     }, OptionalType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = OptionalType.__newindex, __metatable = OptionalType,
     }))
 end

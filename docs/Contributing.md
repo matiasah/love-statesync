@@ -24,6 +24,10 @@ and feature plans are the source of truth for layer-specific contracts.
 5. One standalone server is a complete deployment. Optional modules are loaded only when
    requested and must not become core dependencies. Do not add the non-goals listed in the
    overview. Borrow concepts from other games and libraries, not their compatibility claims.
+6. Keep the root README a concise introduction and documentation index, including a basic
+   entity/server/client flow. Put detailed API contracts, qualification history, and
+   implementation evidence in the owning feature and testing documents. Mark planned
+   examples clearly and update them when the corresponding APIs become runnable.
 
 When closing an audit or cross-cutting design review, do not implement every suggestion as
 a new mechanism. For each item, record whether the existing contract is retained, tightened,
@@ -89,6 +93,8 @@ cross-layer safety boundaries. Read them for changes touching those paths.
   Support fluent declaration builders and explicit setters/getters where appropriate without
   weakening freeze, validation or runtime failure contracts. Use four-space indentation,
   CRLF line endings and UTF-8 without a BOM.
+- Place `--- @diagnostic disable-next-line: assign-type-mismatch` immediately above every
+  new class declaration using `Class.define`, after its LuaDoc class and field annotations.
 - Implement public and private behavior as methods on classes. Require extension instances
   to inherit the relevant documented base; do not introduce standalone helpers, callback
   functions, closure-based iterators, or generated functions. Host-required adapter entry

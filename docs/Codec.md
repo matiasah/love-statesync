@@ -1,9 +1,9 @@
 # Codec
 
-> **Status: scalar/array/struct codecs and bounded format plans implemented.**
-> Scalar/bit, UTF-8, binary, immutable scalar/enum/flag/quantized/nullable/array/struct descriptors
-> and class-based positional plans exist. Remaining composite/custom types, cached/profile-bound compilation, schema negotiation
-> and larger message profiles remain target design.
+> **Status: bounded scalar/array/struct codecs and compiler-local plan caching implemented.**
+> Immutable scalar/enum/flag/quantized/nullable/array/struct and named-composition descriptors
+> plus class-based positional plans exist. Arbitrary custom-type registration, profile-dependent
+> caches, schema negotiation and larger message profiles remain target design.
 
 The shared `core.Utf8.validate(value, maximumBytes)` primitive is implemented. It returns
 `true` for bounded canonical Unicode scalar encoding or `false, reason` for invalid type,
@@ -23,7 +23,8 @@ is not a substitute for an allocation-qualified packet writer. Decoding returns
 `value, nextOffset` or `nil, nil, reason`, never a partial cursor. Nonfinite, fractional,
 negative and overflowing values fail instead of wrapping. Bootstrap uint32 and asymmetric
 48-bit little-endian golden vectors are covered on the qualified runtimes. Primitive
-dispatch, bounded arrays/structs and compiled plans are described below; custom compositions remain planned.
+dispatch, bounded arrays/structs, named compositions and compiled plans are described below;
+arbitrary custom-type registration remains planned.
 
 ### Implemented standalone variable integers and IEEE scalars
 
@@ -63,8 +64,8 @@ LuaJIT FFI interpretation and LÖVE packing, plus 2,000 finite double-to-float c
 They are native **reference checks**, separate from the byte-storage backends below.
 Warmed scalar decoding has a fixed 10,000-cycle/4 KiB Lua-heap fixture;
 this is not native/RSS, encoder-buffer allocation or dispatch-throughput qualification.
-Each standalone encode creates its explicit final output string. Compiled types and
-profile vectors remain unimplemented.
+Each standalone encode creates its explicit final output string. Compiled message codecs
+reuse immutable type dispatch; profile-specific vectors remain unimplemented.
 
 Native readers must inspect integer exponent/significand bits **before** converting a
 received FFI float/double into a Lua value. Checking `value == value` after the cast is too
@@ -82,8 +83,9 @@ rejection rather than trusting a raw native cast.
 The shared constructor reserves `items = capacity` and `bytes = capacity` before
 allocating/initializing storage. Capacity is a positive integer no greater than the
 262,144-byte (256 KiB) bootstrap ceiling; no implicit growth or per-write capacity admission.
-Failure rolls back its reservation. Each backend owns a dedicated logger and borrows
-its supplied Budget/logging parent.
+Failure rolls back its reservation; if rollback fails, construction throws the fenced
+backend owner for explicit cleanup retry. Each backend owns a dedicated logger and
+borrows its supplied Budget/logging parent.
 
 `PureBackend` preinitializes an array of shared single-byte strings. Its fixed 256-entry
 alphabet is constructed once per Lua state, not per write. `FfiBackend` explicitly
@@ -97,7 +99,7 @@ capability detection and freezing belong to the still-planned codec host.
 | `readByte(index)` | Returns a numeric byte, or `nil, reason`; no slicing or cursor progress. |
 | `finish(length)` | Returns one immutable prefix snapshot, or `nil, reason`; zero length is valid. Existing snapshots survive buffer mutation/disposal. This is the explicit output-string boundary. |
 | `getCapacity()` | Reads the fixed byte capacity without progress. |
-| `dispose()` | Idempotently drops owned storage and releases its accounting/logger; does not dispose borrowed parents. |
+| `dispose()` | Idempotently drops owned storage and releases its accounting/logger; does not dispose borrowed parents. Cleanup failure raises `backend_disposal_failed` and retains remaining ownership for retry. Recursive cleanup or disposal during allocation raises `backend_in_use`. |
 
 Malformed positions, values and lengths return `invalid_byte_position`, `invalid_byte`
 or `invalid_byte_length` before native/table access. After disposal all storage operations
@@ -164,7 +166,7 @@ An empty slice is valid; reading a nonempty field from it fails `truncated_input
 | `reject()` | Latches fixed `invalid_value` for a semantic validator without moving byte/bit state; preserves earlier failures and returns no values. |
 | `ok()`, `getError()` | Passive validity and first sticky failure; no parsing or progress. |
 | `getPosition()`, `getBitOffset()` | Passive absolute byte/current low-bit offset. Position includes the partially consumed current byte. |
-| `dispose()` | Idempotently drops input/cache and releases owned accounting/logger. All later reset/read operations remain closed. |
+| `dispose()` | Idempotently drops input/cache and releases owned accounting/logger. All later reset/read operations remain closed. Cleanup failure raises `reader_disposal_failed` and retains remaining nested ownership for retry. |
 
 Reads that fail return no values and latch the first stable error. Later reads return no
 values without input inspection; only a validated reset clears the error. A failed field
@@ -206,7 +208,14 @@ Capacity is fixed (1–262,144 bytes); excess is `writer_capacity`, not implicit
 | `finish()` | Flushes zero padding and returns/caches one final immutable output string, or `nil, error`. Repeated successful calls reuse it. |
 | `reject()` | Returns `false, firstError`, latching fixed `invalid_value` for an active build without flushing bits or changing storage. |
 | `reset()` | Clears logical cursor, output reference and errors without reallocating; returns true, or `false, "writer_closed"`. |
-| `dispose()` | Idempotently drops owned output/storage and releases diagnostics/capacity, not borrowed parents. |
+| `dispose()` | Idempotently drops owned output/storage and releases diagnostics/capacity, not borrowed parents. Cleanup failure raises `writer_disposal_failed` and retains remaining nested ownership for retry. |
+
+Reader and writer constructor rollback preserves an unreleased native workspace or
+backend within the fenced enclosing owner. If rollback cannot finish, construction
+throws that owner rather than a success-shaped value; retain it and retry `dispose()`.
+Recursive reader/writer disposal raises `reader_in_use` or `writer_in_use`.
+The separately usable native integer workspace follows the same contract with
+`integer64_disposal_failed` and `integer64_in_use`.
 
 Each write returns true or `false, firstError`. Validate the complete field and space
 before mutating it, including any needed bit alignment. Failed writes latch an error;
@@ -424,8 +433,9 @@ permission to publish partial decoded arguments. A rejected reader stays failed 
 a successful reset. Rejecting a finalized writer instead latches `writer_finished`;
 retired owners preserve their closed failure.
 The implemented primitive compiler below withholds all message values on failure.
-Custom-type qualification, bounded origin metadata and its size/work/allocation gates
-remain separate work. The rejection port itself is not a compiler or extension sandbox.
+Arbitrary custom-callback qualification, bounded origin metadata and its size/work/allocation
+gates remain separate work. Named compositions below only wrap existing qualified types;
+the rejection port itself is not a compiler or extension sandbox.
 
 ### Implemented primitive types and format plans
 
@@ -433,22 +443,23 @@ Require these modules by their full names; there is no `statesync` facade yet:
 
 | Module/API | Implemented contract |
 | --- | --- |
-| `statesync.codec.WireType` | Class-identity role requiring class-owned `read`, `write`, `skip`, `validate`, `measure`, `getBitBounds`, `isByteAligned`, `getSignature` and `getInteger64Requirement` overrides. Role validation is not extension qualification. |
-| `statesync.codec.WireTypes` | Class-owned aliases `bool`, `uint8/16/32`, `int8/16/32`, numeric `uint64/int64`, `varuint/varint`, `float32/64`, `string8/16/32`, `blob16/32`. |
+| `statesync.codec.WireType` | Class-identity role requiring class-owned `read`, `write`, `skip`, `validate`, `measure`, `getBitBounds`, `isByteAligned`, `getSignature` and `getInteger64Requirement` overrides. Role validation alone is not extension qualification. |
+| `statesync.codec.WireTypes` | Class-owned scalar aliases `bool`, `uint8/16/32`, `int8/16/32`, numeric `uint64/int64`, `varuint/varint`, `float32/64`, `string8/16/32`, `blob16/32`. |
 | `T.nativeUint64()`, `T.nativeInt64()` | Explicit immutable full-range uint64_t/int64_t scalar declarations; require cdata-mode byte owners. Construction selects optional FFI validation; requiring the factory/module alone does not. |
 | `T.bytes(length)` | Exact raw string length from zero through 262,144, without a prefix or UTF-8 policy. |
 | `T.uintBits(width)` | Packed unsigned 0–48-bit value; width zero admits only explicit zero and consumes no bits. No preceding byte barrier. |
 | `T.enum(names)` | Copied 1–4,096 unique nonempty canonical UTF-8 names, at most 64 bytes each. Minimal packed zero-based code; a singleton uses zero bits. |
-| `T.flags(names)` | Copied 1–48 unique bounded UTF-8 names, one packed bit each in declaration order. Values are exact nonnegative numeric masks, not tables. |
+| `T.flags(names)` | Copied 1–48 unique bounded UTF-8 names, one packed bit each in declaration order. Values accept exact nonnegative numeric masks or strict plain maps from declared names to booleans. |
 | `T.fixed(minimum, maximum, step, options?)` | Finite numeric quantization on an admitted binary64 grid, packed 0–48 bits. Plain `options` may contain only boolean `clamp`, default false. |
 | `T.array(type, maximum)` | Recursively qualified array, mandatory maximum 0–65,535; canonical aligned varuint count, explicit-n decoded tables. |
 | `T.struct(fields)` | Copied ordered name/type tuples, zero through 64 fields; exact named-map values and semantic name-sensitive descriptors. |
 | `T.optional(type)` | Explicit nullable qualified non-optional child, using one packed presence bit followed by its value only when present. Nil/false/empty strings/arrays remain distinct. |
+| `T.named(name, type)` | Bounded local semantic name for an exact qualified child; no wire bytes or runtime owner, and one additional nesting layer. |
 | `T.string(prefixBytes, maximumBytes)`, `T.blob(prefixBytes, maximumBytes)` | Prefix 1/2/4; explicit maximum required, zero through both its prefix maximum and the content ceiling: 65,535 text bytes or 262,144 binary bytes. |
 | `type:validate(value)` | `true` or `false, reason`; no output or owner progress. Float32 overflow includes nearest-even rounding overflow. |
 | `type:measure(value, bitOffset?)` | Exact intrinsic bit count or `nil, reason`, validating before measurement and creating no encoded string. Offset defaults to zero; it controls internal nullable-child alignment. |
 | `type:getBitBounds(bitOffset?)`, `type:isByteAligned()` | Intrinsic minimum/maximum bits at that low-bit offset and required outer byte barrier. Bounds include internal barriers, but exclude outer alignment and final message padding. |
-| `type:read(reader)`, `type:write(writer, value)`, `type:skip(reader)` | Actual primitive dispatch through the existing whole-field byte APIs. False remains a value; skips retain all read-domain checks without text/binary snapshots. |
+| `type:read(reader)`, `type:write(writer, value)`, `type:skip(reader)` | Typed dispatch through the existing whole-field byte APIs. False remains a value; skips retain all read-domain checks without text/binary snapshots. |
 | `type:getInteger64Requirement()` | `"number"` for numeric64, `"cdata"` for full-native64, otherwise nil; optional children preserve the constraint even when absent. Preflight occurs before earlier compiled fields can progress. |
 | `type:getNestingDepth()`, `type:getMaximumDecodedItems()` | Captured composite height and maximum logical decoded containers/value slots. Leaf defaults are zero height/one value; neither getter allocates/adopts decoded retention. |
 | `Format:new(fields)` | Copied immutable dense ordered array of exact `{ name, type }` tuples from the currently qualified catalogue; zero through 64 fields. |
@@ -464,21 +475,38 @@ Require these modules by their full names; there is no `statesync` facade yet:
 | `codec:skip(reader)` | Boolean success after equivalent field/padding checks for one instance; no decoded field strings. |
 | `codec:readExact(reader)`, `codec:skipExact(reader)` | Also require exact end of the remaining caller-provided slice. Exact reads withhold all values on trailing-data failure. |
 | `codec:getSignature()`, `codec:getSizeBounds()` | Stable metadata, also readable after retirement. |
-| `codec:dispose()`, `compiler:dispose()` | Explicit retirement Results. Logger cleanup failures close operations but retain accounting for retry. Compiler retirement never retires transferred codecs. |
+| `codec:dispose()`, `compiler:dispose()` | Explicit retirement Results. Logger or reservation cleanup failures close operations but retain accounting for retry. Compiler retirement never retires transferred codecs. |
+
+If compiler construction and its reservation rollback both fail, the constructor throws
+the fenced compiler owner for explicit `dispose()` retry. If plan construction fails and
+its reservation cannot be released, `compile` returns `codec_rollback_failed`, fences the
+compiler and retains that reservation until `dispose()` succeeds. A normal successful
+rollback instead reports `codec_initialization_failed` and leaves the compiler usable.
 
 Declarations are immutable owner-local values, not runtime logger owners. Field names must
 be unique ASCII identifiers of at most 64 bytes; sparse arrays, extra tuple keys, unknown
 types and inherited/custom primitive substitutes fail declaration instead of losing fields.
-Only the library's exact immutable numeric/native primitive, enum, numeric-flag, quantized,
-array, struct and optional definitions are currently compiler-qualified.
-`WireType.isQualified(value)` checks that fixed catalogue by actual class identity, not
-display names or subclass ancestry. Cold qualification loads known library classes, not
-optional providers or modules named by a peer. Composite declarations cap recursive
+Only the library's exact immutable numeric/native primitive, enum, quantized, flags
+(numeric masks or named maps captured before compiled output), array, struct, optional and
+named-composition definitions are currently compiler-qualified.
+`WireType.isQualified(value)` checks the actual declaration identity recorded by a
+library constructor, not a protected-metatable label, display name or subclass ancestry.
+A Lua-state-local weak-key set does not keep otherwise unreachable declarations alive;
+its table overhead is not a budget reservation or a guarantee of immediate heap release.
+Its private registration convention is not a sandbox against local code with direct access
+to library internals. Cold qualification loads known library classes, not optional
+providers or modules named by a peer. Composite declarations cap recursive
 height at 16 and logical decoded expansion at 65,536 items per field/whole format.
 The `WireType` role is preparation for the future qualified custom/composite registry;
-passing its role check alone does not make an extension usable in `Format`.
+passing its role check alone does not make an extension usable in `Format`. `T.named(name, inner)`
+provides a bounded immutable name for an existing qualified child without registering arbitrary
+callbacks or changing its bytes.
 Formats capture qualified measurement entry points and immutable byte-alignment flags
 once at declaration, avoiding repeated method lookup in positional size/value preflight.
+Each compiled owner also classifies its immutable format for flags at construction;
+flag-free formats skip recursive flag discovery on every write. Formats containing flags
+retain the existing per-field discovery and mutable-map snapshot behavior. This bounded
+cold scan does not alter wire bytes or guarantee JIT allocation stability.
 This changes no domains, bytes, nil arity or capacity rules and adds no generated callbacks.
 Compiled writes now keep preflight and linked-step output in the incoming positional
 frame. Each selects one value with a fixed result count rather than forwarding `...`
@@ -571,8 +599,11 @@ Numeric masks range from zero through `2^count - 1`; fractional, negative, nonfi
 out-of-width and nonnumeric values fail the existing packed-unsigned validation.
 All 48 bits are exact Lua numbers: do not use a 32-bit `bit` library to combine high flags.
 For distinct flags, `flags:getMask("a") + flags:getMask("c")` produces their union;
-each mask must appear only once. The codec does not infer a set from a table or coerce
-unknown inputs. Table-valued flag conveniences are not implemented.
+each mask must appear only once. A value may also be a plain table whose declared-name
+keys map to booleans: omitted names mean false, explicit false is valid, and unknown keys,
+nonboolean values or metatables are rejected before output. Named maps are converted to
+the same numeric mask and wire bits; reads continue to return numeric masks for compatibility.
+No coercion, implicit set interpretation or payload-supplied names are allowed.
 Read/write/skip use the existing bounded packed-bit I/O directly, as enums do, without
 redispatching through a generic primitive kind. Numeric validation/measurement continue
 to share the qualified packed primitive. Sticky errors, precommit slice/capacity checks
@@ -581,8 +612,9 @@ Packed masks do not depend on numeric/native64 mode. Definitions own no runtime 
 
 Optional descriptors use version `01`, kind `0F`, uint16LE child-descriptor length and
 the child's complete descriptor. Wrapped metadata must also fit 65,535 bytes.
-The current qualified children are exact immutable scalars/enums/numeric-flags/arrays/structs, not arbitrary
-extensions, arrays or structs. Direct `optional(optional(T))` is rejected as
+The current qualified children are exact immutable scalars, enums, flags (numeric masks or
+named maps captured with containing optional/array/struct values by compiled writes), arrays
+and structs, not arbitrary extensions. Direct `optional(optional(T))` is rejected as
 `redundant_optional_type`: plain Lua nil cannot distinguish absent from present-nil,
 and admitting both wire forms would violate canonical re-encoding.
 
@@ -630,6 +662,13 @@ check without flushing pending bits or changing storage. Compiled writes use it 
 dispatch. Invalid values latch fixed `invalid_value` while returning the specific domain
 reason; existing writer failures remain first. Completed output is still obtained only
 through `writer:finish()`.
+When a compiled value uses a named flags map, the codec captures its numeric mask before
+output begins. If the flags are nested, it snapshots the containing optional/array/struct
+values too; that private snapshot is both measured and written, so a preceding field or
+finalizer cannot invalidate the map after partial output. This extra capture is limited to
+table-valued inputs whose declared type contains flags; scalar and numeric-mask writes keep
+their existing path. Snapshot traversal follows only the declared shape and its existing
+depth, array-count and decoded-item bounds.
 
 Readers retain their caller-provided enclosing slice; headers may already have been consumed.
 Normal `read`/`skip` consume **one self-delimiting instance**, including start/terminal
@@ -648,9 +687,19 @@ result tables. Each field captures its qualified type's class-owned `read`, `wri
 at compilation, not a fresh closure or repeated type-method lookup per field operation.
 This binds entry points, not generated code or a new callback extension API; ordinary
 library class methods are not a supported runtime monkey-patching surface.
-The current compiler returns independent admitted plans; **signature/profile caching remains pending**,
-as do schema manifests/binding, decoded-resource admission,
-remaining custom/composite types and negotiated host profiles.
+Each compiler has a bounded round-robin cache of immutable field-step chains, sized by
+the bootstrap `formatPlanCacheEntries` limit and keyed by the complete format signature
+(ordered type descriptors, not diagnostic field names). Equality checks the field count
+and each ordered type signature without retaining a duplicate format-signature string;
+each cache entry reserves its bounded plan items.
+Each returned codec still owns its own plan admission and logger; evicting or disposing
+the compiler releases only cache ownership, so transferred codecs remain valid. Cache
+insertion is best-effort under budget pressure, and codec admission may evict cached
+entries before refusing for capacity. A cache ownership operation that throws or refuses
+to release an entry closes the compiler and returns `codec_cache_failed`; disposal retains
+the failed owner for a later cleanup retry. This cache is layout-only: **profile-dependent plan caching** remains L2 work,
+as do schema manifests/binding, decoded-resource admission, arbitrary custom/composite
+types and negotiated host profiles.
 Decoded text/binary strings, native scalar snapshots and final output strings retain their documented allocation
 exceptions. Current fixed warmed dispatch probes do not qualify arbitrary field counts,
 inputs, throughput, startup memory or deep native/RSS allocation.
@@ -787,8 +836,9 @@ maximum from zero through bootstrap `codecArrayItems=65535`. Missing, noninteger
 nonfinite, negative or larger maxima fail `invalid_array_maximum`. Zero declares an
 empty-only array, still with a count prefix and all recursive representation/depth checks.
 Declarations are immutable cold values without runtime loggers/storage/workspaces.
-Exact builtin recursive qualification includes arrays, structs and nullable children; arbitrary
-subclasses, role-only extensions and unresolved entity/symbol types remain unqualified.
+Exact builtin recursive qualification includes arrays, structs and nullable children, plus
+library-owned named wrappers around qualified children; arbitrary subclasses, role-only
+extensions and unresolved entity/symbol types remain unqualified.
 
 Input must be a plain table, without metatables, unknown named keys or nonpositive/
 fractional/out-of-range indices. With no `n`, keys must be exactly `1..count`; neither
@@ -839,8 +889,9 @@ contents never select a mode. These contracts assume the normal single-owner Lua
 model and unchanged library methods, not mutation through debug hooks/concurrent access.
 Shape failures report `invalid_array_value`, `invalid_array_count`,
 `invalid_array_index` or `sparse_array_value` from validation. Child reasons remain specific;
-I/O uses existing fixed sticky failures. Caching, schema/manifest binding, decoded-retention
-admission and the remaining composite catalogue remain unimplemented.
+I/O uses existing fixed sticky failures. Compiler-local layout-plan caching is implemented;
+schema/manifest binding, decoded-retention admission and the remaining composite catalogue
+remain unimplemented.
 
 ### Implemented named structs
 
@@ -998,21 +1049,74 @@ bootstrap codec is available before any profile exists.
 
 ### Custom types
 
-A game will register its own wire type by composing existing ones or by supplying a
-`WireType` subclass instance with `read`, `write`, `skip`, `validate`, `measure`,
-alignment, signature and size-bound methods. Registration/qualification is not yet implemented.
-Custom types are described in the manifest by their
-composition, never by code, so a client can decode them without loading server scripts. A
-type that cannot be expressed as a composition must be registered under the same name on
-both sides; the binder reports it when the client lacks it. Both minimum and maximum
-encoded sizes are mandatory, finite, and checked at schema freeze. `read` and `skip` must
-prove they stay within the reader's remaining slice; a custom reader cannot enlarge a
-message's permitted byte range or allocate from a peer-controlled count.
+`T.named(name, inner)` provides a bounded local semantic name for an existing qualified
+immutable type. Names are ASCII identifiers of at most 64 bytes. The descriptor includes
+both the name and the complete child signature, but the wrapper adds no wire bytes; it
+preserves child validation, measurement, alignment, decoded-item bounds and integer64
+requirements. It contributes one layer to the common nesting limit, allocates no runtime
+owner, and delegates hot read/write/skip paths without per-operation tables. This is a
+local composition helper, not a name-to-type registry or a peer-supplied type mechanism.
+
+```lua
+local T = require("statesync.codec.WireTypes")
+local Position = T.named("Position", T.struct({
+    { "x", T.int16 },
+    { "y", T.int16 },
+}))
+```
+
+The value remains the child's plain named map; only its canonical type descriptor gains
+the local semantic name.
+
+#### Local named-composition registry
+
+`statesync.codec.TypeRegistry` gives one owner a bounded local name-to-composition
+catalogue. It accepts only existing qualified declarations and returns the same
+immutable `T.named` values used by `Format`; it never installs peer-provided code.
+
+| API | Implemented behavior |
+| --- | --- |
+| `TypeRegistry:new({ budget, logger?, maximumEntries?, maximumSignatureBytes? })` | Reserves the entire registry capacity up front from an `items`/`bytes` budget; defaults are 16 entries and 65,536 bytes. Entry capacity is 1–256. Signature capacity may be zero through `maximumEntries * (65,535 + 64)` bytes. Constructor failure releases owned resources or throws a fenced registry for disposal retry. |
+| `register(name, inner)` | Returns a `Result` containing a named qualified composition. Duplicate names, invalid names, unqualified children, exhausted entry/byte capacity or failed composition reject without changing the catalogue. |
+| `get(name)` | Returns a `Result` containing the previously registered value, or an explicit invalid/unknown/closed error. |
+| `status()` | Returns cached state, entry count and used/maximum signature bytes without progressing work. |
+| `dispose()` | Fences registration and lookup, drops registry references and releases its logger and reservation. Failed cleanup remains fenced and can be retried. |
+
+The fixed reservation charges `maximumEntries + 1` logical items and the configured byte
+capacity, regardless of occupancy. Each entry consumes the name's byte length plus the
+complete named signature length from that capacity; validation and byte preflight precede
+construction. Logical accounting is not a deep heap measurement and does not include
+the child's ownership or caller-retained references. A returned declaration can outlive
+the registry; its caller must account for its own retention. Register separately on
+each side with identical names and child descriptors; this local lookup does not parse a
+manifest, negotiate peer compatibility, or qualify arbitrary extension callbacks.
+
+```lua
+local TypeRegistry = require("statesync.codec.TypeRegistry")
+local T = require("statesync.codec.WireTypes")
+local registry = TypeRegistry:new({
+    budget = budget, maximumEntries = 4, maximumSignatureBytes = 1024,
+})
+local position = registry:register("Position", T.struct({
+    { "x", T.int16 }, { "y", T.int16 },
+}))
+assert(position.ok, position.error)
+local positionType = position.value
+assert(registry:get("Position").value == positionType)
+assert(registry:dispose().ok)
+```
+
+Arbitrary `WireType` subclass registration/qualification, manifest composition parsing and
+negotiated binding remain unimplemented. A future extension registry must describe types by
+composition, never executable peer code, and ensure the same named composition is
+available on both sides. User callbacks must prove that reads and skips stay within the
+reader's remaining slice; they cannot enlarge the message boundary or allocate from a
+peer-controlled count.
 
 ## Formats
 
-Primitive declarations and measurement are implemented above. The facade and composed
-example below remain target API.
+Primitive and composite declarations, `Format` and measurement are implemented above.
+The top-level `statesync` facade shown in the example remains target API.
 
 A format is an ordered field list. Order is part of the contract: it is the parameter order
 of an operation and the layout of an attribute group.
@@ -1030,8 +1134,9 @@ local format = statesync.Format:new({
 
 Each format has:
 
-- a **signature**: a canonical string of its field types. Formats with equal signatures share
-  one compiled codec.
+- a **signature**: a canonical string of its field types. A compiler reuses immutable
+  field-step plans for matching signatures while each compile returns an independently
+  owned codec.
 - a **size bound**: minimum and maximum bytes, used to reject a message that could never fit
   its delivery mode and to pre-size buffers.
 - a **bit plan**: consecutive bit-sized fields (`bool`, `enum`, `flags`, `fixed`,
@@ -1045,8 +1150,12 @@ rejected at freeze.
 
 ## Compiled codec objects
 
-The primitive-only runtime subset above is implemented. Shared cached plans, composed types
-and negotiated capability bindings in the complete design below remain planned.
+Compiled positional codecs support the qualified scalar and composite catalogue, including
+arrays, structs, optionals and named compositions. Each compiler reuses a bounded,
+compiler-local cache of immutable field-step chains, sized by the bootstrap
+`formatPlanCacheEntries` limit; every returned codec retains independent admission and
+cleanup ownership. Profile-dependent plan caches and negotiated capability bindings remain
+L2 work.
 
 `FormatCompiler` produces a `FormatCodec` subclass instance with four methods per format:
 
@@ -1057,12 +1166,12 @@ and negotiated capability bindings in the complete design below remain planned.
 | `skip(reader)` | Advances past one encoded instance without materializing values. |
 | `validate(a, b, c, ...) -> ok, fieldIndex, reason` | Checks types and ranges before a send is queued. |
 
-The compiler validates the schema and builds a bounded plan of typed codec objects and
-metadata. Those objects use pre-existing class methods, not generated functions, source
-chunks or closure arrays. Manifest input is never executable Lua. Cache codec plans by
-signature under a configured bound. Both FFI and pure backends use the same test vectors
-and produce identical bytes. Benchmark object dispatch before making performance claims;
-see [Object model](ObjectModel.md).
+The compiler validates the format and builds a bounded plan of typed codec objects and
+metadata. Those objects use class methods, not generated functions, source chunks or
+per-field closure arrays. Manifest input is never executable Lua. Layout-only cache matches
+use canonical format signatures; profile/negotiation-dependent cache keys are not part of
+this L1 cache. Both FFI and pure backends use the same test vectors and produce identical
+bytes. Benchmark object dispatch before making performance claims; see [Object model](ObjectModel.md).
 
 ## Writers and readers
 
@@ -1175,9 +1284,10 @@ if not result.ok then
 end
 ```
 
-The `statesync` facade, formats and compiler in this sketch remain planned; direct module
-reader/writer construction above is implemented. Game code rarely touches this layer
-directly. Formats are derived from attribute/operation declarations; see [Schema](Schema.md).
+The `statesync` facade and `Format:compile()` convenience in this sketch remain planned;
+the format, `FormatCompiler` and direct module reader/writer APIs are implemented. Game code
+rarely touches this layer directly. Formats are derived from attribute/operation
+declarations; see [Schema](Schema.md).
 
 `read` consumes exactly one format instance. The message decoder must call
 `reader:finish()` after the last field: it returns a `Result` distinguishing a truncated or

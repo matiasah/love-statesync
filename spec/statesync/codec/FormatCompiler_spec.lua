@@ -4,6 +4,7 @@ local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local NoopLogger = require("statesync.core.NoopLogger")
+local Result = require("statesync.core.Result")
 local Format = require("statesync.codec.Format")
 local FormatCodec = require("statesync.codec.FormatCodec")
 local Compiler = require("statesync.codec.FormatCompiler")
@@ -11,6 +12,8 @@ local Reader = require("statesync.codec.ByteReader")
 local Writer = require("statesync.codec.ByteWriter")
 local T = require("statesync.codec.WireTypes")
 local AllocationProbe = require("spec.support.AllocationProbe")
+
+local maximumCachedPlans = Limits.bootstrap():get("formatPlanCacheEntries")
 
 --- @class SyncCodecCleanupLogger:SyncNoopLogger
 --- @field failDispose boolean Whether to raise an opaque cleanup exception.
@@ -291,15 +294,24 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             assert.equals(before, budget:getActiveReservations())
         end)
 
-        --- A caller owns each returned plan even after compiler closure; nothing is cached silently.
+        --- Signature-identical plans share immutable steps but retain independent caller owners.
         --- @return nil
-        it("keeps plan ownership independent and returns explicit admission exhaustion", function()
+        it("reuses signature plans with independent ownership and explicit admission exhaustion", function()
             local first = compile({ { "a", T.bool } })
-            local second = compile({ { "a", T.bool } })
+            local second = compile({ { "renamed", T.bool } })
             assert.is_not.equal(first, second)
+            assert.equals(first:getSignature(), second:getSignature())
+            assert.equals(first._first, second._first)
             assert.is_not.equal(first.logger, second.logger)
             assert.is_not.equal(first.logger, compiler.logger)
-            local lock = budget:reserve({ items = 1024 - budget:getUsage("items") - 2 }).value
+            local cachedItems = 0
+            for index = 1, maximumCachedPlans do
+                local entry = compiler._cacheEntries[index]
+                if entry then cachedItems = cachedItems + entry.fieldCount + 1 end
+            end
+            local lock = budget:reserve({
+                items = 1024 - budget:getUsage("items") + cachedItems - 2,
+            }).value
             local handles = NoopLogger._liveHandles
             local failed = compiler:compile(Format:new({ { "a", T.bool }, { "b", T.bool } }))
             assert.is_false(failed.ok)
@@ -313,6 +325,105 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             assert.is_true(input:reset(output:finish()))
             assert.is_false(first:read(input))
             assert.is_false(compiler:compile(Format:new({})).ok)
+        end)
+
+        --- A cached empty format is distinguished from a cache miss despite its nil plan head.
+        --- @return nil
+        it("reuses empty-format cache entries without field steps", function()
+            local first = compile({})
+            local cacheCount = compiler._cacheCount
+            local second = compile({})
+            assert.is_not.equal(first, second)
+            assert.equals(cacheCount, compiler._cacheCount)
+            assert.is_nil(first._first)
+            assert.is_nil(second._first)
+            assert.is_true(compiler:dispose().ok)
+            assert.is_true(first:validate())
+            assert.is_true(second:validate())
+        end)
+
+        --- Cache size is finite and cache retirement leaves transferred plans live.
+        --- @return nil
+        it("bounds cached signatures and releases cache accounting independently", function()
+            local first = compile({ { "width", T.uintBits(1) } })
+            for width = 2, maximumCachedPlans + 1 do
+                compile({ { "width", T.uintBits(width) } })
+            end
+            assert.equals(maximumCachedPlans, compiler._cacheCount)
+            assert.equals(0, budget:getUsage("bytes"))
+            assert.equals(67, budget:getUsage("items"))
+            assert.is_true(compiler:dispose().ok)
+            assert.equals(34, budget:getUsage("items"))
+            assert.equals(0, budget:getUsage("bytes"))
+
+            local output = writer()
+            assert.is_true(first:write(output, 1))
+            assert.equals("\1", output:finish())
+        end)
+
+        --- A cache-operation exception fences and retains an already constructed codec.
+        --- @return nil
+        it("retains a compiled codec when cache handoff throws", function()
+            local original = Compiler._cachePlan
+            --- Forces the optional cache handoff to fail after codec construction.
+            --- @param _compiler SyncFormatCompiler Compiler owner, ignored.
+            --- @param _format SyncFormat Candidate format, ignored.
+            --- @param _first SyncCodecField? Built plan head, ignored.
+            --- @return nil
+            local function failCache(_compiler, _format, _first)
+                error("injected_cache_failure")
+            end
+            Compiler._cachePlan = failCache
+            local result = compiler:compile(Format:new({ { "value", T.bool } }))
+            Compiler._cachePlan = original
+
+            assert.is_false(result.ok)
+            assert.equals("codec_cache_failed", result.error)
+            assert.is_true(Class.isInstance(compiler._pendingCodec, FormatCodec))
+            assert.equals(2, budget:getActiveReservations())
+            assert.equals("compiler_closed", compiler:compile(Format:new({})).error)
+            local pending = compiler._pendingCodec
+            assert.is_true(compiler:dispose().ok)
+            assert.is_nil(pending._reservation)
+            assert.equals(0, budget:getActiveReservations())
+        end)
+
+        --- A refused cache release is surfaced and fences future compilation for retry.
+        --- @return nil
+        it("fences cache eviction when its reservation release is refused", function()
+            compile({ { "cached", T.bool } })
+            local entry
+            for index = 1, maximumCachedPlans do
+                if compiler._cacheEntries[index] then entry = compiler._cacheEntries[index]; break end
+            end
+            assert.is_not_nil(entry)
+            local lock = budget:reserve({
+                items = 1024 - budget:getUsage("items") - 1,
+            }).value
+            local active = budget:getActiveReservations()
+            local original = Budget._release
+            local refusedId = entry.reservation._id
+            --- Refuses only the selected cache reservation and delegates all other releases.
+            --- @param target SyncBudget Accounting scope.
+            --- @param id integer Reservation identity.
+            --- @return SyncResult result Explicit refusal or original release outcome.
+            local function refuseCacheRelease(target, id)
+                if target == budget and id == refusedId then return Result.failure("invalid_reservation") end
+                return original(target, id)
+            end
+            Budget._release = refuseCacheRelease
+            local callOk, result = pcall(compiler.compile, compiler,
+                Format:new({ { "a", T.bool }, { "b", T.bool } }))
+            Budget._release = original
+            assert.is_true(callOk)
+            assert.is_false(result.ok)
+            assert.equals("codec_cache_failed", result.error)
+            assert.equals(active, budget:getActiveReservations())
+            assert.is_true(entry.reservation:isActive())
+            assert.equals("compiler_closed", compiler:compile(Format:new({})).error)
+            assert.is_true(lock:release().ok)
+            assert.is_true(compiler:dispose().ok)
+            assert.is_false(entry.reservation:isActive())
         end)
 
         --- A real finite scope ceiling exercises failure after admission, before handle publication.
@@ -364,7 +475,7 @@ for _, backend in ipairs({ "pure", "ffi" }) do
                     assert.equals("compiler_closed", compiler:compile(Format:new({})).error)
                 end
                 assert.is_true(owner:dispose().ok)
-                assert.equals(before - (owner == codec and 3 or 1), budget:getUsage("items"))
+                assert.equals(before - (owner == codec and 3 or 4), budget:getUsage("items"))
             end
         end)
 

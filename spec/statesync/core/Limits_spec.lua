@@ -50,4 +50,17 @@ describe("Limits", function()
         local function unknown() profile:with({ byets = 1 }) end
         assert.has_error(unknown)
     end)
+
+    --- Bootstrap profiles can grow without making resource requests unbounded.
+    --- @return nil
+    it("accepts eighty profile dimensions and rejects the eighty-first", function()
+        local values = {}
+        for index = 1, 80 do values["limit" .. index] = index end
+        assert.equals(80, Limits:new(values):get("limit80"))
+        values.limit81 = 81
+        --- Attempts one dimension beyond the profile ceiling.
+        --- @return nil
+        local function tooMany() Limits:new(values) end
+        assert.has_error(tooMany, "limit_profile_capacity")
+    end)
 end)

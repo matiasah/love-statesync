@@ -22,7 +22,7 @@ local UnsignedLE = require("statesync.codec.UnsignedLE")
 local ArrayType = Class.define("SyncArrayType", WireType)
 ArrayType._fieldMeta = { __index = ArrayType }
 
---- Rejects mutation without a global value registry.
+--- Rejects mutation of an immutable array declaration.
 --- @param _self SyncArrayType Target value, ignored.
 --- @param _key any Attempted key, ignored.
 --- @param _value any Attempted replacement, ignored.
@@ -71,7 +71,7 @@ function ArrayType.new(_self, inner, maximum)
         _signature = string.char(1, 20) .. assert(UnsignedLE.encode(maximum, 4))
             .. assert(UnsignedLE.encode(#childSignature, 2)) .. childSignature,
     }, ArrayType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = ArrayType.__newindex, __metatable = ArrayType,
     }))
 end

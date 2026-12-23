@@ -57,6 +57,7 @@ Registration._fieldMeta = { __index = Registration }
 --- @field private _updating boolean Whether dispatch currently borrows records.
 --- @field private _quarantine SyncEventRecord|false Revoked records awaiting snapshot completion.
 --- @field private _closing boolean Whether cleanup has fenced admission.
+--- @field private _retiring boolean Whether owned cleanup is active.
 --- @field private _disposed boolean Whether all ownership has retired.
 --- @field private _callbackFailures integer Saturating callback fault count.
 --- @field private _diagnosticFailures integer Saturating diagnostic-port fault count.
@@ -120,9 +121,14 @@ function EventEmitter._initialize(owner, budget, parent)
             registration = { type = "number" }, exceptionType = { type = "string", maxBytes = 16 },
         },
     })
-    owner._queue = RingBuffer:new({
+    local ok, queue = pcall(RingBuffer.new, RingBuffer, {
         budget = budget, capacity = owner._queueCapacity, maximumBytes = 0, logger = owner.logger,
     })
+    if not ok then
+        if Class.isInstance(queue, RingBuffer) then owner._queue = queue end
+        error("event_queue_initialization_failed", 2)
+    end
+    owner._queue = queue
 end
 
 --- Reserves all local notification storage before admitting events or listeners.
@@ -153,7 +159,7 @@ function EventEmitter:new(options)
     local owner = setmetatable({
         _events = events, _occurrences = {}, _queueCapacity = capacity, _maximumListeners = listeners,
         _perUpdate = perUpdate, _writeIndex = 1, _listenerCount = 0, _nextId = 1, _updating = false,
-        _quarantine = false, _closing = false, _disposed = false, _callbackFailures = 0,
+        _quarantine = false, _closing = false, _retiring = false, _disposed = false, _callbackFailures = 0,
         _diagnosticFailures = 0, _fault = false,
         _failureFields = { event = "", registration = 0, exceptionType = "" },
     }, self)
@@ -163,8 +169,10 @@ function EventEmitter:new(options)
     owner._capacity = admission.value
     local initialized = pcall(EventEmitter._initialize, owner, options.budget, parent)
     if not initialized then
-        owner._closing, owner._fault = true, "event_emitter_initialization_failed"
-        if not pcall(EventEmitter._retire, owner) then error(owner, 0) end
+        owner._closing, owner._retiring, owner._fault = true, true, "event_emitter_initialization_failed"
+        local retired = pcall(EventEmitter._retire, owner)
+        owner._retiring = false
+        if not retired then error(owner, 0) end
         error("event_emitter_initialization_failed", 2)
     end
     return owner
@@ -350,10 +358,15 @@ function EventEmitter:_retire()
     for _, event in next, self._events do
         while event.first do self:_remove(event.first) end
     end
-    if self._queue then assert(self._queue:dispose().ok, "event_queue_disposal_invariant") end
-    if self.logger then self.logger:dispose() end
-    self._capacity:release()
-    self._capacity, self._queue = nil, nil
+    if self._queue then
+        assert(self._queue:dispose().ok, "event_queue_disposal_invariant")
+        self._queue = nil
+    end
+    if self.logger then self.logger:dispose(); self.logger = nil; self._failureSite = nil end
+    if self._capacity then
+        assert(self._capacity:release().ok, "event_reservation_release_failed")
+        self._capacity = nil
+    end
     self._events, self._occurrences, self._disposed = {}, {}, true
 end
 
@@ -361,9 +374,11 @@ end
 --- @return SyncResult result Success or explicit busy/cleanup failure.
 function EventEmitter:dispose()
     if self._disposed then return EventEmitter._results.accepted end
-    if self._updating or self:getPendingCount() ~= 0 then return EventEmitter._results.inUse end
-    self._closing = true
-    if not pcall(EventEmitter._retire, self) then
+    if self._updating or self._retiring or self:getPendingCount() ~= 0 then return EventEmitter._results.inUse end
+    self._closing, self._retiring = true, true
+    local retired = pcall(EventEmitter._retire, self)
+    self._retiring = false
+    if not retired then
         if not self._fault then self._fault = "event_disposal_failed" end
         return EventEmitter._results.cleanup
     end

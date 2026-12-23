@@ -14,6 +14,8 @@
   update its owner document only when it needs clarification, and record a canonical
   section plus verification evidence for each disposition.
 - Keep code, feature documentation, roadmap decisions and the README index aligned.
+  Keep the root README a concise introduction and documentation index, with a basic
+  separated entity/server/client flow; put detailed APIs and evidence in feature docs.
   Update feature status when planned behavior is implemented.
 - World is a map-free namespace. Read [entity-backed environments](../docs/Maps.md),
   [world configuration](../docs/Worlds.md#construction-time-world-configuration) and
@@ -56,6 +58,8 @@
 - Follow [Object model](../docs/ObjectModel.md): all library behavior, including private
   helpers, uses class methods; extensions inherit the relevant role base. Do not introduce
   standalone functions or function-valued callbacks except for required host entry points.
+- Immediately above each new `Class.define` class declaration, add
+  `--- @diagnostic disable-next-line: assign-type-mismatch`.
 - Follow the contributor guide for Lua 5.1/LuaJIT, full-file LuaDoc, formatting, security,
   bounded resources, performance, documentation, demo maintenance and verification.
   Do not run network stress tests outside loopback without explicit authorization.

@@ -7,14 +7,16 @@ local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 
 --- @class SyncSequence
---- @field protected logger SyncLogger Dedicated counter diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _reservation SyncReservation? Owned fixed counter-slot admission.
 --- @field private _maximum integer Inclusive greatest permitted identifier.
 --- @field private _next integer First unissued identifier, or maximum plus one after exhaustion.
 --- @field private _disposed boolean Whether the local namespace has retired.
+--- @field private _retiring boolean Whether owned cleanup is active.
 local Sequence = Class.define("SyncSequence")
 
 --- Admits a finite namespace without issuing identifiers or sampling time.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget, optional first (zero), maximum (2^48-1), and parent logger.
 --- @return SyncSequence sequence Open local namespace.
 function Sequence:new(options)
@@ -32,15 +34,15 @@ function Sequence:new(options)
     local parent = options.logger
     if parent == nil then parent = options.budget.logger end
     Logger.validate(parent)
-    local sequence = setmetatable({ _maximum = maximum, _next = first, _disposed = false }, self)
+    local sequence = setmetatable({ _maximum = maximum, _next = first, _disposed = false, _retiring = false }, self)
     assert(Class.isInstance(sequence, Sequence), "invalid_sequence_class")
     local admission = options.budget:reserve({ items = 1 })
     assert(admission.ok, "sequence_capacity_unavailable")
     sequence._reservation = admission.value
     local initialized, logger = pcall(LoggerFactory.derive, parent, "Sequence")
     if not initialized then
-        sequence._reservation:release()
-        sequence._reservation = nil
+        local retired = pcall(Sequence.dispose, sequence)
+        if not retired then error(sequence, 0) end
         error("sequence_initialization_failed", 2)
     end
     sequence.logger = logger
@@ -91,13 +93,25 @@ function Sequence:getRemaining()
 end
 
 --- Retires the counter slot/logger without making its identifiers reusable.
+--- Failed cleanup raises sequence_disposal_failed and retains the owner for retry.
 --- @return nil
 function Sequence:dispose()
-    if self._disposed then return end
-    self.logger:dispose()
-    local reservation = assert(self._reservation, "sequence_reservation_missing")
-    reservation:release()
-    self._reservation, self._disposed = nil, true
+    if self._retiring then error("sequence_in_use", 2) end
+    if not self._reservation then return end
+    self._disposed, self._retiring = true, true
+    local ok = pcall(Sequence._retire, self)
+    self._retiring = false
+    if not ok then error("sequence_disposal_failed", 2) end
+end
+
+--- Retires the diagnostic and accounting capability in retryable order.
+--- @return nil
+function Sequence:_retire()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "sequence_reservation_release_failed")
+        self._reservation = nil
+    end
 end
 
 return Sequence

@@ -92,9 +92,9 @@ function CaptureLogger:dispose()
     if not self._capacity then return end
     assert(not self._capture._busy, "log_capture_in_use")
     self._capture._busy = true
-    local ok = pcall(self._capacity.release, self._capacity)
+    local ok, result = pcall(self._capacity.release, self._capacity)
     self._capture._busy = false
-    assert(ok, "log_handle_disposal_failed")
+    assert(ok and result.ok, "log_handle_disposal_failed")
     self._capacity = nil
     self._capture._handles = self._capture._handles - 1
     self._capture, self._context = nil, nil

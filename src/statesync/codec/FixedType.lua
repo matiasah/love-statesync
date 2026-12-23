@@ -16,7 +16,7 @@ local Ieee754 = require("statesync.codec.Ieee754")
 local FixedType = Class.define("SyncFixedType", WireType)
 FixedType._fieldMeta = { __index = FixedType }
 
---- Rejects mutation without retaining a global value registry.
+--- Rejects mutation of an immutable fixed-point declaration.
 --- @param _self SyncFixedType Target value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -88,7 +88,7 @@ function FixedType.new(_self, minimum, maximum, step, options)
             .. assert(Ieee754.encode64(minimum)) .. assert(Ieee754.encode64(maximum))
             .. assert(Ieee754.encode64(step)),
     }, FixedType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = FixedType.__newindex, __metatable = FixedType,
     }))
 end

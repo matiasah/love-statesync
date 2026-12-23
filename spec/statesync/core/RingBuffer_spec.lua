@@ -4,6 +4,7 @@ local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local NoopLogger = require("statesync.core.NoopLogger")
+local Result = require("statesync.core.Result")
 local RingBuffer = require("statesync.core.RingBuffer")
 
 --- @class SyncFailingLogger:SyncNoopLogger
@@ -18,10 +19,33 @@ function FailingLogger.child(_self, _component, _context)
     error("injected_logger_failure")
 end
 
+--- @class SyncRingCleanupLogger:SyncNoopLogger
+--- @field private _owner SyncRingBuffer? Reentrant queue target.
+--- @field private _nested SyncResult? Nested disposal result.
+--- @diagnostic disable-next-line: assign-type-mismatch
+local CleanupLogger = Class.define("SyncRingCleanupLogger", NoopLogger)
+
+--- Derives an independent fixture logger retaining the same fault behavior.
+--- @param component string Requested child component.
+--- @param context table? Additional context; defaults to none.
+--- @return SyncRingCleanupLogger logger Independently owned child.
+function CleanupLogger:child(component, context)
+    return setmetatable(NoopLogger.child(self, component, context), CleanupLogger)
+end
+
+--- Attempts nested cleanup while the outer owner guard is active.
+--- @return nil
+function CleanupLogger:dispose()
+    if CleanupLogger._owner and self._scope:match("RingBuffer$") then
+        CleanupLogger._nested = CleanupLogger._owner:dispose()
+    end
+    NoopLogger.dispose(self)
+end
+
 --- Registers bounded queue scenarios.
 --- @return nil
 describe("RingBuffer", function()
-    local budget, queues, loggers
+    local budget, queues, loggers, release
 
     --- Creates and tracks one capacity-reserved queue.
     --- @param capacity integer Slot capacity.
@@ -38,11 +62,15 @@ describe("RingBuffer", function()
     before_each(function()
         budget = Budget:new({ limits = Limits:new({ items = 16, bytes = 128 }) })
         queues, loggers = {}, {}
+        release = Budget._release
+        CleanupLogger._owner, CleanupLogger._nested = nil, nil
     end)
 
     --- Drains only fixture-owned items before releasing cold queue capacities.
     --- @return nil
     after_each(function()
+        Budget._release = release
+        CleanupLogger._owner = nil
         for _, queue in ipairs(queues) do
             while queue:getCount() > 0 do queue:pop() end
             assert.is_true(queue:dispose().ok)
@@ -129,6 +157,57 @@ describe("RingBuffer", function()
         assert.has_error(failed)
         assert.equals(0, budget:getUsage("items"))
         assert.equals(0, budget:getUsage("bytes"))
+        assert.equals(0, budget:getActiveReservations())
+    end)
+
+    --- A failed accounting release leaves the queue fenced and retains its reservation for retry.
+    --- @return nil
+    it("does not claim disposal or lose admission when reservation release fails", function()
+        local queue = create(2, 8)
+        Budget._release = function(owner, id)
+            if owner == budget then return Result.failure("invalid_reservation") end
+            return release(owner, id)
+        end
+        assert.equals("queue_disposal_failed", queue:dispose().error)
+        assert.equals("queue_closed", queue:push("x", 1).error)
+        assert.equals(2, budget:getUsage("items"))
+        assert.equals(8, budget:getUsage("bytes"))
+        Budget._release = release
+        assert.is_true(queue:dispose().ok)
+        assert.equals(0, budget:getActiveReservations())
+    end)
+
+    --- Constructor rollback failure transfers the fenced queue owner to its caller.
+    --- @return nil
+    it("retains a failed constructor owner when reservation rollback fails", function()
+        local logger = setmetatable(NoopLogger:new({ component = "Failure" }), FailingLogger)
+        loggers[#loggers + 1] = logger
+        Budget._release = function(owner, id)
+            if owner == budget then return Result.failure("invalid_reservation") end
+            return release(owner, id)
+        end
+        local ok, queue = pcall(RingBuffer.new, RingBuffer, {
+            budget = budget, capacity = 2, maximumBytes = 8, logger = logger,
+        })
+        assert.is_false(ok)
+        assert.is_true(Class.isInstance(queue, RingBuffer))
+        queues[#queues + 1] = queue
+        assert.equals("queue_closed", queue:push("x", 1).error)
+        assert.equals(2, budget:getUsage("items"))
+        Budget._release = release
+        assert.is_true(queue:dispose().ok)
+    end)
+
+    --- Recursive logger cleanup cannot enter the same queue retirement twice.
+    --- @return nil
+    it("rejects recursive cleanup without discarding the reservation", function()
+        local logger = setmetatable(NoopLogger:new({ component = "Cleanup" }), CleanupLogger)
+        loggers[#loggers + 1] = logger
+        local queue = RingBuffer:new({ budget = budget, capacity = 2, maximumBytes = 8, logger = logger })
+        queues[#queues + 1] = queue
+        CleanupLogger._owner = queue
+        assert.is_true(queue:dispose().ok)
+        assert.equals("queue_in_use", CleanupLogger._nested.error)
         assert.equals(0, budget:getActiveReservations())
     end)
 

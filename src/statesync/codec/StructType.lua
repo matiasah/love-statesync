@@ -22,7 +22,7 @@ local UnsignedLE = require("statesync.codec.UnsignedLE")
 local StructType = Class.define("SyncStructType", WireType)
 StructType._fieldMeta = { __index = StructType }
 
---- Rejects ordinary mutation without a global value registry.
+--- Rejects ordinary mutation of an immutable struct declaration.
 --- @param _self SyncStructType Target value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted replacement, ignored.
@@ -68,7 +68,7 @@ function StructType.new(_self, fields)
         _minimumBits = minimumBits, _maximumBits = maximumBits, _nestingDepth = depth,
         _maximumDecodedItems = decodedItems, _signature = table.concat(parts),
     }, StructType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = StructType.__newindex, __metatable = StructType,
     }))
 end

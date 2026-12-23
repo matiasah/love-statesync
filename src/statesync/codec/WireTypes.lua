@@ -9,6 +9,7 @@ local NativeIntegerType = require("statesync.codec.NativeIntegerType")
 local FixedType = require("statesync.codec.FixedType")
 local ArrayType = require("statesync.codec.ArrayType")
 local StructType = require("statesync.codec.StructType")
+local WireType = require("statesync.codec.WireType")
 
 --- @class SyncWireTypes
 --- @field bool SyncPrimitiveType Packed boolean.
@@ -100,6 +101,14 @@ end
 --- @return SyncOptionalType wireType Immutable nullable composition.
 function WireTypes.optional(inner)
     return OptionalType:new(inner)
+end
+
+--- Gives an existing immutable wire definition a canonical local semantic name.
+--- @param name string ASCII type identifier of at most 64 bytes.
+--- @param inner SyncWireType Exact qualified immutable child declaration.
+--- @return SyncNamedWireType wireType Immutable named composition.
+function WireTypes.named(name, inner)
+    return WireType.named(name, inner)
 end
 
 --- Explicitly selects a full uint64_t scalar domain without changing numeric uint64 defaults.

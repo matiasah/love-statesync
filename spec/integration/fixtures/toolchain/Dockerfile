@@ -11,6 +11,7 @@ RUN printf 'path-include=/usr/share/man/man6/\npath-include=/usr/share/man/man6/
 RUN luarocks --lua-version=5.1 --tree=/opt/rocks install luafilesystem 1.9.0 LUA_INCDIR=/usr/include/luajit-2.1 \
     && luarocks --lua-version=5.1 --tree=/opt/rocks install luasystem 0.7.1 LUA_INCDIR=/usr/include/luajit-2.1 \
     && luarocks --lua-version=5.1 --tree=/opt/rocks install lua-term 0.8 LUA_INCDIR=/usr/include/luajit-2.1 \
+    && luarocks --lua-version=5.1 --tree=/opt/rocks install luasocket 3.1.0-1 LUA_INCDIR=/usr/include/luajit-2.1 \
     && luarocks --lua-version=5.1 --tree=/opt/rocks install busted 2.3.0 LUA_INCDIR=/usr/include/luajit-2.1 \
     && luarocks --lua-version=5.1 --tree=/opt/rocks install luacheck 1.2.0 LUA_INCDIR=/usr/include/luajit-2.1
 

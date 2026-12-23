@@ -7,6 +7,8 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @class SyncClock
 --- @field protected logger SyncLogger Dedicated source/component diagnostic handle.
 --- @field protected _disposed boolean Whether this clock owner has retired.
+--- @field protected _closing boolean Whether observation is fenced for retirement.
+--- @field private _retiring boolean Whether diagnostic retirement is in progress.
 --- @field private _required string[] Required source observation operation.
 local Clock = Class.define("SyncClock")
 Clock._required = { "now" }
@@ -18,7 +20,7 @@ function Clock:new(options)
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_clock_options")
     for key in next, options do assert(key == "logger", "invalid_clock_option") end
-    local clock = setmetatable({ _disposed = false }, self)
+    local clock = setmetatable({ _disposed = false, _closing = false, _retiring = false }, self)
     Class.assertRole(clock, Clock, Clock._required)
     clock.logger = LoggerFactory.derive(options.logger, self.__type)
     return clock
@@ -29,7 +31,7 @@ end
 --- @return SyncClock clock Validated open source.
 function Clock.validate(object)
     Class.assertRole(object, Clock, Clock._required)
-    assert(rawget(object, "_disposed") == false, "invalid_clock_state")
+    assert(rawget(object, "_disposed") == false and rawget(object, "_closing") ~= true, "invalid_clock_state")
     Logger.validate(rawget(object, "logger"))
     return object
 end
@@ -42,11 +44,15 @@ function Clock.now(_self)
     error("abstract_clock_now", 2)
 end
 
---- Retires the diagnostic handle without closing any borrowed host time source.
+--- Fences observation and retries diagnostic retirement without closing borrowed host sources.
 --- @return nil
 function Clock:dispose()
     if self._disposed then return end
-    self.logger:dispose()
+    if self._retiring then error("clock_in_use", 2) end
+    self._closing, self._retiring = true, true
+    local retired = pcall(self.logger.dispose, self.logger)
+    self._retiring = false
+    if not retired then error("clock_disposal_failed", 2) end
     self._disposed = true
 end
 

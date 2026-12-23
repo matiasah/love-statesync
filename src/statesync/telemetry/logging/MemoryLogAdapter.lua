@@ -56,6 +56,7 @@ local limits = Limits.bootstrap()
 --- @field rejectedRecords integer Captured cumulative known rejection count.
 --- @field unknownRecords integer Captured cumulative unknown-effect count.
 --- @field countsSaturated boolean Captured cumulative counter precision status.
+--- @field expectedCompletionId integer? Completion id used to recover interrupted admission.
 
 --- @class SyncMemoryLogAdapter:SyncLogAdapter
 --- @field protected logger SyncLogger? Dedicated owner, absent before initialization/after disposal.
@@ -74,6 +75,9 @@ local limits = Limits.bootstrap()
 --- @field private _rejectedRecords integer Saturating known rejection record-attempt count.
 --- @field private _unknownRecords integer Saturating unknown-effect record-attempt count.
 --- @field private _countsSaturated boolean Whether a cumulative record counter exceeded exact48-bit reporting.
+--- @field private _consumer table? Exclusive consumer identity, absent when unclaimed.
+--- @field private _consumerWrite SyncHandle? Claimed write handle until its caller disposes it.
+--- @field private _consumerControl SyncHandle? Claimed lifecycle handle until its caller disposes it.
 --- @field private _busy boolean Shared mutation/read/cleanup guard.
 --- @field private _fault string? Latched safe fault, never an exception object.
 --- @field private _results table<string, SyncResult> Shared finite admission outcomes.
@@ -86,6 +90,8 @@ Memory._results = {
     stream = Result.failure("log_history_stream"), order = Result.failure("log_history_order"),
     capacity = Result.failure("log_history_record_capacity"), failed = Result.failure("memory_log_adapter_failed"),
     cleanup = Result.failure("memory_log_disposal_failed"),
+    consumer = Result.failure("log_adapter_consumer_owned"), identity = Result.failure("invalid_log_consumer"),
+    handles = Result.failure("log_adapter_consumer_handles"),
 }
 
 --- Rejects ordinary writes to terminal evidence without retaining an owner or global registry.
@@ -173,6 +179,34 @@ function Memory:describe()
     })
 end
 
+--- Claims an idle adapter for one exact table identity without advancing its lifecycle.
+--- @param consumer table Consumer identity retained until explicit detachment.
+--- @return SyncResult result Claim or explicit identity, ownership, or pending-operation refusal.
+function Memory:claimConsumer(consumer)
+    if self._state == "disposed" then return Memory._results.closed end
+    if self._busy or self._write or self._control then return Memory._results.busy end
+    if type(consumer) ~= "table" then return Memory._results.identity end
+    if self._consumer then return Memory._results.consumer end
+    self._consumer = consumer
+    return Memory._results.accepted
+end
+
+--- Detaches the exact consumer only after operation publication and caller handle retirement.
+--- @param consumer table Exact currently attached identity.
+--- @return SyncResult result Detachment or retryable ownership/operation/handle refusal.
+function Memory:detachConsumer(consumer)
+    if self._state == "disposed" then return Memory._results.closed end
+    if self._busy then return Memory._results.busy end
+    if type(consumer) ~= "table" or not rawequal(self._consumer, consumer) then return Memory._results.consumer end
+    if self._write or self._control then return Memory._results.busy end
+    if (self._consumerWrite and self._consumerWrite:status() ~= "disposed")
+        or (self._consumerControl and self._consumerControl:status() ~= "disposed") then
+        return Memory._results.handles
+    end
+    self._consumerWrite, self._consumerControl, self._consumer = nil, nil, nil
+    return Memory._results.accepted
+end
+
 --- Captures one absolute deadline after exact option validation.
 --- @param options table? Optional absolute deadline; defaults to now plus two seconds.
 --- @return number? deadline Admitted deadline.
@@ -231,11 +265,27 @@ function Memory:_admit(kind, batch, options)
         acceptedRecords = self._acceptedRecords, rejectedRecords = self._rejectedRecords,
         unknownRecords = self._unknownRecords, countsSaturated = self._countsSaturated,
     }
-    local admission = self._completions:createHandle()
-    if not admission.ok then return admission end
-    job.handle = admission.value
-    if kind == "write" then self._write, self._lastWrite = job, job
-    else self._control = job end
+    local admission
+    if getmetatable(self._completions) == Completions then
+        job.expectedCompletionId = self._completions._nextId
+        if kind == "write" then self._write = job else self._control = job end
+        admission = self._completions:createHandle()
+        local candidate = self._completions._handles[job.expectedCompletionId]
+        if not Class.isInstance(admission, Result) or not admission.ok then
+            if candidate then job.handle = candidate; error("memory_log_handle_admission_unknown") end
+            if kind == "write" then self._write = false else self._control = false end
+            if Class.isInstance(admission, Result) then return admission end
+            error("invalid_memory_log_completion_admission")
+        end
+        assert(candidate and rawequal(admission.value, candidate), "invalid_memory_log_completion_handle")
+        job.handle = candidate
+    else
+        admission = self._completions:createHandle()
+        if not admission.ok then return admission end
+        job.handle = admission.value
+        if kind == "write" then self._write = job else self._control = job end
+    end
+    if kind == "write" then self._lastWrite = job end
     if kind == "start" then self._state = "starting"
     elseif kind == "stop" then
         self._state = "stopping"
@@ -248,14 +298,43 @@ end
 --- @param kind "start"|"write"|"flush"|"stop" Requested operation.
 --- @param batch SyncLogRecordBatch? Input for writes.
 --- @param options table? Absolute deadline options; defaults to two seconds.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Handle admission or explicit rejection.
-function Memory:_request(kind, batch, options)
+function Memory:_request(kind, batch, options, consumer)
+    if not rawequal(self._consumer, consumer) then return Memory._results.consumer end
     if self._busy then return Memory._results.busy end
+    if self._consumer then
+        local previous = kind == "write" and self._consumerWrite or self._consumerControl
+        if previous and previous:status() ~= "disposed" then return Memory._results.handles end
+    end
+    local previousWrite, previousControl = self._write, self._control
     self._busy = true
     local ok, result = pcall(Memory._admit, self, kind, batch, options)
+    if not ok then
+        local job = (self._write ~= previousWrite and self._write)
+            or (self._control ~= previousControl and self._control)
+        if job and not job.handle and job.expectedCompletionId then
+            job.handle = self._completions._handles[job.expectedCompletionId]
+        end
+        if job and not job.handle then
+            if self._write == job then self._write = previousWrite end
+            if self._control == job then self._control = previousControl end
+        end
+    end
+    if self._consumer then
+        local job = (self._write ~= previousWrite and self._write)
+            or (self._control ~= previousControl and self._control)
+        if job and job.handle then
+            if kind == "write" then self._consumerWrite = job.handle
+            else self._consumerControl = job.handle end
+        end
+    end
     self._busy = false
     if not ok then
         self._state, self._fault = "failed", "memory_log_admission_failed"
+        local job = (self._write ~= previousWrite and self._write)
+            or (self._control ~= previousControl and self._control)
+        if job and job.handle then return Result.failure(self._fault, job.handle) end
         return Memory._results.failed
     end
     return result
@@ -263,31 +342,35 @@ end
 
 --- Admits deferred startup; readiness changes only through update.
 --- @param options table? Absolute deadline; defaults to now plus two seconds.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Pending caller-owned startup handle.
-function Memory:start(options)
-    return Memory._request(self, "start", nil, options)
+function Memory:start(options, consumer)
+    return Memory._request(self, "start", nil, options, consumer)
 end
 
 --- Retains exactly one immutable batch without committing any history inline.
 --- @param batch SyncLogRecordBatch Complete ordered input.
 --- @param options table? Absolute deadline; defaults to now plus two seconds.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Pending write handle or explicit unchanged-input rejection.
-function Memory:writeBatch(batch, options)
-    return Memory._request(self, "write", batch, options)
+function Memory:writeBatch(batch, options, consumer)
+    return Memory._request(self, "write", batch, options, consumer)
 end
 
 --- Captures the current write watermark, never extending it for later admissions.
 --- @param options table? Absolute deadline; defaults to now plus two seconds.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Pending barrier handle.
-function Memory:flush(options)
-    return Memory._request(self, "flush", nil, options)
+function Memory:flush(options, consumer)
+    return Memory._request(self, "flush", nil, options, consumer)
 end
 
 --- Fences new admission immediately and seals cancellation before returning the drain handle.
 --- @param options table? Absolute deadline; defaults to now plus two seconds.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Pending stop handle; stopping cannot reopen this generation.
-function Memory:stop(options)
-    return Memory._request(self, "stop", nil, options)
+function Memory:stop(options, consumer)
+    return Memory._request(self, "stop", nil, options, consumer)
 end
 
 --- Builds immutable write evidence without retaining the batch, records or owner.
@@ -448,8 +531,10 @@ function Memory:_update()
 end
 
 --- Drives bounded retention and terminal publication, never borrowed completion callbacks or gameplay clocks.
+--- @param consumer table? Exact owner when claimed; defaults to unclaimed manual access.
 --- @return SyncResult result Update admission or explicit contained failure.
-function Memory:update()
+function Memory:update(consumer)
+    if not rawequal(self._consumer, consumer) then return Memory._results.consumer end
     if self._state == "disposed" then return Memory._results.closed end
     if self._busy then return Memory._results.busy end
     self._busy = true
@@ -477,6 +562,7 @@ end
 function Memory:status()
     return {
         state = self._state, busy = self._busy, fault = self._fault, streamId = self._streamId,
+        consumerClaimed = self._consumer ~= nil,
         pendingRecords = self._write and self._write.count or 0,
         pendingBytes = self._write and self._write.bytes or 0,
         control = self._control and self._control.kind or nil,
@@ -496,7 +582,10 @@ function Memory:_retire()
     end
     if self._clock then self._clock:dispose(); self._clock = nil end
     if self.logger then self.logger:dispose(); self.logger = nil end
-    if self._capacity then self._capacity:release(); self._capacity = nil end
+    if self._capacity then
+        assert(self._capacity:release().ok, "memory_log_reservation_release_failed")
+        self._capacity = nil
+    end
     self._completions, self._lastWrite, self._writeFailure, self._state = nil, false, nil, "disposed"
 end
 
@@ -504,6 +593,7 @@ end
 --- @return SyncResult result Retirement or explicit retained-ownership refusal.
 function Memory:dispose()
     if self._state == "disposed" then return Memory._results.accepted end
+    if self._consumer then return Memory._results.consumer end
     if self._busy or self._write or self._control or self._state == "running" then return Memory._results.busy end
     self._busy = true
     local ok = pcall(Memory._retire, self)

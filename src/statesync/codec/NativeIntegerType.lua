@@ -11,7 +11,7 @@ local WireType = require("statesync.codec.WireType")
 local NativeIntegerType = Class.define("SyncNativeIntegerType", WireType)
 NativeIntegerType._fieldMeta = { __index = NativeIntegerType }
 
---- Rejects mutation without maintaining a global owner registry.
+--- Rejects mutation of an immutable native integer declaration.
 --- @param _self SyncNativeIntegerType Target value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -32,7 +32,7 @@ function NativeIntegerType.new(_self, signed)
         _signed = signed, _native = native,
         _signature = string.char(1, signed and 18 or 17, 8, 0, 0, 0, 0, 0, 0, 0),
     }, NativeIntegerType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = NativeIntegerType.__newindex, __metatable = NativeIntegerType,
     }))
 end

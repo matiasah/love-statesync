@@ -8,6 +8,7 @@ local Class = require("statesync.core.Class")
 --- @field private _count integer Number of declared bounds.
 --- @field private _fieldMeta table Shared class-method lookup.
 --- @field private _bootstrap SyncLimits Shared immutable bootstrap profile.
+--- @diagnostic disable-next-line: assign-type-mismatch
 local Limits = Class.define("SyncLimits")
 Limits._fieldMeta = { __index = Limits }
 
@@ -31,14 +32,14 @@ end
 
 --- Copies a bounded profile of named nonnegative integers through 48 bits.
 --- @param _self SyncLimits Class receiver, ignored by the value factory.
---- @param values table<string, integer> One through 64 bounds with ASCII identifier names.
+--- @param values table<string, integer> One through 80 bounds with ASCII identifier names.
 --- @return SyncLimits limits Immutable independent profile.
 function Limits.new(_self, values)
     assert(type(values) == "table" and getmetatable(values) == nil, "invalid_limits")
     local copied, names, count = {}, {}, 0
     for name, value in next, values do
         count = count + 1
-        assert(count <= 64, "limit_profile_capacity")
+        assert(count <= 80, "limit_profile_capacity")
         assert(type(name) == "string" and #name <= 64
             and name:match("^[A-Za-z_][A-Za-z0-9_]*$"), "invalid_limit_name")
         assert(type(value) == "number" and value >= 0 and value <= 281474976710655
@@ -103,29 +104,83 @@ function Limits.bootstrap()
 end
 
 Limits._bootstrap = Limits:new({
-    codecTypeDepth = 16, codecArrayItems = 65535, codecDecodedItems = 65536,
-    logHandles = 65536, logDescriptors = 4096, logFamilyDescriptors = 256,
-    logNameBytes = 64, logScopeBytes = 256, logMessageBytes = 1024,
-    logContextFields = 16, logContextBytes = 4096, logStringBytes = 1024, logFields = 16,
-    logRecordBytes = 8192, logRedactedNames = 64,
-    logHistoryRecords = 512, logHistoryBytes = 524288, logHistoryPageRecords = 64, logHistoryPageBytes = 65536,
-    logBatchRecords = 64, logBatchBytes = 65536,
-    logCaptureRecords = 1024, logCaptureBytes = 1048576, logCaptureLoggers = 256,
+    codecTypeDepth = 16,
+    codecNamedTypes = 256,
+    codecArrayItems = 65535,
+    codecDecodedItems = 65536,
+    logHandles = 65536,
+    logDescriptors = 4096,
+    logFamilyDescriptors = 256,
+    logNameBytes = 64,
+    logScopeBytes = 256,
+    logMessageBytes = 1024,
+    logContextFields = 16,
+    logContextBytes = 4096,
+    logStringBytes = 1024,
+    logFields = 16,
+    logRecordBytes = 8192,
+    logRedactedNames = 64,
+    logHistoryRecords = 512,
+    logHistoryBytes = 524288,
+    logHistoryPageRecords = 64,
+    logHistoryPageBytes = 65536,
+    logBatchRecords = 64,
+    logBatchBytes = 65536,
+    logCaptureRecords = 1024,
+    logCaptureBytes = 1048576,
+    logCaptureLoggers = 256,
+    logRoutes = 8,
     logDescriptorBytes = 4096,
-    metricNameBytes = 128, metricUnitBytes = 32, metricDescriptionBytes = 1024,
-    metricAttributes = 16, metricAttributeBytes = 64,
-    budgetNodes = 4096, budgetChildren = 256, budgetDepth = 8,
-    budgetReservations = 65536, budgetLocalReservations = 1024,
+    metricNameBytes = 128,
+    metricUnitBytes = 32,
+    metricDescriptionBytes = 1024,
+    metricAttributes = 16,
+    metricAttributeBytes = 64,
+    metricInstruments = 128,
+    metricSeries = 1024,
+    metricHistoryFrames = 256,
+    metricHistogramBoundaries = 16,
+    telemetryMetricExporters = 8,
+    traceActiveSpans = 128,
+    traceHistorySpans = 512,
+    budgetNodes = 4096,
+    budgetChildren = 256,
+    budgetDepth = 8,
+    budgetReservations = 65536,
+    budgetLocalReservations = 1024,
     clockSeconds = 4294967296,
-    ringItems = 65536, poolItems = 65536, tokenBucketUnits = 281474976710655,
-    completionHandles = 1024, completionObservers = 4096,
-    completionPerHandleObservers = 64, completionCallbacks = 128,
-    localEventNames = 64, localEventNameBytes = 64, localEventQueue = 1024,
-    localEventListeners = 1024, localEventDispatch = 128,
-    codecBufferBytes = 262144, codecStringBytes = 65535, codecBlobBytes = 262144,
+    transformDepth = 64,
+    transformChildren = 32,
+    transformNodes = 256,
+    ringItems = 65536,
+    poolItems = 65536,
+    tokenBucketUnits = 281474976710655,
+    completionHandles = 1024,
+    completionObservers = 4096,
+    completionPerHandleObservers = 64,
+    completionCallbacks = 128,
+    localEventNames = 64,
+    localEventNameBytes = 64,
+    localEventQueue = 1024,
+    localEventListeners = 1024,
+    localEventDispatch = 128,
+    codecBufferBytes = 262144,
+    codecStringBytes = 65535,
+    codecBlobBytes = 262144,
     bootstrapDatagramBytes = 1200,
-    formatFields = 64, formatSignatureBytes = 65536, formatBits = 281474976710655,
-    enumValues = 4096, enumNameBytes = 64, flagNames = 48, typeSignatureBytes = 65535,
+    transportAddressBytes = 255,
+    transportEndpoints = 256,
+    transportQueuedDatagrams = 1024,
+    transportQueuedBytes = 1048576,
+    transportEphemeralPorts = 16384,
+    formatPlanCacheEntries = 16,
+    formatFields = 64,
+    formatSignatureBytes = 65536,
+    formatBits = 281474976710655,
+    enumValues = 4096,
+    enumNameBytes = 64,
+    flagNames = 48,
+    typeSignatureBytes = 65535,
     sequenceValue = 281474976710655,
 })
 

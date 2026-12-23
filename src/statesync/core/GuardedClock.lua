@@ -36,7 +36,7 @@ end
 --- @return number? seconds Finite nondecreasing observation in the qualified range.
 --- @return string? reason Explicit failure, absent on success.
 function GuardedClock:now()
-    if self._disposed then return nil, "clock_closed" end
+    if self._closing then return nil, "clock_closed" end
     if self._fault then return nil, self._fault end
     local source = assert(self._source, "clock_source_missing")
     local ok, value, reason = pcall(source.now, source)

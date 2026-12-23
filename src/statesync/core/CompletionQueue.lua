@@ -43,7 +43,7 @@ local Registration = Class.define("SyncCompletionRegistration")
 Registration._fieldMeta = { __index = Registration }
 
 --- @class SyncCompletionQueue
---- @field protected logger SyncLogger Dedicated owner diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated owner diagnostic handle until cleanup.
 --- @field private _budget SyncBudget? Borrowed capacity scope, absent after disposal.
 --- @field private _capacity SyncReservation? Cold handle/observer capacity, absent after disposal.
 --- @field private _queue SyncRingBuffer? Reserved notification FIFO, absent after disposal.
@@ -57,6 +57,9 @@ Registration._fieldMeta = { __index = Registration }
 --- @field private _generation integer Unique Lua-state owner generation.
 --- @field private _nextId integer Next never-reused operation identity.
 --- @field private _updating boolean Reentrancy guard.
+--- @field private _publishing boolean Whether a guarded notification append is active.
+--- @field private _creating boolean Whether handle initialization is active.
+--- @field private _closing boolean Whether cleanup has permanently fenced operations.
 --- @field private _disposed boolean Whether this owner has retired.
 --- @field private _callbackFailures integer Saturating safe callback-failure count.
 --- @field private _failuresSaturated boolean Whether diagnostic count precision is exhausted.
@@ -73,6 +76,7 @@ CompletionQueue._results = {
     cancelled = Result.failure("cancellation_pending"), reentrant = Result.failure("reentrant_update"),
     counter = Result.failure("counter_exhausted"), logger = Result.failure("handle_initialization_failed"),
     unavailable = Result.failure("completion_queue_unavailable"),
+    cleanup = Result.failure("completion_disposal_failed"),
 }
 
 --- Validates one finite constructor count without coercion.
@@ -89,9 +93,14 @@ end
 --- @return nil
 function CompletionQueue._initialize(owner, parent)
     owner.logger = LoggerFactory.derive(parent, "CompletionQueue")
-    owner._queue = RingBuffer:new({
+    local ok, queue = pcall(RingBuffer.new, RingBuffer, {
         budget = owner._budget, capacity = owner._maximumObservers, maximumBytes = 0, logger = owner.logger,
     })
+    if not ok then
+        if Class.isInstance(queue, RingBuffer) then owner._queue = queue end
+        error("completion_queue_initialization_failed", 2)
+    end
+    owner._queue = queue
 end
 
 --- Constructs a finite owner without completing operations or calling game code.
@@ -128,7 +137,8 @@ function CompletionQueue:new(options)
         _budget = options.budget, _handles = {}, _handleCount = 0, _observerCount = 0,
         _maximumHandles = maximumHandles, _maximumObservers = maximumObservers,
         _perHandle = perHandle, _perUpdate = perUpdate, _generation = generation,
-        _nextId = 1, _updating = false, _disposed = false, _callbackFailures = 0, _failuresSaturated = false,
+        _nextId = 1, _updating = false, _publishing = false, _creating = false, _closing = false, _disposed = false,
+        _callbackFailures = 0, _failuresSaturated = false,
     }, self)
     assert(Class.isInstance(owner, CompletionQueue), "invalid_completion_class")
     local capacity = options.budget:reserve({ handles = maximumHandles, observers = maximumObservers })
@@ -136,30 +146,40 @@ function CompletionQueue:new(options)
     owner._capacity = capacity.value
     local initialized = pcall(CompletionQueue._initialize, owner, parent)
     if not initialized then
-        if owner._queue then owner._queue:dispose() end
-        if owner.logger then owner.logger:dispose() end
-        owner._capacity:release()
+        owner._closing = true
+        if not pcall(CompletionQueue._retireOwner, owner) then error(owner, 0) end
         error("completion_initialization_failed", 2)
     end
     return owner
 end
 
---- Creates one pending operation inside pre-reserved handle capacity.
---- @return SyncResult result Admission carrying a Handle, or explicit failure.
-function CompletionQueue:createHandle()
-    if self._disposed then return CompletionQueue._results.closed end
-    if self._handleCount >= self._maximumHandles then return CompletionQueue._results.handles end
-    if self._nextId > 281474976710655 then return CompletionQueue._results.counter end
+--- Constructs one handle while recursive handle creation and owner disposal are fenced.
+--- @return SyncResult result Admission carrying a Handle, or diagnostic initialization failure.
+function CompletionQueue:_createHandle()
     local handle = setmetatable({
         _owner = self, _id = self._nextId, _generation = self._generation, _state = "pending",
         _cancelRequested = false, _sealed = false, _first = false, _last = false, _observerCount = 0,
     }, Handle)
+    local result = Result.success(handle)
     local ok, logger = pcall(LoggerFactory.derive, self.logger, "Handle")
     if not ok then return CompletionQueue._results.logger end
     handle.logger = logger
-    local result = Result.success(handle)
     self._handles[handle._id] = handle
     self._handleCount, self._nextId = self._handleCount + 1, self._nextId + 1
+    return result
+end
+
+--- Creates one pending operation inside pre-reserved handle capacity.
+--- @return SyncResult result Admission carrying a Handle, or explicit failure.
+function CompletionQueue:createHandle()
+    if self._closing then return CompletionQueue._results.closed end
+    if self._publishing or self._creating then return CompletionQueue._results.inUse end
+    if self._handleCount >= self._maximumHandles then return CompletionQueue._results.handles end
+    if self._nextId > 281474976710655 then return CompletionQueue._results.counter end
+    self._creating = true
+    local ok, result = pcall(CompletionQueue._createHandle, self)
+    self._creating = false
+    if not ok then error(result, 0) end
     return result
 end
 
@@ -177,12 +197,26 @@ end
 --- @param generation integer Captured owner generation.
 --- @return SyncResult result Eligibility outcome without performing the external action.
 function CompletionQueue:makeIrreversible(handle, generation)
-    if self._disposed then return CompletionQueue._results.closed end
+    if self._closing then return CompletionQueue._results.closed end
+    if self._publishing then return CompletionQueue._results.inUse end
     if not self:_owns(handle, generation) then return CompletionQueue._results.stale end
     if handle._state ~= "pending" then return CompletionQueue._results.terminal end
     if handle._cancelRequested then return CompletionQueue._results.cancelled end
     handle._sealed = true
     return CompletionQueue._results.accepted
+end
+
+--- Stages one operation's existing registrations in order while publication is guarded.
+--- @param queue SyncRingBuffer Exclusively borrowed notification FIFO.
+--- @param handle SyncHandle Pending handle with fixed registrations.
+--- @return nil
+function CompletionQueue._stage(queue, handle)
+    local record = handle._first
+    while record do
+        local pushed = queue:push(record, 0)
+        assert(Class.isInstance(pushed, Result) and pushed.ok, "completion_queue_unavailable")
+        record = record.next
+    end
 end
 
 --- Stores a proved terminal outcome and stages notifications without invoking observers.
@@ -191,21 +225,47 @@ end
 --- @param result SyncResult Feature-owned terminal outcome after cleanup/commit proof.
 --- @return SyncResult admission Immediate completion admission, not observer delivery.
 function CompletionQueue:complete(handle, generation, result)
-    if self._disposed then return CompletionQueue._results.closed end
+    if self._closing then return CompletionQueue._results.closed end
+    if self._publishing then return CompletionQueue._results.inUse end
     if not self:_owns(handle, generation) then return CompletionQueue._results.stale end
     if handle._state ~= "pending" then return CompletionQueue._results.terminal end
-    if not Class.isInstance(result, Result) or type(result.ok) ~= "boolean" then return CompletionQueue._results.invalid end
+    if not Class.isInstance(result, Result) then return CompletionQueue._results.invalid end
+    local success = result.ok
+    if type(success) ~= "boolean" then return CompletionQueue._results.invalid end
     local queue = assert(self._queue, "completion_queue_missing")
     if queue:getCount() + handle._observerCount > self._maximumObservers then return CompletionQueue._results.unavailable end
-    handle._result = result
-    handle._state = result.ok and "succeeded" or "failed"
+    local tail, count, bytes = RingBuffer._appendCheckpoint(queue)
+    self._publishing = true
+    local staged = pcall(CompletionQueue._stage, queue, handle)
+    if not staged then
+        RingBuffer._rollbackAppends(queue, tail, count, bytes, handle._observerCount)
+        local record = handle._first
+        while record do
+            record.state = "pending"
+            record = record.next
+        end
+        self._publishing = false
+        return CompletionQueue._results.unavailable
+    end
     local record = handle._first
     while record do
-        assert(queue:push(record, 0).ok, "completion_capacity_invariant")
         record.state = "queued"
         record = record.next
     end
+    handle._result = result
+    handle._state = success and "succeeded" or "failed"
+    self._publishing = false
     return CompletionQueue._results.accepted
+end
+
+--- Appends one late registration while its owner excludes reentrant mutation.
+--- @param queue SyncRingBuffer Exclusively borrowed notification FIFO.
+--- @param record SyncCompletionRecord New registration not yet linked to its handle.
+--- @return nil
+function CompletionQueue._stageLate(queue, record)
+    local pushed = queue:push(record, 0)
+    assert(Class.isInstance(pushed, Result) and pushed.ok, "completion_queue_unavailable")
+    record.state = "queued"
 end
 
 --- Registers bounded delivery capacity before linking a borrowed observer.
@@ -213,7 +273,8 @@ end
 --- @param observer SyncCompletionObserver Open class-owned observer.
 --- @return SyncResult result Admission carrying an immutable registration.
 function CompletionQueue:_register(handle, observer)
-    if self._disposed then return CompletionQueue._results.closed end
+    if self._closing then return CompletionQueue._results.closed end
+    if self._publishing then return CompletionQueue._results.inUse end
     if self._observerCount >= self._maximumObservers or handle._observerCount >= self._perHandle then
         return CompletionQueue._results.observers
     end
@@ -227,8 +288,12 @@ function CompletionQueue:_register(handle, observer)
     local result = Result.success(registration)
     if handle._state ~= "pending" then
         local queue = assert(self._queue, "completion_queue_missing")
-        if not queue:push(record, 0).ok then return CompletionQueue._results.unavailable end
-        record.state = "queued"
+        local tail, count, bytes = RingBuffer._appendCheckpoint(queue)
+        self._publishing = true
+        local staged = pcall(CompletionQueue._stageLate, queue, record)
+        if not staged then RingBuffer._rollbackAppends(queue, tail, count, bytes, 1) end
+        self._publishing = false
+        if not staged then return CompletionQueue._results.unavailable end
     end
     if handle._last then handle._last.next = record else handle._first = record end
     handle._last = record
@@ -253,6 +318,7 @@ end
 --- @param record SyncCompletionRecord Owned retained registration.
 --- @return SyncResult result Logical cancellation admission.
 function CompletionQueue:_cancelRegistration(record)
+    if self._publishing then return CompletionQueue._results.inUse end
     if record.state == "pending" then
         self:_retire(record, "cancelled")
     else
@@ -264,8 +330,9 @@ end
 --- Dispatches only the initial bounded FIFO slice; callbacks added here wait for another update.
 --- @return SyncResult result Update admission or explicit closed/reentrancy failure.
 function CompletionQueue:update()
-    if self._disposed then return CompletionQueue._results.closed end
+    if self._closing then return CompletionQueue._results.closed end
     if self._updating then return CompletionQueue._results.reentrant end
+    if self._publishing then return CompletionQueue._results.inUse end
     self._updating = true
     local queue = assert(self._queue, "completion_queue_missing")
     local count = math.min(self._perUpdate, queue:getCount())
@@ -295,6 +362,7 @@ end
 --- @param handle SyncHandle Current admitted handle.
 --- @return SyncResult result Success or explicit pending/in-use outcome.
 function CompletionQueue:_disposeHandle(handle)
+    if self._publishing then return CompletionQueue._results.inUse end
     if handle._state == "pending" then return CompletionQueue._results.pending end
     if handle._observerCount ~= 0 then return CompletionQueue._results.inUse end
     handle.logger:dispose()
@@ -311,17 +379,32 @@ function CompletionQueue:getCallbackFailures()
     return self._callbackFailures, self._failuresSaturated
 end
 
+--- Releases already quiescent owned resources in retryable order.
+--- @return nil
+function CompletionQueue:_retireOwner()
+    if self._queue then
+        assert(self._queue:dispose().ok, "completion_queue_disposal_invariant")
+        self._queue = nil
+    end
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._capacity then
+        assert(self._capacity:release().ok, "completion_reservation_release_failed")
+        self._capacity = nil
+    end
+    self._budget, self._disposed = nil, true
+end
+
 --- Retires only after operations and queued/borrowed notification ownership are reclaimed.
---- @return SyncResult result Success or explicit in-use result.
+--- @return SyncResult result Success, in-use refusal or retryable cleanup failure.
 function CompletionQueue:dispose()
     if self._disposed then return CompletionQueue._results.accepted end
-    if self._updating or self._handleCount ~= 0 or self._observerCount ~= 0 then return CompletionQueue._results.inUse end
-    local queue = assert(self._queue, "completion_queue_missing")
-    assert(queue:dispose().ok, "completion_queue_disposal_invariant")
-    self.logger:dispose()
-    local capacity = assert(self._capacity, "completion_capacity_missing")
-    capacity:release()
-    self._capacity, self._queue, self._budget, self._disposed = nil, nil, nil, true
+    if self._updating or self._publishing or self._creating or self._handleCount ~= 0 or self._observerCount ~= 0 then
+        return CompletionQueue._results.inUse
+    end
+    self._closing, self._updating = true, true
+    local ok = pcall(CompletionQueue._retireOwner, self)
+    self._updating = false
+    if not ok then return CompletionQueue._results.cleanup end
     return CompletionQueue._results.accepted
 end
 
@@ -357,6 +440,7 @@ end
 --- @return SyncResult result Cancellation-request admission or eligibility failure.
 function Handle:cancel()
     if self._state == "disposed" then return CompletionQueue._results.closed end
+    if self._owner._publishing then return CompletionQueue._results.inUse end
     if self._state ~= "pending" then return CompletionQueue._results.terminal end
     if self._sealed then return CompletionQueue._results.sealed end
     self._cancelRequested = true

@@ -79,9 +79,14 @@ end
 --- @return nil
 function History._initialize(owner, budget, parent)
     owner.logger = LoggerFactory.derive(parent, "LogHistory")
-    owner._queue = Ring:new({
+    local ok, queue = pcall(Ring.new, Ring, {
         budget = budget, logger = owner.logger, capacity = owner._maximumRecords, maximumBytes = owner._maximumBytes,
     })
+    if not ok then
+        if Class.isInstance(queue, Ring) then owner._queue = queue end
+        error("log_history_queue_initialization_failed", 2)
+    end
+    owner._queue = queue
 end
 
 --- Reserves fixed history capacity; failed cleanup throws the fenced owner for explicit retry.
@@ -280,7 +285,10 @@ function History:_retire()
         self._queue = nil
     end
     if self.logger then self.logger:dispose(); self.logger = nil end
-    if self._capacity then self._capacity:release(); self._capacity = nil end
+    if self._capacity then
+        assert(self._capacity:release().ok, "log_history_reservation_release_failed")
+        self._capacity = nil
+    end
     self._disposed = true
 end
 

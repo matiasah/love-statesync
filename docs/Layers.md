@@ -1,7 +1,11 @@
 # Library layers
 
-> **Status: plan.** The library is not implemented yet. The layers, modules, and
-> interfaces below describe the intended design, not available APIs or tested behavior.
+> **Status: partially implemented.** Foundation primitives, parts of telemetry and
+> codecs, standalone spatial transforms, an initial in-memory/UDP transport, and a
+> routing-envelope primitive exist.
+> The stack below describes the target architecture, not an end-to-end runtime.
+> See [README](../README.md#what-exists-today) and [Testing](Testing.md) for current
+> implementation and evidence; unimplemented responsibilities remain plans.
 
 love-statesync separates byte transport, protocol handling, game state, and replication so
 each part has a clear responsibility. A standalone server and client use the core layers;
@@ -61,7 +65,7 @@ higher layers.
 | Layer | Planned responsibilities | Boundary |
 | --- | --- | --- |
 | **L0: Foundation** | Results, clocks, limits, events, sequences, pools, buffers, token buckets, and telemetry interfaces. | General utilities; no game, network, or replication policy. |
-| **L1: Transport** | Send and receive datagrams through a transport interface, initially using LuaSocket UDP or an in-memory implementation for tests. | Moves datagrams; does not decide which entities or operations they represent. |
+| **L1: Transport** | Send and receive bounded datagrams through `Transport`, `MemoryNetwork`/`MemoryTransport`, or nonblocking IPv4 `UdpTransport`. | Moves opaque datagrams; does not frame packets, negotiate peers, retry delivery, or interpret application messages. |
 | **L1: Codec** | Define wire types and generate readers and writers for typed values and formats. | Converts values and bytes; does not own connections or game state. |
 | **L2: Connection** | Handshake, packet framing, acknowledgements, reliable and unreliable delivery, ordering, fragmentation, congestion, keep-alive, and timeout. | Moves protocol messages; does not understand the application schema. |
 | **L2: Schema** | Declare entity classes, attributes, operations, services, events, and message types; compile and bind the server's manifest. | Defines what data means and how it is encoded; does not host live entities. |

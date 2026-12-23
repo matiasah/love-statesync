@@ -1,8 +1,10 @@
 # Packet layer
 
-> **Status: fixed routing-prefix helper implemented; packet runtime planned.**
-> Bootstrap bodies, negotiation, transport and connected message handling do not exist yet.
-> Profiled layouts and endpoint examples below remain design targets.
+> **Status: L1 datagram transports, bounded network conditioning and fixed routing-prefix
+> helper implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> datagrams. Bootstrap bodies, negotiation, packet framing, delivery and connected message
+> handling do not exist yet. Profiled layouts and endpoint examples below remain design
+> targets.
 
 The packet layer is two layers working together:
 
@@ -54,35 +56,489 @@ a delivery mode.
 
 ```lua
 --- @class SyncTransport
---- bind(host, port) -> Result
---- send(datagram, address) -> Result
---- receive() -> datagram?, address?      -- nil when nothing is pending
---- close()
+--- bind(host, port) -> Result<SyncAddress>
+--- send(datagram, address) -> Result<integer bytes>
+--- receive() -> datagram?, address?, reason?
+--- close() -> Result
 ```
+
+### Implemented datagram API
+
+Import the L1 modules directly from `statesync.transport.*`; there is not yet a facade or
+endpoint that composes them. `Address:new(ip, port)` creates an immutable endpoint value.
+Its `key` uses a NUL separator, so IPv4 and IPv6-like text cannot collide by concatenation.
+The host is limited to 255 visible ASCII bytes. Port zero is accepted only as a bind request;
+received and destination ports are nonzero. Address creation does not resolve names or
+perform I/O.
+
+`MemoryNetwork:new(options?)` creates an isolated in-process router. Its immutable bootstrap
+ceilings are 256 bound endpoints, 1,024 queued datagrams, 1 MiB of queued payload bytes,
+255 address bytes, and 16,384 deterministic ephemeral ports; options may lower the endpoint
+and queue ceilings. These values come from the `transportEndpoints`,
+`transportQueuedDatagrams`, `transportQueuedBytes`, `transportAddressBytes`, and
+`transportEphemeralPorts` `Limits` entries. Its 1,200-byte datagram ceiling reuses
+`bootstrapDatagramBytes=1200`. Every network reserves a lifetime handle, each bound endpoint
+reserves a handle, and each queued datagram reserves an item plus its payload bytes through a
+hierarchical `Budget`. A caller-supplied `budget` must declare capacity for the configured
+endpoint handles plus the network handle, queued items, and queued bytes. Existing parent
+usage or its reservation-count limit can still make individual admissions fail early.
+Closing an endpoint or dequeuing a datagram releases its charges; failed cleanup remains
+retryable and a closing network refuses new work. When an endpoint close has failed and
+remains registered but fenced, sends to it fail with `destination_closing` without queue
+admission. If constructor rollback also fails, `MemoryNetwork:new` throws a
+`SyncMemoryNetworkConstructionFailure` containing the fenced partial `network`, original
+`reason`, and `cleanupError`; `MemoryNetwork.isConstructionFailure(failure)` identifies the
+error value and callers can retry `failure.network:dispose()` rather than losing the cleanup
+owner. Bind two transports to the same network
+and send using the destination's returned address:
+
+```lua
+local MemoryNetwork = require("statesync.transport.MemoryNetwork")
+local MemoryTransport = require("statesync.transport.MemoryTransport")
+
+local network = MemoryNetwork:new()
+local server = MemoryTransport:new({ network = network })
+local client = MemoryTransport:new({ network = network })
+local serverAddress = assert(server:bind("server", 22122).value)
+local clientAddress = assert(client:bind("client", 0).value)
+assert(client:send("opaque bytes", serverAddress).ok)
+local datagram, source = server:receive()
+assert(datagram == "opaque bytes" and source.key == clientAddress.key)
+assert(client:close().ok)
+assert(server:close().ok)
+assert(network:dispose().ok)
+```
+
+`MemoryTransport` borrows its network; closing an endpoint unregisters it and releases its
+pending queue entries. The network refuses disposal while endpoints remain bound. Enqueue
+is synchronous and deterministic: it retains the immutable string reference, and the next
+explicit `receive()` dequeues at most one packet. It has no clock, delay, loss, reordering,
+or condition simulation. A full destination queue returns `queue_full`; no older packet is
+silently evicted. Unknown destinations return `unreachable`.
+
+`UdpTransport:new(options?)` lazily loads LuaSocket (or accepts an injected LuaSocket module
+for an embedding adapter). Actual UDP use requires LuaSocket to be installed. The initial
+implementation is IPv4-only, accepts numeric dotted-quad addresses (or `"*"` when binding),
+does not perform DNS, and configures a zero-timeout socket before calling LuaSocket's
+`setsockname(host, port)`. `bind` returns the actual local `Address`, including an
+OS-selected port when zero is requested. A missing LuaSocket module returns
+`socket_unavailable`; import of the transport module itself remains safe without LuaSocket.
+The optional `budget` constructor option borrows a caller `Budget` and reserves two
+`handles` (endpoint plus socket) when binding; the reservation remains held through socket
+close and any cleanup retry. The transport never disposes the caller's budget. Without
+`budget`, the legacy behavior is unchanged and no shared-budget handle admission is made.
+An unbound transport holds no budget reservation.
+
+Both implementations default to the existing 1,200-byte bootstrap datagram limit and allow
+only smaller configured limits. `send` returns a `Result` with accepted bytes or a stable
+failure (`invalid_datagram`, `datagram_too_large`, `invalid_address`, `would_block`,
+`queue_full`, `unreachable`, `destination_closing`, or a socket failure). A UDP `bind`
+returns `budget_capacity` if the optional two-handle lease cannot be admitted; `close`
+returns `budget_release_failed` and retains the lease for retry when its release fails.
+`receive` returns
+`datagram, address, nil`, `nil, nil, nil` when empty, or `nil, nil, reason` for an observed
+failure. Each call performs at most one receive; callers must enforce their own finite
+per-update polling budget. UDP reads request one sentinel byte above the configured limit
+and discard oversized input. `close` is idempotent after success; a failed UDP socket close
+retains the socket and its lease for a later explicit retry. The transport owns its dedicated
+logger, closes only its own socket/logger, and exposes copied scalar counters via `getMetrics()`.
+Successful send admission means only that the memory queue retained the datagram or the
+local UDP socket accepted it; it does not prove remote receipt or application handling.
+
+These APIs do not yet implement a connection endpoint, handshake/admission, anti-amplification,
+socket recovery/backoff, reliable delivery, authenticated peer identity, or general scripted faults.
+The conditioner is a standalone explicit-pump wrapper, not a connection manager.
+`Transport_spec.lua` and `NetworkConditioner_spec.lua` include real IPv4 loopback checks when
+LuaSocket is available; these qualify the transport adapters only, not a connection or
+end-to-end protocol. The transport layer moves opaque datagrams only.
+
+### NetworkConditioner
+
+`NetworkConditioner:new(options)` wraps a `SyncTransport` and exposes the same `bind`,
+`send`, `receive`, and `close` lifecycle plus explicit `update`, `interrupt`, `resume`, and
+`setPartition`, `setPeerPartition`, and `getPeerPartition` operations. It borrows a monotonic
+`Clock` and a caller `Budget` that declares `items` and
+`bytes`; it owns the wrapped transport by default. Set `ownsTransport=false` to borrow that
+transport as well. The wrapper owns and retires its guarded clock and diagnostics, but never
+disposes the caller's clock or budget. If guarded-clock setup and diagnostic rollback both
+fail, construction throws a `SyncNetworkConditionerConstructionFailure` retaining a partial
+`conditioner` whose `close()` can be retried.
+
+Queue defaults reuse `transportQueuedDatagrams`, `transportQueuedBytes`, and
+`bootstrapDatagramBytes`; callers can configure lower local queue and datagram ceilings.
+`maximumWorkPerUpdate` defaults to 32. Each upstream receive poll, upstream send attempt, and deferred queue cleanup consumes one
+unit, and each `update()` performs no more than that configured number. Caller `send()`
+admissions and `receive()` dequeues are synchronous and do not consume this update budget. Caller-budget reservations charge every retained packet copy as one
+`items` unit and its payload length as `bytes`. Inbound packets already removed from the
+upstream cannot be restored if queue admission fails; the wrapper reports `queue_full` and
+counts the packet as dropped.
+
+The optional `delayMilliseconds`, symmetric seeded `jitterMilliseconds`, `lossPerMillion`,
+`duplicatePerMillion`, `reorderPerMillion`, and `reorderWindowMilliseconds` settings use a
+private seeded generator; they do not consume or reseed Lua's global random state. Loss
+probabilities use integer millionths from 0 to 1,000,000. Reordering advances a selected
+packet by at most the configured window. Bounds are finite: configured delay, jitter and
+reorder window each max out at 60,000 milliseconds. These conditions apply independently to
+outbound admissions and inbound packets; the default seed is 1.
+
+The optional `outboundDropAboveBytes` and `inboundDropAboveBytes` constructor options
+independently discard valid packets whose payload length exceeds the inclusive threshold.
+Each is an integer from zero through `maximumDatagramBytes`, defaulting to that maximum.
+A zero threshold still admits empty datagrams. Validation and partition checks precede
+this rule; the size rule precedes seeded loss, duplication and timing decisions, so it
+does not advance their random stream. It retains no packet or queue reservation. Outbound
+size loss returns successful local admission, like simulated random loss, not a delivery
+guarantee; inbound loss consumes one bounded upstream poll. The saturating
+`outboundSizeDrops` and `inboundSizeDrops` counters also increment `droppedDatagrams`;
+they are separate from seeded-loss and partition counters. Thresholds never override
+the transport's actual datagram size limit.
+
+#### Timed packet loss
+
+`outboundLossWindows` and `inboundLossWindows` are optional independent dense arrays of
+1–48 plain `{ start = seconds, finish = seconds }` tables. Times are absolute values in
+the conditioner's borrowed monotonic clock domain, not delays relative to construction.
+Windows are half-open (`start <= now < finish`), ordered, non-overlapping, and bounded by
+the guarded clock horizon; adjacent windows are allowed. The conditioner copies the
+configuration and rejects malformed, sparse, metatable-backed, non-finite, reversed,
+overlapping or out-of-range windows with `invalid_conditioner_loss_windows`.
+
+The outbound decision uses the guarded sample taken by `send`; inbound uses the single
+guarded sample taken at the beginning of that `update` batch. A window drops newly
+admitted traffic only; it does not revoke previously queued copies, simulate a directional
+partition, or establish a healing barrier. Validation, partition and size rules precede
+windows; a window drop consumes no ordinal-script decisions or seeded random rolls.
+Outbound loss returns successful local admission without delivery; inbound loss consumes
+one upstream poll. Saturating `outboundWindowDrops` and `inboundWindowDrops` also
+increment `droppedDatagrams`.
+
+#### Scripted packet loss
+
+The optional `outboundLossScript` and `inboundLossScript` options independently select
+finite packet-ordinal loss patterns. Each is a plain table with integer `length` from 1
+through 48, integer `mask` from zero through `2^length - 1`, and optional integer `cycles`
+from 1 through 1,000,000 (default 1). The least-significant bit is the first decision;
+a one drops the packet and a zero passes it to seeded conditioning. The pattern repeats
+exactly `cycles` times, after which all later eligible packets pass this rule. Configuration
+is copied at construction, and malformed, extra or metatable-backed options fail explicitly.
+
+Each direction counts its own validated packets that pass its partition, size and timed
+window rules. Invalid, partitioned, size-dropped and window-dropped packets consume no script decision. Every eligible
+packet consumes one decision even if later seeded loss or queue admission fails; callers
+must account for that when retrying a rejected send. Script drops retain no queue reservation
+and consume no seeded random rolls. A passed decision continues through the existing seeded
+loss, duplication and timing rules. Outbound drops return successful local admission, not
+proof of delivery; inbound drops consume one update work unit. Saturating
+`outboundScriptDrops` and `inboundScriptDrops` counters also increment `droppedDatagrams`.
+
+For example, `{ mask = 5, length = 3, cycles = 2 }` drops eligible packets 1, 3, 4 and 6.
+
+#### Timed delay overrides
+
+`outboundDelayWindows` and `inboundDelayWindows` use the same copied, bounded,
+ordered half-open absolute-clock intervals, with a required `milliseconds` integer from
+0 through 60,000 on each entry. Invalid declarations fail with
+`invalid_conditioner_delay_windows`. At admission, an active timed delay overrides
+both the seeded delay/jitter and any ordinal delay override; the ordinal decision still
+advances for each eligible packet, including a later seeded loss or queue refusal.
+Existing seeded random rolls remain unchanged. After the timed or ordinal delay is chosen,
+the existing early-release rule can reduce it. A later window never changes a queued
+packet's deadline. `outboundWindowDelays` and `inboundWindowDelays` count selected
+timed overrides after seeded-loss filtering, including any later queue refusal; ordinal
+delay counters increment only when their override actually applies.
+
+#### Scripted duplication
+
+The optional `outboundDuplicateScript` and `inboundDuplicateScript` use the same copied,
+finite `mask`, `length`, and `cycles` format. A set bit requests one extra copy. Their
+direction-local positions advance only after validation, partition, size, timed-loss and scripted-loss
+filters pass; a seeded drop or subsequent queue rejection still consumes the decision.
+After the final cycle they request no further duplicates. Invalid scripts fail construction
+with `invalid_conditioner_duplicate_script`.
+
+The existing four seeded rolls still occur in the same order. A script and seeded
+duplication selecting the same packet produce two copies total, not three. A seeded loss
+discards the packet before duplication, and neither duplication counter advances for that
+packet. Otherwise the saturating `outboundScriptDuplicates` or `inboundScriptDuplicates`
+counter records the scripted choice before queue admission, including admission refusal;
+the existing directional duplicate counter records the combined choice. Both copies are
+admitted atomically and charged separately against packet, byte, and pacing bounds. Inbound
+admission failure cannot put an already-polled packet back into the upstream transport.
+
+#### Scripted delay
+
+`outboundDelayScript` and `inboundDelayScript` independently accept a plain table
+`{ values = { milliseconds, ... }, cycles = 1 }`. `values` must be a dense array of
+1–48 integers from 0 through 60,000; `cycles` is optional and ranges from 1 through
+1,000,000. Values are copied, consumed in order and repeated for the configured cycles.
+They override the fixed delay plus jitter for that eligible packet unless a timed delay
+window applies; after exhaustion the normal seeded delay resumes. Zero is a valid
+override. Validation, partition, size, timed loss and scripted loss happen first. A seeded
+loss, timed delay override or queue refusal still consumes the ordinal decision; only
+surviving decisions actually applied increment the saturating directional `ScriptDelays`
+counter, before queue admission. The usual four seeded rolls still occur, even though
+the jitter value is overridden. Scripted and seeded early release apply afterwards to
+the selected delay. Invalid declarations fail with `invalid_conditioner_delay_script`.
+
+#### Scripted early release
+
+`outboundReorderScript` and `inboundReorderScript` use the same finite mask format.
+They consume decisions at the same point as duplication scripts, even when seeded loss
+or subsequent queue admission rejects the packet. A selected surviving packet receives
+the existing `reorderWindowMilliseconds` early-release adjustment. The scripted and
+seeded choices combine into one adjustment, with the same four seeded rolls as before.
+Only a nonzero effective adjustment increments `outboundScriptReorders` or
+`inboundScriptReorders` and the existing directional reorder counter; the counters
+advance before queue admission. A zero window or a packet already due immediately
+cannot produce an effective reorder. Invalid patterns fail construction with
+`invalid_conditioner_reorder_script`.
+
+#### Scripted upstream errors
+
+`sendErrorScript` and `receiveErrorScript` use the same finite mask format but count
+upstream **attempts**, not packet admissions. A selected due send attempt fails before
+calling the wrapped transport with `upstream_send_failed` and value
+`scripted_send_error`; its queued packet, reservation and pacing credit remain available
+for an explicit retry. A selected receive poll fails before calling the wrapped transport
+with `upstream_receive_failed` and value `scripted_receive_error`; it cannot consume a
+datagram or establish an empty-poll healing barrier. Each attempted fault consumes one
+update work unit and one script decision, stops that update, increments the existing
+directional upstream-failure counter and the saturating `scriptedSendErrors` or
+`scriptedReceiveErrors` counter. An empty receive poll counts as an attempt. Queue cleanup,
+rate-blocked sends and polls not performed because the work limit was reached consume no
+decision. Invalid patterns fail construction with `invalid_conditioner_error_script`.
+
+`sendUncertainScript` uses the same mask but advances only when an upstream send will
+actually be called, after any pre-submission scripted rejection. A selected call that
+returns a valid success is deliberately reported as `upstream_send_uncertain` after
+submission. The wrapper fences further I/O, retains the queued copies and reservations,
+and does not refund pacing credit or retry; the receiver may have received the datagram.
+Close counts these copies as unsent or unconfirmed, not proof of non-delivery. A genuine
+rejection or uncertain upstream result still takes precedence, but consumes the selected
+decision. `scriptedSendUncertain` counts only injected uncertainties, not genuine
+upstream failures. These are finite ordinal scripts; timed loss windows are configured separately.
+
+#### Directional partitions
+
+`setPartition("outbound", blocked)` and `setPartition("inbound", blocked)` immediately set
+independent, all-peer directions on this wrapper; `blocked` must be a boolean. They return a
+`Result`, can be called before bind, during interruption, or reentrantly from an upstream
+callback, and do not sample the clock or perform I/O. Invalid arguments return
+`invalid_partition`. Repeating the current setting is a no-op. Each new blocked transition
+advances a bounded, nonwrapping directional generation; an exhausted generation returns
+`partition_epoch_exhausted` without changing the setting. Closing/fenced wrappers reject
+changes. `getMetrics()` exposes `outboundPartition`, `inboundPartition`, and
+`inboundPartitionDraining`.
+
+While outbound is blocked, validated `send()` still samples the guarded clock and returns a
+successful local drop without reserving queue space or consuming random rolls or bandwidth
+credit. While inbound is blocked, `update()` polls the upstream within its ordinary work
+limit and drops each valid received datagram before conditioning. Enabling either partition
+immediately invalidates **all** existing conditioner-queued packets in that direction,
+including delayed or duplicated copies; healing never revives them. The next `update()`
+retires stale heap-head entries, one work unit per entry, regardless of deadline. A direct
+`receive()` can instead retire one stale inbound head and returns
+`nil, nil, "partition_dropped"`. Reservations remain charged until cleanup succeeds.
+A stale entry behind a newer heap head may remain charged until that head is removed, so
+backpressure may persist; close can always attempt to retire the whole queue. A failed
+release returns `reservation_release_failed` and retains retryable ownership.
+
+When inbound is healed, the wrapper enters a conservative **draining** state: it drops
+upstream packets, including packets arriving after healing, until an `update()` poll begun
+after the latest partition transition reports an empty upstream. Each poll still consumes
+one work unit. A sustained stream can therefore prolong draining indefinitely; no hidden
+loop or blocking flush occurs. The barrier prevents packets already waiting in an upstream
+queue from simply crossing the partition on healing, but cannot distinguish network packets
+that arrive later from packets delayed outside the wrapper. An in-flight outbound upstream
+call begun before partition activation may already have submitted its copy; remaining
+queued copies are invalidated. An inbound call spanning a partition transition is dropped.
+
+`outboundPartitionDrops` and `inboundPartitionDrops` count deliberately dropped packet copies
+and also contribute to `droppedDatagrams`; stale duplicate entries count each undelivered
+copy. These controls affect only this wrapper, not the underlying socket or other owners.
+A latched clock fault still prevents send, receive and update, even after toggling a
+partition; explicit close remains available and retries failed cleanup.
+
+```lua
+assert(conditioned:setPartition("outbound", true).ok)
+assert(conditioned:setPartition("inbound", true).ok)
+-- Later: heal each direction, then pump update until inboundPartitionDraining is false.
+assert(conditioned:setPartition("outbound", false).ok)
+assert(conditioned:setPartition("inbound", false).ok)
+```
+
+#### Peer-selective partitions
+
+`setPeerPartition(address, direction, blocked)` sets one `"outbound"` or `"inbound"`
+direction for an exact immutable `Address` host-and-port key. `blocked` must be boolean and
+the port nonzero. Equivalent address values match; there is no DNS, wildcard, address-range
+or authenticated-identity matching. A provider-supplied source address is not proof of
+identity. Packet endpoints are validated and copied into immutable address values before
+queueing, so object identity is not retained. The API returns a `Result` and composes with the all-peer flags: traffic is dropped
+if either applicable policy blocks it. `getPeerPartition(address)` returns an independent
+snapshot with `registered`, `outbound`, `inbound`, and `inboundDraining` booleans. These
+per-peer flags do not include the separate all-peer settings.
+
+`maximumPeerPolicies` defaults to `transportEndpoints` (currently 256) and may be lowered
+to zero. The first blocked direction for an address reserves one caller-budget `items` unit
+and `#address.key` `bytes`; these are logical policy-key charges, not exact Lua heap sizes.
+Policy owners and their immutable copied addresses stay reserved until wrapper close, even
+after both directions heal. This bounded lifetime retention prevents stale queued packets
+from matching a newly reused generation; there is no policy-removal API. A false setting for
+an absent peer is a no-op without admission. Local-table, shared-item, shared-byte or
+reservation-count saturation returns `peer_policy_capacity` without changing the policy.
+Queue entries and policies share the caller's budget, so either can backpressure the other.
+
+Each peer/direction has its own nonwrapping invalidation epoch. A newly blocked transition
+invalidates matching queued packets, including delayed duplicate copies, without affecting
+other peer generations. Healing cannot revive those entries: normal bounded update/receive
+cleanup and retryable reservation release apply as for all-peer partitions. Policy changes
+also advance a nonwrapping wrapper-wide peer revision, including heals, so a failed
+`partition_epoch_exhausted` or `peer_partition_revision_exhausted` leaves state unchanged.
+An in-flight outbound provider call may already have submitted its current copy. A nested
+peer change during peer admission returns `peer_partition_in_use`; close and packet I/O
+return `conditioner_in_use` while that admission is in progress. Peer changes may otherwise
+be requested from provider callbacks.
+
+After an inbound peer is healed, that peer's traffic remains dropped until an upstream
+empty poll **begun after the heal** completes without any intervening peer-policy transition
+or all-peer inbound generation change. A qualified empty poll satisfies every earlier healed
+peer barrier. Unrelated peers continue normally while one peer is healing, except when an
+all-peer inbound partition or its drain applies. Since the source address is not known until
+the upstream call returns, any peer-policy transition during an in-flight poll conservatively
+drops that returned datagram even if it belongs to another peer; an empty poll spanning such
+a change does not satisfy a barrier. Poll and clock failures never satisfy it. Continuous
+traffic may indefinitely prevent the empty poll. The barrier cannot identify packets delayed
+outside the upstream queue and is not a physical-network partition guarantee.
+
+Peer owners are retired in insertion order during `close()`, after queued packets; a release
+failure returns `peer_policy_cleanup_failed` and retains remaining reservations for retry.
+An unexpected admission/commit failure fences the wrapper and retains any staged reservation
+for close. `getMetrics().peerPolicies` counts committed live owners and `peerPolicyPending`
+signals a staged cleanup obligation.
+
+```lua
+assert(conditioned:setPeerPartition(peerAddress, "inbound", true).ok)
+assert(conditioned:setPeerPartition(peerAddress, "inbound", false).ok)
+-- Pump update until conditioned:getPeerPartition(peerAddress).value.inboundDraining is false.
+```
+
+Optional independent payload-byte caps are configured with the pairs
+`outboundBytesPerSecond`/`outboundBurstBytes` and
+`inboundBytesPerSecond`/`inboundBurstBytes`. Omit both values in a pair for no cap in that
+direction; providing only one is invalid. Rates are positive integer bytes per second, at
+most `sequenceValue` (281,474,976,710,655); bursts are integer bytes at least as large as
+`maximumDatagramBytes` and at most `transportQueuedBytes` (currently 1,048,576). Invalid
+configurations fail construction before wrapper ownership is acquired. With neither pair,
+existing behavior is unchanged.
+
+Each cap is an independent token bucket, initially full to its burst. Only `update()` refills
+byte credit, after a valid guarded clock observation and up to the configured burst, even if
+later upstream work fails; fractional credit uses Lua numbers. A due outgoing copy consumes its payload length immediately before
+upstream submission; each duplicated copy is charged separately. Deliberate outbound loss
+consumes no bytes. A definite upstream rejection refunds its byte credit, while an uncertain
+submission consumes the credit and fences the wrapper. When outbound credit is insufficient,
+the packet remains budget-owned and queued, inbound polling may still proceed, and the
+successful update's `outboundBandwidthBlocked` is true. One such blocked update increments
+`outboundBandwidthDeferrals`; exhaustion of the work budget can stop an update before it
+checks the next packet.
+
+Refill saturates before multiplying when the elapsed time can fill the burst; otherwise the
+product remains below the bounded missing credit. High-rate timing is nevertheless limited
+by the precision of the supplied clock and Lua numbers, particularly at large clock values;
+this is not a guarantee of sub-clock-resolution spacing.
+
+The inbound cap applies when a due copy is returned from `receive()`, not when `update()`
+polls the upstream. Each returned duplicate consumes its own payload length. A due packet
+without sufficient credit stays budget-owned at the head of the queue, and `receive()`
+returns `nil, nil, "bandwidth_limited"` and increments `inboundBandwidthDeferrals`. The
+caller must advance the clock and call `update()` before retrying; `receive()` does not
+sample time or refill credit. Both directions use deadline order and can exhibit head-of-line
+blocking. Empty datagrams cost zero bytes, but remain subject to packet and update-work
+limits. The two fixed-size gate records are wrapper metadata, not extra queue reservations.
+
+These are application-payload pacing controls, not physical-link or OS ingress bandwidth
+limits: they exclude IP/UDP overhead, upstream queues, intentionally lost packets and
+traffic outside this wrapper. In particular inbound datagrams have already reached the
+upstream before the delivery cap applies; queue saturation can therefore still drop them.
+Interrupted time may refill credit at the next successful update after resume, never above
+the burst. A clock fault latches and prevents further pacing or delivery; close remains
+available to release all reservations.
+
+```lua
+local conditioned = NetworkConditioner:new({
+    transport = transport, clock = clock, budget = budget,
+    outboundBytesPerSecond = 12000, outboundBurstBytes = 2400,
+    inboundBytesPerSecond = 6000, inboundBurstBytes = 1200,
+})
+-- Drive conditioned:update() and conditioned:receive() from the host's finite update loop.
+```
+
+`send()` means the wrapper admitted the configured outcome: a loss may therefore return a
+successful local result without reaching the upstream transport. Otherwise outbound packets
+are sent only by `update()`, whose successful value reports work consumed, queue occupancy,
+interruption and work-budget exhaustion. `update()` also polls for inbound packets within
+the same finite work limit; `receive()` never polls and yields only packets whose scheduled
+time is due at the most recently sampled clock value. Interrupting retains queued ownership
+and absolute deadlines; resuming does not reset them. `close()` drops and accounts for
+undelivered queued copies, releases their budget reservations, disposes the clock guard, and
+closes the owned upstream. Failed queue, clock, logger or upstream cleanup remains fenced
+and retryable. The focused specs cover seeded jitter/reordering/loss/duplication, bounded
+work and accounting, interruption/reentrancy, cleanup retries, and real UDP loopback.
+
+Deadlines beyond the guarded clock's `clockSeconds` horizon are refused with
+`deadline_out_of_range`, before queue-budget admission. For inbound packets already removed
+from the upstream this is a reported drop; a deadline exactly at the horizon is permitted.
+
+A genuine upstream send failure result is reported as `upstream_send_failed` and leaves the
+event queued for a later explicit `update()`, relying on the transport contract that a failure
+did not accept the datagram. An exception, malformed result, or success with an unexpected
+byte count is instead `upstream_send_uncertain`: the upstream may already have submitted the
+datagram. The wrapper fences all further I/O and never retries that event or its remaining
+duplicate copies; callers must explicitly `close()` and independently reconcile delivery.
+Similarly, a throwing or malformed bind is `upstream_bind_uncertain` and fences the wrapper
+rather than attempting to bind again. A valid bind failure that leaves the upstream outside
+`new` also fences the wrapper, preserving the original failure result. On any such fence,
+close retries retain the queue charges and, if owned, the upstream until cleanup succeeds.
+With `ownsTransport=false`, close leaves upstream recovery and disposal to its caller.
+`droppedOnClose` counts unsent or unconfirmed queued copies, not proof that an uncertain
+submission was not delivered.
+
+Unexpected internal admission, clock or update exceptions return
+`conditioner_operation_failed` and fence the wrapper for explicit close. A staged queue
+entry and its reservation remain owned even if insertion fails after admission; cleanup
+exceptions return `conditioner_cleanup_failed` and can be retried. These safeguards cannot
+recover from process termination or an out-of-memory condition that prevents the runtime
+from recording ownership or reporting a result.
 
 ### UdpTransport (LuaSocket)
 
-| Aspect | Design |
+| Aspect | Current implementation |
 | --- | --- |
-| Socket | `socket.udp()` (or `udp4`/`udp6` by option), `settimeout(0)`, one unconnected socket per endpoint using numeric addresses with `sendto`/`receivefrom`. Client peers share the client socket; clustered servers use a separate socket and port for zone links. Platform operations must satisfy the non-blocking adapter contract. |
-| Polling | `receive()` is called from `update` until it returns nil or the finite per-frame budget is spent. No positive-timeout poll, sleep or busy-spin is allowed. |
-| Datagram size | LuaSocket's `receivefrom()` reads at most 8192 bytes by default and fails with "Message too long" beyond that. The transport always passes an explicit size and the library never sends more than its MTU, so oversized datagrams are foreign traffic: they are dropped and counted. |
-| Addresses | An `Address` is an immutable `ip`, `port`, and a precomputed string key for table lookups. |
-| Errors | `"timeout"` means empty. Other errors become `Result` failures, are counted, and never raise. Errors that reflect one unreachable peer are ignored; if the socket itself is unusable it is reopened with backoff, and connections continue because they are keyed by connection id. |
-| Time | Inject `Clock`/`GuardedClock` with a qualified source. Explicit native adapters use LÖVE `getTime` or LuaSystem `monotime`; see [clock provider limits](NonBlocking.md#explicit-native-sources-and-qualification-limits). LuaSocket `gettime()` is wall time, not an authority/deadline clock. A guard cannot turn it into one. |
+| Socket | One unconnected IPv4 socket per transport, `settimeout(0)`, numeric dotted-quad addresses and `sendto`/`receivefrom`. Uses `udp4()` when available, otherwise LuaSocket's `udp()`. IPv6, dual stack and shared client/cluster endpoint composition are not implemented. |
+| Polling | One `receive()` call performs at most one nonblocking socket read. The caller must enforce the finite per-update packet/work budget; no positive-timeout poll, sleep or busy-spin is used. |
+| Datagram size | Default maximum is 1,200 bytes. Sends above the configured limit are refused; reads explicitly request one sentinel byte above the limit, and oversized payloads/errors are dropped and counted. The connection MTU/profile is not implemented. |
+| Addresses | `Address` is immutable and bounded; the UDP adapter accepts IPv4 literals only and does not resolve host names. |
+| Errors | `"timeout"` means empty. Other observed socket errors become stable receive/send failures and are counted. The adapter does not reopen a failed socket, classify peer reachability, or retry. |
+| Time | This adapter owns no clock or deadline and does not use LuaSocket's wall-clock `gettime()`. |
 
-Receive work is bounded by packet, byte, and elapsed-work budgets after socket read; the OS
-queue may drop traffic before Lua sees it. Do not promise protection from saturated links or
-per-peer fairness on one full socket queue. See [DDoS protection](DDoSProtection.md).
+The adapter bounds each call to one read and at most 1,201 requested bytes by default; it has
+no elapsed-work budget or automatic socket recovery. The OS queue may drop traffic before Lua
+sees it. Do not promise protection from saturated links or per-peer fairness on one full
+socket queue. See [DDoS protection](DDoSProtection.md).
 
 ### Other transports
 
-- `MemoryTransport`: an in-process network for tests, listen servers, and bots. Delivery is
-  driven by a virtual clock so tests are deterministic.
-- `NetworkConditioner`: wraps any transport and applies seeded delay, jitter, loss,
-  duplication, reordering, and bandwidth caps. It is the basis of the reliability specs and
-  of `net_fakelag`-style debugging.
-- `ThreadedTransport` (LÖVE adapter): moves the socket to a `love.thread`; see
+- `MemoryTransport`: implemented in-process network for tests, listen servers, and bots.
+  Delivery is deterministic and driven by explicit `send`/`receive` calls; endpoint and
+  queued-payload ownership are charged to the network budget. No virtual clock or simulated
+  link conditions are present.
+- `NetworkConditioner`: implemented bounded wrapper for seeded delay, jitter, loss,
+  duplication, early-release reordering, per-direction payload-byte pacing and all-peer
+  or address-specific directional partitions, plus finite ordinal loss, duplication,
+  delay, early-release, upstream-error and post-submission uncertainty scripts.
+  Advanced fault profiles remain planned.
+- `ThreadedTransport` (LÖVE adapter): planned; moves the socket to a `love.thread`; see
   [Architecture](Architecture.md#threading-and-process-model).
 
 ## Packet format

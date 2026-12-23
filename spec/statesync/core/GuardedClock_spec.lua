@@ -3,6 +3,30 @@
 local Class = require("statesync.core.Class")
 local Clock = require("statesync.core.Clock")
 local GuardedClock = require("statesync.core.GuardedClock")
+local NoopLogger = require("statesync.core.NoopLogger")
+
+--- @class SyncClockFaultLogger:SyncNoopLogger
+--- @field remaining integer Injected retirement failures.
+--- @field target SyncClock? Borrowed reentrancy fixture.
+--- @field nestedOk boolean? Nested disposal outcome.
+--- @field nestedReason string? Nested disposal error.
+--- @diagnostic disable-next-line: assign-type-mismatch
+local FaultLogger = Class.define("SyncClockFaultLogger", NoopLogger)
+
+--- Attempts recursive cleanup and fails once before retiring normally.
+--- @return nil
+function FaultLogger:dispose()
+    if self.target then
+        local target = self.target
+        self.target = nil
+        self.nestedOk, self.nestedReason = pcall(target.dispose, target)
+    end
+    if self.remaining > 0 then
+        self.remaining = self.remaining - 1
+        error("injected_logger_fault")
+    end
+    NoopLogger.dispose(self)
+end
 
 --- @class SyncScriptedClock:SyncClock
 --- @field private _value any Deliberately configurable provider observation.
@@ -123,6 +147,28 @@ describe("GuardedClock", function()
         assert.is_nil(value)
         assert.equals("clock_closed", reason)
         assert.equals(0, source._reads)
+        assert.equals(10, source:now())
+    end)
+
+    --- A failed diagnostic retirement fences observation and keeps the owner retryable.
+    --- @return nil
+    it("preserves borrowed source ownership and rejects recursive disposal", function()
+        local guarded, source = create(10)
+        local logger = setmetatable(guarded.logger, FaultLogger)
+        logger.remaining, logger.target = 1, guarded
+        --- Attempts cleanup through the deliberately failing logger.
+        --- @return nil
+        assert.has_error(function() guarded:dispose() end, "clock_disposal_failed")
+        assert.is_false(logger.nestedOk)
+        assert.is_truthy(logger.nestedReason:find("clock_in_use", 1, true))
+        local value, reason = guarded:now()
+        assert.is_nil(value)
+        assert.equals("clock_closed", reason)
+        assert.equals(0, source._reads)
+        --- Retiring clocks cannot be admitted as new borrowed sources.
+        --- @return nil
+        assert.has_error(function() Clock.validate(guarded) end, "invalid_clock_state")
+        guarded:dispose()
         assert.equals(10, source:now())
     end)
 end)

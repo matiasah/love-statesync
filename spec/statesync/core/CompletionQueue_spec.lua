@@ -4,8 +4,23 @@ local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Result = require("statesync.core.Result")
+local NoopLogger = require("statesync.core.NoopLogger")
+local RingBuffer = require("statesync.core.RingBuffer")
 local CompletionObserver = require("statesync.core.CompletionObserver")
 local CompletionQueue = require("statesync.core.CompletionQueue")
+
+--- @class SyncCompletionQueueFaultLogger:SyncNoopLogger
+--- @diagnostic disable-next-line: assign-type-mismatch
+local FaultLogger = Class.define("SyncCompletionQueueFaultLogger", NoopLogger)
+
+--- Fails ring diagnostic construction after its capacity has been reserved.
+--- @param component string Requested child component.
+--- @param context table? Additional context; defaults to none.
+--- @return SyncLogger logger Independent fixture child.
+function FaultLogger:child(component, context)
+    if component == "RingBuffer" then error("injected_completion_ring_failure") end
+    return setmetatable(NoopLogger.child(self, component, context), FaultLogger)
+end
 
 --- @class SyncProbeObserver:SyncCompletionObserver
 --- @field calls table[] Captured handle/outcome pairs.
@@ -57,7 +72,7 @@ end
 --- Registers focused owner/observer lifecycle scenarios.
 --- @return nil
 describe("CompletionQueue", function()
-    local budget, owners, handles, observers
+    local budget, owners, handles, observers, loggers, release, push
 
     --- Creates and tracks one capacity-reserved completion owner.
     --- @param overrides table? Constructor overrides; defaults to a small owner.
@@ -96,12 +111,15 @@ describe("CompletionQueue", function()
     --- @return nil
     before_each(function()
         budget = Budget:new({ limits = Limits:new({ handles = 4, observers = 8, items = 8, bytes = 0 }) })
-        owners, handles, observers = {}, {}, {}
+        owners, handles, observers, loggers = {}, {}, {}, {}
+        release, push = Budget._release, RingBuffer.push
     end)
 
     --- Reclaims only test-owned obligations, even if an earlier assertion fails.
     --- @return nil
     after_each(function()
+        Budget._release = release
+        RingBuffer.push = push
         for _, handle in ipairs(handles) do
             if handle:status() == "pending" then
                 assert.is_true(handle._owner:complete(handle, handle:getGeneration(), Result.failure("fixture_cleanup")).ok)
@@ -115,7 +133,48 @@ describe("CompletionQueue", function()
         for _, handle in ipairs(handles) do assert.is_true(handle:dispose().ok) end
         for _, owner in ipairs(owners) do assert.is_true(owner:dispose().ok) end
         for _, observer in ipairs(observers) do observer:dispose() end
+        for _, logger in ipairs(loggers) do logger:dispose() end
         assert.is_true(budget:dispose().ok)
+    end)
+
+    --- A failed FIFO reservation release keeps the complete owner fenced and retryable.
+    --- @return nil
+    it("retains a failed queue cleanup and fences new handles until disposal succeeds", function()
+        local owner = createOwner()
+        local queueId = owner._queue._reservation._id
+        Budget._release = function(target, id)
+            if target == budget and id == queueId then return Result.failure("invalid_reservation") end
+            return release(target, id)
+        end
+        assert.equals("completion_disposal_failed", owner:dispose().error)
+        assert.equals("completion_closed", owner:createHandle().error)
+        assert.equals(2, budget:getActiveReservations())
+        Budget._release = release
+        assert.is_true(owner:dispose().ok)
+        assert.equals(0, budget:getActiveReservations())
+    end)
+
+    --- Failed nested construction returns the top-level fenced owner with all obligations retained.
+    --- @return nil
+    it("hands back the owner when nested queue initialization and rollback both fail", function()
+        local logger = setmetatable(NoopLogger:new({ component = "Failure" }), FaultLogger)
+        loggers[#loggers + 1] = logger
+        Budget._release = function(target, id)
+            local amounts = target._leases[id]
+            if target == budget and amounts and amounts.items then return Result.failure("invalid_reservation") end
+            return release(target, id)
+        end
+        local ok, owner = pcall(CompletionQueue.new, CompletionQueue, {
+            budget = budget, maximumHandles = 2, maximumObservers = 4, logger = logger,
+        })
+        assert.is_false(ok)
+        assert.is_true(Class.isInstance(owner, CompletionQueue))
+        owners[#owners + 1] = owner
+        assert.equals("completion_closed", owner:createHandle().error)
+        assert.equals(2, budget:getActiveReservations())
+        Budget._release = release
+        assert.is_true(owner:dispose().ok)
+        assert.equals(0, budget:getActiveReservations())
     end)
 
     --- Distinguishes admission, terminal state and ordered deferred notifications.
@@ -150,6 +209,136 @@ describe("CompletionQueue", function()
         assert.is_nil(result)
         assert.equals("handle_closed", reason)
     end)
+
+    for _, mode in ipairs({ "before", "after", "after_nil", "refuse" }) do
+        --- A failed grouped append restores every notification without disturbing older FIFO entries.
+        --- @return nil
+        it("rolls back interrupted publication " .. mode .. " mutation and permits an exact retry", function()
+            local owner = createOwner({ callbacksPerUpdate = 1 })
+            local first, later = createHandle(owner), createHandle(owner)
+            local earlierObserver, observer = createObserver(), createObserver()
+            assert.is_true(first:onComplete(earlierObserver).ok)
+            assert.is_true(first:onComplete(earlierObserver).ok)
+            assert.is_true(owner:complete(first, first:getGeneration(), Result.success()).ok)
+            assert.is_true(owner:update().ok)
+            assert.is_true(owner:update().ok)
+            assert.is_true(first:onComplete(earlierObserver).ok)
+            local a, b = later:onComplete(observer).value, later:onComplete(observer).value
+            local attempts, terminal = 0, Result.success({ value = 7 })
+            --- Interrupts the second enqueue before mutation, after mutation, or by refusal.
+            --- @param queue SyncRingBuffer Notification FIFO.
+            --- @param value any Registration being staged.
+            --- @param bytes integer Accounted bytes.
+            --- @return SyncResult result Successful enqueue or injected refusal.
+            RingBuffer.push = function(queue, value, bytes)
+                if queue ~= owner._queue then return push(queue, value, bytes) end
+                attempts = attempts + 1
+                if attempts == 2 and mode == "before" then error("injected_before_append") end
+                if attempts == 2 and mode == "refuse" then return Result.failure("injected_refusal") end
+                local result = push(queue, value, bytes)
+                if attempts == 2 and mode == "after" then error("injected_after_append") end
+                if attempts == 2 and mode == "after_nil" then error(nil, 0) end
+                return result
+            end
+            assert.equals("completion_queue_unavailable", owner:complete(later, later:getGeneration(), terminal).error)
+            RingBuffer.push = push
+            assert.equals("pending", later:status())
+            assert.is_nil(later:result())
+            assert.equals("pending", a:status())
+            assert.equals("pending", b:status())
+            assert.equals(1, owner._queue:getCount())
+            assert.is_true(owner:update().ok)
+            assert.equals(3, #earlierObserver.calls)
+            assert.equals(0, #observer.calls)
+            assert.is_true(owner:complete(later, later:getGeneration(), terminal).ok)
+            assert.equals("succeeded", later:status())
+            assert.is_true(owner:update().ok)
+            assert.equals(1, #observer.calls)
+            assert.equals("queued", b:status())
+            assert.is_true(owner:update().ok)
+            assert.equals(2, #observer.calls)
+            assert.equals(terminal, observer.calls[1][2])
+            assert.equals(terminal, observer.calls[2][2])
+        end)
+    end
+
+    --- A late registration whose enqueue throws must not leave an orphaned queued record.
+    --- @return nil
+    it("rolls back an interrupted late registration after queue mutation", function()
+        local owner, observer = createOwner(), createObserver()
+        local handle = createHandle(owner)
+        assert.is_true(owner:complete(handle, handle:getGeneration(), Result.success()).ok)
+        --- Commits the actual enqueue then interrupts before registration admission returns.
+        --- @param queue SyncRingBuffer Notification FIFO.
+        --- @param value any Registration being staged.
+        --- @param bytes integer Accounted bytes.
+        --- @return SyncResult result Not returned for the tested queue.
+        RingBuffer.push = function(queue, value, bytes)
+            local result = push(queue, value, bytes)
+            if queue == owner._queue then error("injected_after_append") end
+            return result
+        end
+        assert.equals("completion_queue_unavailable", handle:onComplete(observer).error)
+        RingBuffer.push = push
+        assert.equals(0, owner._queue:getCount())
+        assert.equals(0, owner._observerCount)
+        local registered = handle:onComplete(observer)
+        assert.is_true(registered.ok)
+        assert.is_true(owner:update().ok)
+        assert.equals(1, #observer.calls)
+        assert.equals("delivered", registered.value:status())
+    end)
+
+    for _, interrupt in ipairs({ false, true }) do
+        --- Publication excludes reentrant owners and cancellation even if staging aborts.
+        --- @return nil
+        it("rejects reentrant mutation during publication, interruption=" .. tostring(interrupt), function()
+            local owner, observer = createOwner(), createObserver()
+            local handle = createHandle(owner)
+            local registration = handle:onComplete(observer).value
+            local terminal, nested = Result.success(), {}
+            --- Attempts all relevant owner mutations inside the guarded enqueue.
+            --- @param queue SyncRingBuffer Notification FIFO.
+            --- @param value any Registration being staged.
+            --- @param bytes integer Accounted bytes.
+            --- @return SyncResult result Actual enqueue result.
+            RingBuffer.push = function(queue, value, bytes)
+                if queue == owner._queue then
+                    nested.state = handle:status()
+                    nested.update = owner:update()
+                    nested.complete = owner:complete(handle, handle:getGeneration(), terminal)
+                    nested.register = handle:onComplete(observer)
+                    nested.cancelRegistration = registration:dispose()
+                    nested.cancel = handle:cancel()
+                    nested.seal = owner:makeIrreversible(handle, handle:getGeneration())
+                    nested.handleDispose = handle:dispose()
+                    nested.ownerDispose = owner:dispose()
+                    nested.create = owner:createHandle()
+                end
+                local result = push(queue, value, bytes)
+                if interrupt and queue == owner._queue then error("injected_after_reentrancy") end
+                return result
+            end
+            local completed = owner:complete(handle, handle:getGeneration(), terminal)
+            RingBuffer.push = push
+            if interrupt then
+                assert.equals("completion_queue_unavailable", completed.error)
+                assert.equals("pending", handle:status())
+                assert.equals("pending", registration:status())
+                assert.is_true(owner:complete(handle, handle:getGeneration(), terminal).ok)
+            else
+                assert.is_true(completed.ok)
+            end
+            assert.equals("pending", nested.state)
+            for key, result in pairs(nested) do
+                if key ~= "state" then assert.equals("completion_in_use", result.error) end
+            end
+            assert.equals("queued", registration:status())
+            assert.is_true(owner:update().ok)
+            assert.equals(1, #observer.calls)
+            assert.equals("delivered", registration:status())
+        end)
+    end
 
     --- Prevents recursion and same-update expansion of the initial notification slice.
     --- @return nil

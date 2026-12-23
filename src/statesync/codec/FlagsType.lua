@@ -1,4 +1,4 @@
---- Encodes immutable named flag declarations as exact packed numeric masks without value tables.
+--- Encodes immutable named flags from numeric masks or strict boolean maps.
 
 local Class = require("statesync.core.Class")
 local Limits = require("statesync.core.Limits")
@@ -16,7 +16,7 @@ local maximumNames = Limits.bootstrap():get("flagNames")
 local FlagsType = Class.define("SyncFlagsType", WireType)
 FlagsType._fieldMeta = { __index = FlagsType }
 
---- Rejects mutation without retaining a global owner registry.
+--- Rejects mutation of an immutable flag declaration.
 --- @param _self SyncFlagsType Target value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -38,25 +38,59 @@ function FlagsType.new(_self, names)
         _packed = PrimitiveType:new({ kind = "bits", width = count }),
         _signature = string.char(1, 16, count) .. captured:getSignature():sub(5),
     }, FlagsType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = FlagsType.__newindex, __metatable = FlagsType,
     }))
 end
 
---- Checks the exact nonnegative numeric mask without accepting flag-name tables or coercion.
---- @param value any Candidate numeric mask.
---- @return boolean valid Whether every bit belongs to a declared name.
---- @return string? reason Packed unsigned domain failure.
+--- Converts a plain named-boolean map to its exact low-bit-first numeric mask.
+--- @param value any Candidate map with declared names and boolean values.
+--- @return integer? mask Numeric mask, absent on invalid shape/name/value.
+--- @return string? reason Stable map-shape, name or value refusal.
+function FlagsType:_tableMask(value)
+    if type(value) ~= "table" or getmetatable(value) ~= nil then
+        return nil, "invalid_flags_value"
+    end
+    local mask = 0
+    for name, enabled in next, value do
+        if type(name) ~= "string" then return nil, "unknown_flag_name" end
+        if type(enabled) ~= "boolean" then return nil, "invalid_flag_value" end
+        local found = false
+        for index = 1, self._count do
+            if self._names:getValue(index) == name then
+                found = true
+                if enabled then mask = mask + 2 ^ (index - 1) end
+                break
+            end
+        end
+        if not found then return nil, "unknown_flag_name" end
+    end
+    return mask
+end
+
+--- Checks exact numeric masks or plain named-boolean maps without coercion.
+--- @param value any Candidate numeric mask or named-boolean map.
+--- @return boolean valid Whether every bit or named map entry is declared.
+--- @return string? reason Stable packed-mask or named-map failure.
 function FlagsType:validate(value)
+    if type(value) == "table" then
+        local mask, reason = self:_tableMask(value)
+        return mask ~= nil, reason
+    end
     return self._packed:validate(value)
 end
 
---- Measures an admitted mask without materializing a table or encoded string.
---- @param value any Candidate numeric mask.
+--- Measures an admitted numeric mask or named map without encoding output.
+--- @param value any Candidate numeric mask or named-boolean map.
 --- @param _offset integer? Ignored for packed leaf masks; defaults to zero.
 --- @return integer? bits Fixed packed width, absent on domain failure.
 --- @return string? reason Packed unsigned domain failure.
 function FlagsType:measure(value, _offset)
+    if type(value) == "table" then
+        local mask, reason = self:_tableMask(value)
+        if mask == nil then return nil, reason end
+        return self._count
+    end
     return self._packed:measure(value)
 end
 
@@ -68,13 +102,18 @@ function FlagsType:read(reader)
     return reader:readBits(self._count)
 end
 
---- Writes all declared flag bits without numeric narrowing or intermediate value tables.
+--- Writes numeric masks or strict named maps without numeric narrowing.
 --- @param writer SyncByteWriter Selected bounded output owner.
---- @param value any Candidate numeric mask.
+--- @param value any Candidate numeric mask or named-boolean map.
 --- @return boolean accepted Whether the complete mask was written.
 --- @return string? reason First sticky writer failure.
 function FlagsType:write(writer, value)
     if not writer:ok() then return false, writer:getError() end
+    if type(value) == "table" then
+        local mask = self:_tableMask(value)
+        if mask == nil then return writer:reject() end
+        return writer:writeBits(mask, self._count)
+    end
     return writer:writeBits(value, self._count)
 end
 

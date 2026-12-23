@@ -7,11 +7,13 @@ local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 
 --- @class SyncByteBackend
---- @field protected logger SyncLogger Dedicated storage diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field protected _storage table<integer, string>|ffi.cdata*|false Owned managed slots/array, false after retirement.
 --- @field protected _capacity integer Reserved byte/slot capacity.
 --- @field private _reservation SyncReservation? Cold storage reservation.
 --- @field private _disposed boolean Whether owned storage has retired.
+--- @field private _retiring boolean Whether cleanup is active.
+--- @field private _initializing boolean Whether the concrete allocator is active.
 --- @field private _required string[] Required class-owned storage operations.
 local ByteBackend = Class.define("SyncByteBackend")
 ByteBackend._required = { "_allocate", "_read", "_write", "_finish" }
@@ -26,6 +28,7 @@ function ByteBackend._initialize(backend, parent)
 end
 
 --- Constructs a concrete byte store with one cold capacity reservation.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget, positive capacity and optional parent logger.
 --- @return SyncByteBackend backend Open reserved storage.
 function ByteBackend:new(options)
@@ -40,16 +43,18 @@ function ByteBackend:new(options)
     local parent = options.logger
     if parent == nil then parent = options.budget.logger end
     Logger.validate(parent)
-    local backend = setmetatable({ _storage = false, _capacity = capacity, _disposed = false }, self)
+    local backend = setmetatable({
+        _storage = false, _capacity = capacity, _disposed = false, _retiring = false, _initializing = false,
+    }, self)
     Class.assertRole(backend, ByteBackend, ByteBackend._required)
     local admission = options.budget:reserve({ items = capacity, bytes = capacity })
     assert(admission.ok, "backend_capacity_unavailable")
     backend._reservation = admission.value
+    backend._initializing = true
     local initialized = pcall(ByteBackend._initialize, backend, parent)
+    backend._initializing = false
     if not initialized then
-        backend._storage = false
-        backend._reservation:release()
-        backend._reservation = nil
+        if not pcall(ByteBackend.dispose, backend) then error(backend, 0) end
         error("backend_initialization_failed", 2)
     end
     return backend
@@ -135,15 +140,26 @@ function ByteBackend:getCapacity()
     return self._capacity
 end
 
---- Drops owned storage and releases only its accounting/diagnostic handles.
+--- Retires storage and accounting in retryable order.
+--- @return nil
+function ByteBackend:_retire()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    self._storage = false
+    if self._reservation then
+        assert(self._reservation:release().ok, "backend_reservation_release_failed")
+        self._reservation = nil
+    end
+end
+
+--- Fences access and retries failed storage/accounting cleanup without closing borrowed owners.
 --- @return nil
 function ByteBackend:dispose()
-    if self._disposed then return end
-    self.logger:dispose()
-    self._storage, self._disposed = false, true
-    local reservation = assert(self._reservation, "backend_reservation_missing")
-    reservation:release()
-    self._reservation = nil
+    if self._retiring or self._initializing then error("backend_in_use", 2) end
+    if not self._reservation then return end
+    self._disposed, self._retiring = true, true
+    local ok = pcall(ByteBackend._retire, self)
+    self._retiring = false
+    if not ok then error("backend_disposal_failed", 2) end
 end
 
 return ByteBackend

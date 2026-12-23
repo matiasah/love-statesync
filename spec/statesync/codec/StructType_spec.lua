@@ -6,6 +6,7 @@ local Reader = require("statesync.codec.ByteReader")
 local Writer = require("statesync.codec.ByteWriter")
 local Format = require("statesync.codec.Format")
 local Compiler = require("statesync.codec.FormatCompiler")
+local CompiledCodec = require("statesync.codec.CompiledCodec")
 local T = require("statesync.codec.WireTypes")
 local AllocationProbe = require("spec.support.AllocationProbe")
 
@@ -108,6 +109,27 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             writer:dispose()
             assert.equals(0, budget:getActiveReservations())
             assert.is_true(budget:dispose().ok)
+        end)
+
+        --- A flag-free immutable plan does not recursively reclassify fields on every write.
+        --- @return nil
+        it("avoids repeated flag scans for a compiled flag-free nested format", function()
+            local record = T.struct({ { "value", T.optional(T.array(T.bool, 2)) } })
+            local codec = compile({ { "record", record } })
+            local original = CompiledCodec._containsFlags
+            --- Fails if the cold classification is repeated during output.
+            --- @param _self SyncCompiledCodec Stateless receiver, ignored.
+            --- @param _wireType SyncWireType Declaration, ignored.
+            --- @return boolean contains Never returns.
+            CompiledCodec._containsFlags = function(_self, _wireType) error("unexpected_flag_scan") end
+            local called, accepted = pcall(codec.write, codec, writer, { value = { true, false } })
+            CompiledCodec._containsFlags = original
+            assert.is_true(called)
+            assert.is_true(accepted)
+            local bytes = writer:finish()
+            assert.is_true(reader:reset(bytes))
+            local decoded = codec:readExact(reader)
+            assert.same({ value = { n = 2, true, false } }, decoded)
         end)
 
         --- Named false and absent values stay distinct under packed/quantized/aligned fields.

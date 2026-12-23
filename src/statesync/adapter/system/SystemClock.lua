@@ -12,7 +12,7 @@ local SystemClock = Class.define("SyncSystemClock", Clock)
 --- @return number? seconds Native monotonic observation.
 --- @return string? reason clock_closed after local disposal.
 function SystemClock:now()
-    if self._disposed then return nil, "clock_closed" end
+    if self._closing then return nil, "clock_closed" end
     return system.monotime()
 end
 

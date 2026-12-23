@@ -246,8 +246,8 @@ src/statesync/
                              text/JSONL/logfmt formatters
         exporter/            MemoryExporter, ConsoleExporter, OtlpHttpExporter,
                              ExporterLogAdapter, PrometheusHost, PrometheusHttpServer
-    transport/               Transport, Address, UdpTransport, MemoryTransport,
-                             NetworkConditioner
+    transport/               Transport, Address, UdpTransport, MemoryNetwork,
+                             MemoryTransport, NetworkConditioner
     traversal/               optional ManualPunchController and handles; uses the existing endpoint
     connection/              Endpoint, Connection, Handshake, PacketHeader, AckTracker,
                              RttEstimator, Channel, OrderingStream, Fragmenter,

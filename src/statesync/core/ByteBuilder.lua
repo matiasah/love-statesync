@@ -4,6 +4,7 @@ local Class = require("statesync.core.Class")
 
 --- @class SyncByteBuilder
 --- @field private _required string[] Required class-owned bounded-building operations.
+--- @diagnostic disable-next-line: assign-type-mismatch
 local ByteBuilder = Class.define("SyncByteBuilder")
 ByteBuilder._required = { "checkCapacity", "getBitOffset", "writeBytes", "reject", "getError" }
 

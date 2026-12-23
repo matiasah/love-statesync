@@ -19,7 +19,7 @@ local maximumSignatureBytes = Limits.bootstrap():get("typeSignatureBytes")
 local EnumType = Class.define("SyncEnumType", WireType)
 EnumType._fieldMeta = { __index = EnumType }
 
---- Rejects mutation without retaining a global weak-key registry.
+--- Rejects mutation of an immutable enum declaration.
 --- @param _self any Target value or index, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -66,7 +66,7 @@ function EnumType.new(_self, names)
         _values = EnumType._readonly(values), _indexes = EnumType._readonly(indexes),
         _count = count, _bits = bits, _signature = table.concat(parts),
     }, EnumType._fieldMeta)
-    return WireType.validateRole(setmetatable({}, {
+    return WireType._qualify(setmetatable({}, {
         __index = state, __newindex = EnumType.__newindex, __metatable = EnumType,
     }))
 end

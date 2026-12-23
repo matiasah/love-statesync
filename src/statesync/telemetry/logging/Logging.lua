@@ -2,7 +2,10 @@
 
 local Class = require("statesync.core.Class")
 local Limits = require("statesync.core.Limits")
+local Result = require("statesync.core.Result")
+local ByteBuilder = require("statesync.core.ByteBuilder")
 local LogFormatter = require("statesync.telemetry.logging.LogFormatter")
+local LogRecordBatch = require("statesync.telemetry.logging.LogRecordBatch")
 local maximumNameBytes = Limits.bootstrap():get("logNameBytes")
 
 --- @class SyncLogFormatInfo
@@ -17,16 +20,29 @@ local maximumNameBytes = Limits.bootstrap():get("logNameBytes")
 --- @field info SyncLogFormatInfo Immutable captured metadata.
 --- @field formatter SyncLogFormatter? Borrowed custom provider; nil for built-in selections.
 
+--- @class SyncLogBatchWriterMethods
+--- @field check fun(self: SyncByteBuilder, length: integer):boolean,string? Captured capacity check.
+--- @field offset fun(self: SyncByteBuilder):integer Captured alignment check.
+--- @field reject fun(self: SyncByteBuilder):false,string Captured sticky rejection.
+
 --- @class SyncLogging
 --- @field private _current SyncLibraryLogProfile Current library-copy profile.
 --- @field private _configuring boolean Whether a custom declaration is being validated.
+--- @field private _formatting boolean Whether a batch formatting call is active.
 --- @field private _builtins table<string, string> Fixed built-in names mapped to their content types.
+--- @field private _formatterModules table<string, string> Fixed built-in names mapped to their modules.
 local Logging = Class.define("SyncLogging")
 Logging._configuring = false
+Logging._formatting = false
 Logging._builtins = {
     text = "text/plain; charset=utf-8",
     jsonl = "application/x-ndjson",
     logfmt = "text/plain; charset=utf-8",
+}
+Logging._formatterModules = {
+    text = "statesync.telemetry.logging.TextLogFormatter",
+    jsonl = "statesync.telemetry.logging.JsonLinesLogFormatter",
+    logfmt = "statesync.telemetry.logging.LogfmtLogFormatter",
 }
 
 --- Rejects ordinary mutation of captured public metadata.
@@ -105,6 +121,7 @@ end
 function Logging:configure(options)
     assert(self == Logging, "invalid_logging_receiver")
     assert(not Logging._configuring, "logging_configuration_in_use")
+    assert(not Logging._formatting, "logging_format_in_use")
     assert(not Logging._current.info.frozen, "logging_configuration_locked")
     Logging._configuring = true
     local ok, profile = pcall(Logging._capture, options)
@@ -133,6 +150,94 @@ function Logging:_freeze()
         Logging._current = profile
     end
     return profile.info, profile.formatter
+end
+
+--- Formats a validated batch using the already captured library-wide provider.
+--- @param batch SyncLogRecordBatch Immutable canonical records.
+--- @param writer SyncByteBuilder Caller-owned checked bounded writer.
+--- @param methods SyncLogBatchWriterMethods Captured class-owned writer operations.
+--- @param info SyncLogFormatInfo Frozen representation metadata.
+--- @param formatter SyncLogFormatter? Borrowed custom provider, absent for built-ins.
+--- @return integer? failedIndex First failed record, absent after complete formatting.
+--- @return string? reason Stable failure code, absent after complete formatting.
+function Logging._formatBatch(batch, writer, methods, info, formatter)
+    if not formatter then
+        local class = require(Logging._formatterModules[info.name])
+        formatter = class:new()
+    end
+    LogFormatter.validate(formatter)
+    for index = 1, batch:getCount() do
+        local called, outcome = pcall(formatter.format, formatter, batch:getRecord(index), writer)
+        if not called then return index, "formatter_exception" end
+        if not Class.isInstance(outcome, Result) or (outcome.ok ~= true and outcome.ok ~= false) then
+            return index, "invalid_formatter_result"
+        end
+        if not outcome.ok then
+            local reason = outcome.error
+            if type(reason) ~= "string" or #reason > 64 or not reason:match("^[a-z][a-z0-9_]*$") then
+                reason = "invalid_formatter_result"
+            end
+            return index, reason
+        end
+        if methods.offset(writer) ~= 0 then return index, "log_writer_unaligned" end
+        local ready, reason = methods.check(writer, 0)
+        if not ready then
+            if type(reason) ~= "string" or #reason > 64 or not reason:match("^[a-z][a-z0-9_]*$") then
+                reason = "log_writer_unavailable"
+            end
+            return index, reason
+        end
+    end
+end
+
+--- Appends a complete immutable batch using the single library-wide selected representation.
+--- Failures after formatting starts poison the writer; this does not finalize or deliver bytes.
+--- @param batch SyncLogRecordBatch Immutable ordered canonical records.
+--- @param writer SyncByteBuilder Borrowed byte-aligned builder, never reset or finalized here.
+--- @return SyncResult result Frozen format metadata or explicit failure and optional record index.
+function Logging:formatBatch(batch, writer)
+    assert(self == Logging, "invalid_logging_receiver")
+    if Logging._formatting or Logging._configuring then return Result.failure("logging_format_in_use") end
+    if not Class.isInstance(batch, LogRecordBatch) then return Result.failure("invalid_log_record_batch") end
+    if not pcall(ByteBuilder.validate, writer) then return Result.failure("invalid_log_writer") end
+    local writerClass = getmetatable(writer)
+    local methods = {
+        check = Class._lookup(writerClass, "checkCapacity"),
+        offset = Class._lookup(writerClass, "getBitOffset"),
+        reject = Class._lookup(writerClass, "reject"),
+    }
+    Logging._formatting = true
+    local counted, count = pcall(LogRecordBatch.getCount, batch)
+    if not counted or type(count) ~= "number" or count < 1
+        or count > Limits.bootstrap():get("logBatchRecords") or count % 1 ~= 0 then
+        Logging._formatting = false
+        return Result.failure("invalid_log_record_batch")
+    end
+    if Logging._current.info.framing == "record" and count ~= 1 then
+        Logging._formatting = false
+        return Result.failure("log_batch_framing_unsupported")
+    end
+    local checked, ready = pcall(methods.check, writer, 0)
+    if not checked or ready ~= true then
+        Logging._formatting = false
+        return Result.failure("log_writer_unavailable")
+    end
+    local aligned, offset = pcall(methods.offset, writer)
+    if not aligned or offset ~= 0 then
+        Logging._formatting = false
+        return Result.failure("log_writer_unaligned")
+    end
+    local info, formatter = Logging:_freeze()
+    local called, index, failure = pcall(Logging._formatBatch, batch, writer, methods, info, formatter)
+    if not called then index, failure = nil, "formatter_exception" end
+    if index or failure then
+        local rejected, accepted = pcall(methods.reject, writer)
+        Logging._formatting = false
+        if not rejected or accepted ~= false then return Result.failure("log_batch_writer_rejection_failed") end
+        return Result.failure("log_batch_format_failed", { index = index, reason = failure })
+    end
+    Logging._formatting = false
+    return Result.success(info)
 end
 
 Logging._current = Logging._capture({})

@@ -25,7 +25,9 @@ operations, not an allocation-qualified scalar packet path.
 These are finite initial bootstrap profiles; game-wide frozen profile integration is
 still pending. Counts must be positive finite integers. Insufficient budget or invalid
 declarations fail construction explicitly, and partial initialization releases its owned
-reservations and logger. Owners borrow, never close, the parent Budget/logger.
+reservations and logger. If rollback cannot release owned resources, construction throws
+the fenced completion owner for explicit disposal retry. Owners borrow, never close, the
+parent Budget/logger.
 
 ### Owner and handle APIs
 
@@ -37,7 +39,9 @@ The memory log adapter publishes its own immutable evidence rather than caught o
 
 - `createHandle()` returns a `Result` carrying a pending handle or `handle_capacity`,
   `counter_exhausted`, `handle_initialization_failed` or `completion_closed`.
-  Admission allocates a dedicated Handle logger and immutable result envelope.
+  Admission allocates a dedicated Handle logger and immutable result envelope. Recursive
+  handle creation or completion-owner disposal during that initialization returns
+  `completion_in_use`; initialization failure releases the reentrancy guard.
 - `handle:status()` reads `pending`, `succeeded`, `failed` or `disposed`.
   `handle:result()` reads the exact terminal Result, nil while pending, or
   `nil, "handle_closed"` after disposal. Neither getter drives progress or callbacks.
@@ -48,8 +52,12 @@ The memory log adapter publishes its own immutable evidence rather than caught o
   durable/cluster/session authority epochs. Construction failure may consume one.
 - `complete` requires a real `core.Result`, commits exactly one terminal state and queues
   existing registrations. Duplicate terminal reports fail `already_terminal`, malformed
-  results fail `invalid_completion`, and no observer runs inline. Completion acceptance
-  is not proof of observer delivery. The immutable envelope does not freeze its payload.
+  results fail `invalid_completion`, and no observer runs inline. If staging notifications
+  fails or raises, it returns `completion_queue_unavailable`, restores the FIFO and existing
+  registrations, and leaves the handle pending without storing the result. The producer
+  retains its proved result and can retry; no partial notifications are delivered.
+  Completion acceptance is not proof of observer delivery. The immutable envelope does not
+  freeze its payload.
 - `handle:cancel()` idempotently records cancellation intent while eligible. It does not
   complete/dispose a pending job or free a native obligation. `isCancellationRequested()`
   reads intent. `makeIrreversible` seals future cancellation before the feature's actual
@@ -61,8 +69,10 @@ The memory log adapter publishes its own immutable evidence rather than caught o
   releases its logger, retained terminal Result and owner registration. Undisposed terminal
   handles still consume the handle limit; no terminal-result eviction or forced teardown.
 - `owner:dispose()` fails `completion_in_use` while handles, notifications or an update
-  are live; otherwise it releases only its own capacity/FIFO/logger. Disposal is idempotent.
-  A retired owner rejects new operations and `update` with `completion_closed`.
+  are live; otherwise it fences operations and releases only its own capacity/FIFO/logger.
+  Cleanup failure returns `completion_disposal_failed` and retains remaining obligations
+  for retry. Disposal is idempotent after success. An owner being retired or already retired
+  rejects new operations and `update` with `completion_closed`.
 
 The owner cannot validate a native operation, prove durability, join a thread, release a
 feature's job buffers or infer cancellation safety. Complete only after feature-specific
@@ -83,6 +93,11 @@ or `observer_capacity` / `completion_closed`. Each accepted registration is inde
 including multiple registrations of the same observer. Existing registrations are queued
 in registration order at completion; late registrations append to the owner's FIFO.
 Registration never calls the observer, including when the handle is already terminal.
+If enqueueing a late registration fails or raises, it returns
+`completion_queue_unavailable` without admitting a registration or leaving an orphaned
+notification; the caller can retry. Publication excludes reentrant owner, handle and
+registration mutations with `completion_in_use`; passive status reads remain available.
+During callback dispatch, nested `update()` still returns `reentrant_update`.
 `registration:status()` reads `pending`, `queued`, `dispatching`, `delivered`, `failed`
 or `cancelled`; retained tokens hold no observer/handle/owner after retirement.
 
@@ -169,7 +184,10 @@ Caught provider objects are never retained, converted or logged. Clock reads do 
 records recursively into a logging pipeline that may itself depend on that clock.
 
 `getFault()` and `getLastObservation()` read cached state without sampling or progress.
-Disposal closes only the guard's logger, not its borrowed source. This pure-Lua boundary
+Disposal first fences built-in clock observations and closes only the guard's logger, not
+its borrowed source. If diagnostic cleanup fails, `dispose()` raises
+`clock_disposal_failed` and keeps the owner fenced for explicit retry; recursive cleanup
+raises `clock_in_use`. A fenced clock cannot be admitted as a new source. This pure-Lua boundary
 does not prove a provider monotonic or pause-safe: native source and lease assumptions
 still need qualification. In particular, LuaSocket `gettime()` is a wall-clock API, not
 a sufficient monotonic authority/deadline source.

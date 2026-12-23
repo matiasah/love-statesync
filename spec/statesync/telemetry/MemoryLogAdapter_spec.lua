@@ -5,6 +5,7 @@ local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Clock = require("statesync.core.Clock")
 local Completions = require("statesync.core.CompletionQueue")
+local Ring = require("statesync.core.RingBuffer")
 local Observer = require("statesync.core.CompletionObserver")
 local NoopLogger = require("statesync.core.NoopLogger")
 local Result = require("statesync.core.Result")
@@ -80,9 +81,12 @@ function FaultLogger:dispose()
 end
 
 --- @class SyncMemoryFailureSpy
+--- @field private create function? Original completion handle admission method.
 --- @field private complete function? Original shared completion publication method.
 --- @field private delivery function? Original immutable delivery constructor.
 --- @field private retain function? Original history retention method.
+--- @field private seal function? Original completion sealing method.
+--- @field private push function? Original notification FIFO append method.
 --- @field private calls integer Publication/retention attempts.
 local Spy = Class.define("SyncMemoryFailureSpy")
 Spy.calls = 0
@@ -188,7 +192,10 @@ describe("MemoryLogAdapter", function()
     --- Restores only fixture-owned injected methods, then drains fixed job slots and explicit caller capabilities.
     --- @return nil
     after_each(function()
+        if Spy.create then Completions.createHandle, Spy.create = Spy.create, nil end
         if Spy.complete then Completions.complete, Spy.complete = Spy.complete, nil end
+        if Spy.seal then Completions.makeIrreversible, Spy.seal = Spy.seal, nil end
+        if Spy.push then Ring.push, Spy.push = Spy.push, nil end
         if Spy.delivery then Memory._delivery, Spy.delivery = Spy.delivery, nil end
         if Spy.retain then History._retain, Spy.retain = Spy.retain, nil end
         FaultLogger.failChild, FaultLogger.failDispose, clock.reenter = false, false, nil
@@ -211,6 +218,88 @@ describe("MemoryLogAdapter", function()
         clock:dispose()
         assert.is_true(budget:dispose().ok)
     end)
+
+    --- A completion handle admitted before an interrupted return remains owned by the write.
+    --- @return nil
+    it("recovers a write handle interrupted inside completion admission", function()
+        local owner = create()
+        Spy.create = Completions.createHandle
+        --- Admits the actual write handle before interrupting its return.
+        --- @param queue SyncCompletionQueue Fixture completion owner.
+        --- @return nil
+        Completions.createHandle = function(queue)
+            assert.is_true(Spy.create(queue).ok)
+            error("injected_write_handle_interruption")
+        end
+        local admitted = owner:writeBatch(batch(0, 1))
+        Completions.createHandle, Spy.create = Spy.create, nil
+        assert.equals("memory_log_admission_failed", admitted.error)
+        local handle = assert(admitted.value)
+        handles[#handles + 1] = handle
+        assert.equals(1, owner:status().pendingRecords)
+        assert.is_false(owner:update().ok)
+        assert.equals("rejected", handle:result().value.outcome)
+        assert.equals("memory_log_admission_failed", handle:result().error)
+        assert.equals(0, owner:status().history.records)
+    end)
+
+    --- A completion failure carrying an admitted handle remains a real retained write obligation.
+    --- @return nil
+    it("recovers a write handle carried by a completion failure Result", function()
+        local owner = create()
+        Spy.create = Completions.createHandle
+        --- Wraps the real admitted completion handle in a failure Result.
+        --- @param queue SyncCompletionQueue Fixture completion owner.
+        --- @return SyncResult result Failure carrying the real handle.
+        Completions.createHandle = function(queue)
+            local admitted = Spy.create(queue)
+            return Result.failure("injected_handle_failure", admitted.value)
+        end
+        local admitted = owner:writeBatch(batch(0, 1))
+        Completions.createHandle, Spy.create = Spy.create, nil
+        assert.equals("memory_log_admission_failed", admitted.error)
+        local handle = assert(admitted.value)
+        handles[#handles + 1] = handle
+        assert.equals(1, owner:status().pendingRecords)
+        assert.is_false(owner:update().ok)
+        assert.equals("rejected", handle:result().value.outcome)
+        assert.equals(0, owner:status().history.records)
+    end)
+
+    for _, mode in ipairs({ "refuse", "throw", "seal_then_throw" }) do
+        --- A failed stop-sealing boundary must return its already-created handle for retirement.
+        --- @return nil
+        it("preserves the stop handle when sealing can " .. mode, function()
+            local owner = create()
+            local write = track(owner:writeBatch(batch(0, 1)))
+            Spy.seal = Completions.makeIrreversible
+            --- Injects a failure before stop cancellation can be sealed.
+            --- @param queue SyncCompletionQueue Fixture completion owner.
+            --- @param handle SyncHandle Stop handle.
+            --- @param generation integer Captured generation.
+            --- @return SyncResult result Explicit failure or injected exception.
+            Completions.makeIrreversible = function(queue, handle, generation)
+                if mode == "throw" then error("injected_stop_seal_failure") end
+                if mode == "seal_then_throw" then
+                    assert.is_true(Spy.seal(queue, handle, generation).ok)
+                    error("injected_stop_seal_failure")
+                end
+                return Result.failure("completion_queue_unavailable")
+            end
+            local stopped = owner:stop()
+            assert.is_false(stopped.ok)
+            assert.equals("memory_log_admission_failed", stopped.error)
+            assert.is_not_nil(stopped.value)
+            handles[#handles + 1] = stopped.value
+            Completions.makeIrreversible, Spy.seal = Spy.seal, nil
+            assert.is_true(owner:update().ok)
+            assert.equals("memory_log_admission_failed", write:result().error)
+            assert.equals("rejected", write:result().value.outcome)
+            assert.equals("memory_log_admission_failed", stopped.value:result().error)
+            assert.equals(1, stopped.value:result().value.rejectedRecords)
+            assert.equals(0, owner:status().history.records)
+        end)
+    end
 
     --- Construction/getters must not advance clocks, startup or host-owned callback delivery.
     --- @return nil
@@ -411,6 +500,39 @@ describe("MemoryLogAdapter", function()
         assert.equals(0, owner:status().history.overwritten)
         assert.equals(2, owner:status().acceptedRecords)
         assert.equals("memory_log_completion_failed", owner:status().fault)
+    end)
+
+    --- An interrupted observer enqueue must keep the actual adapter handle retryable without another write.
+    --- @return nil
+    it("retries an interrupted observed publication without replaying retained records", function()
+        local owner, observer = create(), TestObserver:new()
+        observers[#observers + 1] = observer
+        local write = track(owner:writeBatch(batch(0)))
+        local registration = write:onComplete(observer).value
+        Spy.push = Ring.push
+        --- Interrupts after the real notification append has mutated the FIFO.
+        --- @param queue SyncRingBuffer Candidate FIFO.
+        --- @param value any Pending notification.
+        --- @param bytes integer Accounted bytes.
+        --- @return SyncResult result Actual append result for other FIFOs.
+        Ring.push = function(queue, value, bytes)
+            local result = Spy.push(queue, value, bytes)
+            if queue == completions._queue then error("injected_publication_interruption") end
+            return result
+        end
+        assert.is_false(owner:update().ok)
+        assert.equals("pending", write:status())
+        assert.equals("pending", registration:status())
+        assert.equals(2, owner:status().history.records)
+        Ring.push, Spy.push = Spy.push, nil
+        assert.is_false(owner:update().ok)
+        assert.is_true(write:result().ok)
+        assert.equals(0, owner:status().pendingRecords)
+        assert.equals(0, owner:status().history.overwritten)
+        assert.equals(0, observer.calls)
+        assert.is_true(completions:update().ok)
+        assert.equals(1, observer.calls)
+        assert.equals("delivered", registration:status())
     end)
 
     --- Unknown commit effects must survive a failure before terminal-evidence allocation.

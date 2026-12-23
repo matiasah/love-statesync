@@ -1,15 +1,20 @@
 # Testing
 
-> **Status: initial harness implemented; most acceptance remains planned.** The local
-> LÖVE/Busted runner, failure probes, runtime/class/layer specs and documentation CI exist.
+> **Status: initial harness and bounded L1 conditioner qualification implemented; most
+> acceptance remains planned.** The local LÖVE/Busted runner, failure probes,
+> runtime/class/layer specs and documentation CI exist.
 > A toolchain container fixture exists; external-service suites and the state-sync runtime
 > do not exist yet.
 
 Network code fails in ways that are hard to reproduce: a packet lost at the wrong moment, two
-events in an unexpected order. The test strategy removes chance. Every test of protocol
-behavior that does not require external systems uses a virtual clock and seeded in-memory
-network, so a failure can be replayed. Real sockets, native physics and external services
-have separate integration tests with bounded real-time readiness checks.
+events in an unexpected order. The L1 `NetworkConditioner` uses a caller clock and private
+seeded generator to replay bounded delay, jitter, loss, duplication and reordering cases, and
+supports configured outbound/inbound payload-byte pacing, all-peer and address-specific
+directional partitions and finite loss, duplication, delay, early-release and upstream-error scripts.
+The `MemoryNetwork` remains a
+deterministic explicit-pump queue without time or link simulation.
+Real sockets, native physics and external services have separate integration tests with
+bounded real-time readiness checks.
 
 ## Harness
 
@@ -60,14 +65,105 @@ documentation check and an isolated Ubuntu 24.04 LÖVE/LuaJIT job. The latter bu
 qualification status must be recorded after execution, not inferred from workflow YAML.
 This optional toolchain fixture is not a Docker requirement of the default local suite.
 The rockspec and fixture explicitly pin test-only `dkjson` 2.11 for independent JSONL
-parsing; the production package has no JSON-library dependency. Windows qualification
-uses the already installed matching version without modifying the shared tool tree.
+parsing and LuaSocket 3.1.0 for real UDP qualification; production imports neither as a
+required dependency. Windows JSON qualification uses the already installed matching version;
+the real-socket test used an isolated LuaSocket installation rather than modifying the
+shared tool tree.
+The Linux fixture pins LuaSocket 3.1.0-1 so transport tests can qualify real UDP loopback
+rather than only the injected socket adapter.
+The standalone Linux LuaJIT transport selection passed 16 cases, including real IPv4
+loopback, with no pending tests.
+Isolated Linux `luarocks make` smokes imported the current meter, exporter, tracer,
+compiler and transport modules and exercised a metric plus real UDP loopback from outside
+the source tree. They do not establish installed-package behavioral parity or replace
+the full qualification matrix.
+An isolated installed-rock LuaJIT smoke also recorded and read a `MemoryTracer` duration,
+then retired its tracer, clock and budget outside the source tree.
+An installed-rock LuaJIT selection additionally passed 79 active telemetry logging and
+`NetworkConditioner` cases from outside the source tree, including their lifecycle and
+scripted and size-dependent loss tests. This is focused evidence rather than whole-package parity.
+The later direction-local duplication scripts have focused Windows LÖVE coverage for finite
+replay, validation, filter order, seeded loss, admission rejection, random-stream stability and
+per-copy accounting; the earlier installed-rock selection predates those scripts.
+Focused Windows conditioner cases additionally cover direction-local scripted early release,
+unchanged seeded streams, bounded upstream error retry and preservation of queued data and
+pacing credit, as well as finite delay overrides, malformed sequences, queue refusal and
+interactions with seeded loss and early release.
+Another installed-rock selection passed 84 registry, named-type and conditioner cases,
+with an explicit check that the registry loaded from the installed tree.
+A plain Lua 5.1 source smoke registered and looked up a struct, rejected a forged type,
+and released all owners without loading FFI.
+A full suite passed 984 cases on Windows LÖVE. An earlier Linux qualification passed 972
+cases on LÖVE and 966 on standalone LuaJIT, including lint and runner classifications.
+Two intervening Linux standalone runs each passed 960 cases but failed existing 4-KiB heap guards:
+pure primitive typed dispatch measured 4.797 KiB in one, and pure compiled dispatch
+measured 5.828 KiB in the other. Neither reached the subsequent LÖVE suite or runner
+classifications. After the registry and identity changes, Linux lint passed but standalone
+LuaJIT passed 976 cases and failed the pure compiled-array guard at 4.051 KiB against
+4 KiB; the LÖVE and runner stages were not reached. These finite results do not resolve
+the intermittent heap-guard failures described below.
+After host-managed single-meter export was added, a Windows LÖVE run passed 992 cases.
+A subsequent Windows run with additional adversarial tests passed 994 cases but failed
+the pure mixed enum/packed compiled-path guard at 7.191 KiB against 4 KiB. No cause
+has been established; the isolated enum selection passed 18 cases, which does not
+reproduce or resolve the full-host failure. The corresponding Linux qualification passed lint with no warnings,
+989 standalone LuaJIT cases, 995 LÖVE cases and all five runner classifications. These
+results do not resolve or excuse the Windows failure.
+After the duplication-script changes, Windows LÖVE passed 999 cases; Linux lint and
+standalone LuaJIT passed 993 cases, but its LÖVE suite passed 998 and failed the pure
+compiled-struct guard at 6.594 KiB against 4 KiB. Runner classifications were not reached.
+The earlier Windows enum and Linux struct failures remain unattributed; a later passing
+run is not evidence that either cause was fixed.
+After selected local metric/log flush was added, Windows LÖVE passed 1,004 cases and
+Linux lint and standalone LuaJIT passed 998 cases. Linux LÖVE passed 1,003 cases but
+failed the pure compiled native write/skip guard at 23.180 KiB against 4 KiB; runner
+classifications were not reached. This interval has not been attributed.
+With the later scripted timing and I/O-fault additions, Windows and Linux LÖVE each passed
+1,014 cases, Linux standalone LuaJIT passed 1,008, and Linux lint, rockspec lint and all
+five runner classifications passed. These finite successes do not attribute earlier failures.
+After multi-meter export and all-selected-meter/log flush, Windows and Linux LÖVE each
+passed 1,022 cases, Linux standalone LuaJIT passed 1,016, Linux lint and rockspec lint
+passed, and all five runner classifications matched their expected outcomes. A separate
+isolated installed-rock selection passed 122 cases. These results do not resolve the
+earlier unattributed allocation-guard failures.
+After scripted post-submission uncertainty was added, Windows and Linux LÖVE each passed
+1,024 cases, Linux standalone LuaJIT passed 1,018, lint and all five runner classifications
+passed, and the isolated installed-rock selection passed 124. Earlier intermittent
+allocation-guard failures remain unattributed.
+After timed loss windows were added, Windows LÖVE passed 1,027 cases and the isolated
+installed-rock selection passed 127. Linux lint and standalone LuaJIT passed 1,021 cases,
+but Linux LÖVE passed 1,026 and failed the pure scalar writer's 4 KiB heap guard at
+4.719 KiB; the runner classifications were not reached. This failure is unattributed.
+With timed delay windows and additional boundary cases, Windows and Linux LÖVE each passed
+1,029 cases, Linux standalone passed 1,023, lint and all five runner classifications passed,
+and the installed-rock selection passed 129. These later successes do not establish the
+cause of the preceding failure.
+After additional timed-profile interaction coverage, Linux LÖVE passed 1,030 and standalone
+passed 1,024, with lint and runner classifications passing; installed-rock passed 130.
+Windows LÖVE passed 1,029 but failed the pure compiled-struct 4 KiB guard at 4.145 KiB.
+A separate diagnostic-only Linux interpreter run reported zero measured Lua-heap growth
+for the writer and struct probes, while an instrumented LuaJIT run recorded trace aborts
+in nested dispatch. Neither diagnostic reproduces or attributes the Windows failure, and
+neither replaces the enabled-JIT acceptance gate.
+After flag-free compiled formats began classifying flags once at construction, a
+predeclared three-host Windows LÖVE matrix passed 1,032 cases per host; Linux LÖVE
+passed 1,032, standalone passed 1,026, and lint and runner classifications passed.
+This finite result does not establish that the earlier intermittent heap failures are fixed.
+After library-selected batch formatting and timed conditioner changes, Windows LÖVE
+passed 1,048 cases, including 16 focused batch-formatting cases. An isolated installed-rock
+selection passed 146 cases, with an explicit check that `Logging.formatBatch` loaded from
+the installed tree. Linux lint passed with zero warnings and standalone LuaJIT passed
+1,042 cases, but Linux LÖVE passed 1,047 and failed the scalar-reader 4 KiB heap guard at
+4.004 KiB; runner classifications were not reached in that run. A subsequent unchanged-source
+Linux run passed 1,042 standalone and 1,048 LÖVE cases, lint and all five runner
+classifications. Neither the repeated pass nor the Windows result identifies or resolves
+the Linux reader failure or earlier intermittent allocation-guard failures.
 
 The initial harness has been executed on Windows/LÖVE 11.5 r2 and in the pinned Ubuntu
 24.04 image with LÖVE 11.5, native lfs/system/term modules, Busted 2.3.0 and luacheck
-1.2.0. Linux also runs the current core/primitive codec specs and actual LuaSystem clock
-adapter smoke in a real standalone LuaJIT process. The LÖVE suite additionally checks
-the actual native host timer without stepping it. Guarded clock fault fixtures, resource
+1.2.0. Linux also runs the current core, primitive codec, spatial, telemetry and connection
+specs and actual LuaSystem clock adapter smoke in a real standalone LuaJIT process. The LÖVE
+suite additionally checks the actual native host timer without stepping it. Guarded clock fault fixtures, resource
 ancestor contention, immutable/stale reservation tokens, no-output logger retirement,
 UTF-8 faults and integer golden bytes are covered. The warmed FIFO fixture fixes a
 10,000-cycle/4 KiB Lua-heap growth bound; this is not native/RSS or latency qualification.
@@ -103,6 +199,47 @@ A real 10,000-cycle bound counter/gauge/histogram loop enforces the shared isola
 4 KiB Lua-heap guard. Linux selects these specs in actual standalone LuaJIT as well as
 LÖVE. This does not qualify active aggregation, required health/stats counters, tracing,
 encoded export, native/RSS or whole-frame JIT churn.
+Separate focused Windows LÖVE cases now cover local `MemoryMeter` counter, gauge,
+summary and optional disjoint histogram bucket aggregation; bounded declarations and
+labels; boundary validation, arithmetic exhaustion, isolated snapshots, retryable
+retirement and reclamation; and a warmed bucketed-recording heap guard.
+`MemoryExporter` cases exercise explicit interval sampling, eviction gaps, paged snapshot
+copies, bucket history isolation, clock/source faults and cleanup. `NoopTracer` cases cover
+filtered owner-free spans, rejected propagation options and lifecycle faults. `MemoryTracer`
+cases cover bounded local spans, completion-order paging, clock faults, sequence exhaustion,
+reentrancy and retryable retirement. Plain Lua 5.1 source smokes also exercise the
+metric modules and disabled tracer. The scoped host can create local memory providers
+and drive an explicitly borrowed capture and all-route memory pump. Focused integration
+cases exercise real record delivery, flush watermarks, nonclosing stop, cancellation,
+interrupted admission/fencing and retryable driver release. Focused Windows host cases
+also exercise one borrowed metric exporter, exclusive source and driver claims, combined
+logging and metric operation, simultaneous signal failures, mismatched budgets, constructor
+source/clock swaps, interrupted constructor rollback and retryable release. These cases do not qualify general cross-signal barriers,
+distributed tracing or whole-package installed parity.
+Immediate exporter and host capture tests additionally cover early samples, periodic
+rescheduling, exclusive drivers, disabled exporters and preserved history on failure.
+Multi-exporter cases cover the eight-owner bound, fair progression after a source failure,
+duplicate rejection, source revalidation, rollback and partial retirement.
+A selected local metric/log flush fixture covers distinct ordered evidence, invalid
+requests, log admission refusal, cancellation and uncertain handle retention; it is not
+qualification of a general multi-signal barrier.
+Library-selected batch-format fixtures exercise default text, JSONL/logfmt selection,
+custom formatters, bounded-writer overflow, record framing, recursive calls and explicit
+provider or writer-rejection faults on both storage backends.
+An all-selected local meter/log fixture covers ordered captures, partial failure without
+log admission, cancellation and uncertain log handle retention.
+Conditioner uncertainty fixtures verify post-submission fencing, preserved duplicate
+reservations and pacing charges, and precedence of definite upstream rejections.
+Timed-loss fixtures cover both directions, clock boundaries, copied configuration,
+non-overlapping window validation, ordinal-script interactions and queued-send preservation.
+Timed-delay fixtures cover independent directions, interval boundaries, configuration copying
+and precedence over ordinal delays without resetting their progression.
+An isolated Linux installed-rock selection passed 114 conditioner, exporter and host
+logging/metric cases from outside the source tree, with explicit installed-module path
+checks; this is not whole-package parity.
+Clock lifecycle cases additionally verify that failed or reentrant logger retirement
+fences observations, preserves the borrowed source and permits explicit cleanup retry;
+the clock and directly dependent telemetry selection passes 32 Windows LÖVE cases.
 Routing-envelope cases independently whitelist the five routing bytes among all 256
 possible prefix values and classify inert `2D` without interpreting any payload byte.
 They verify absolute coordinates, every incomplete token slice despite adjacent parent
@@ -310,7 +447,11 @@ family on both actual backends, false-value preservation, finite/overflow/domain
 numeric64/native-mode mismatch before progress and frozen owner mode after disposal.
 Format cases check copied dense declarations, malformed/sparse/duplicate/unqualified fields,
 64 packed booleans, zero-byte alignment barriers, exact UTF-8 byte/varint sizing and
-field-index/arity failures. The 64-field maximum is also exercised through actual compiled
+field-index/arity failures. Named-type cases reject forged protected-metatable labels
+without reading the candidate and verify weak identity tracking does not retain declarations.
+Registry cases exercise named-map interoperability on both byte backends, copied names,
+entry/byte limits, rejection of forged declarations, precommit failure and retryable disposal.
+The 64-field maximum is also exercised through actual compiled
 positional reads and writes, not just metadata.
 Compiled-plan cases verify exact body bytes, header/instance alignment, coalesced instances,
 exact-reader variants and bounded caller slices,
@@ -480,7 +621,7 @@ spec/
     statesync/
         core/            one spec per utility
         codec/           types, formats, compiler, backends
-        transport/       memory transport, conditioner
+        transport/       address, memory network/transport, UDP transport, conditioner
         connection/      handshake, acks, delivery modes, fragments, timeout
         schema/          compile, manifest, bind
         session/         negotiation, peers, reconnect, time
@@ -533,8 +674,8 @@ One behavior per file. Large omnibus specs are avoided.
 | Tool | Purpose |
 | --- | --- |
 | `VirtualClock` | Injected deterministic time for unit, protocol and model scenarios; no real sleeps in those cases. |
-| `MemoryNetwork` | Connects any number of endpoints in one Lua state. |
-| `NetworkConditioner` | Seeded delay, jitter, loss, duplication, reordering, bandwidth caps, and scripted faults ("drop the third packet"). |
+| `MemoryNetwork` | Bounded datagram queues connect endpoints in one Lua state; explicit receive calls drive deterministic delivery. |
+| `NetworkConditioner` | Seeded bounded delay, jitter, loss, duplication, early-release reordering, finite packet-ordinal loss scripts, direction-specific size loss and byte pacing, and all-peer or address-specific directional partitions; it requires explicit `update()` pumping. Other scripted faults remain planned. |
 | Fixtures | Small schemas, worlds, and joined server–client pairs built in one call. |
 | `MemoryExporter` | Lets a spec assert on counters instead of reaching into internals. |
 
@@ -549,11 +690,43 @@ One behavior per file. Large omnibus specs are avoided.
 | Scenario | Layers work together | Join, baseline, updates, scope change, reconnect, redirect |
 | Architecture | Rules stay true | Layer dependency graph; `love`, `socket`, and `ffi` used only where allowed; no game vocabulary in `src/` |
 | Allocation | Hot paths stay clean | Steady-state encode, dispatch, and apply allocate nothing |
-| Real socket | The UDP transport works on this machine | Loopback connect, oversized datagram handling |
+| Real socket | The UDP transport works on this machine | Required integration qualification: loopback exchange and oversized datagram handling |
 | Real physics | The optional LÖVE adapter obeys native lifecycle and step contracts | Body tracking, locked contact callbacks, isolated spaces |
 | Soak | Nothing leaks or drifts | Long seeded runs with churn; pools return to baseline |
 | Fault injection | Every documented failure has its documented response | See below |
 | External integration | A real service and library adapter interoperate | Prometheus, OTLP Collector, disposable Kubernetes, configured consensus backend |
+
+The transport spec always exercises the injected LuaSocket-compatible adapter, including
+nonblocking configuration, bounded reads, and retryable close. When LuaSocket is available,
+the same spec also binds real IPv4 loopback sockets, exchanges both directions, and verifies
+that a datagram above the receiver's configured limit is discarded. Its missing-backend case
+uses an injected empty module, so it remains deterministic even when real LuaSocket is
+installed. Focused fault cases also verify that a closing memory endpoint cannot receive
+new queue admissions, constructor rollback returns a fenced cleanup owner after double
+faults, and UDP socket/endpoint budget reservations survive failed close/release until retry.
+`NetworkConditioner_spec.lua` uses deterministic clocks and fake transports to qualify seeded
+jitter/reordering/loss/duplication, bounded shared-budget queue admission and per-update work,
+upstream failure outcomes, interruption/resume, reentrant operations, constructor rollback,
+first-construction rollback identification, uncertain post-submit and bind fencing, exact
+clock-horizon admission, staged heap-insertion and removal exceptions, and retryable
+queue/logger/transport cleanup. Size-loss cases cover directional thresholds and exact
+boundaries, invalid configuration, independent counters, unchanged seeded decisions and
+zero queue retention. Scripted-loss cases cover direction isolation, copied configuration,
+cycle exhaustion, 48-bit masks, filter precedence, queue refusal and unchanged random state.
+Byte-pacing cases cover finite configuration and bursts,
+high rates above the queue-byte limit, the exact maximum rate and long-idle saturation,
+fractional-time refill, independent inbound delivery and outbound submission, duplicates,
+empty datagrams, contention with inbound polling, definite versus uncertain send outcomes,
+interruption, clock faults and retained queue ownership. Directional-partition cases check
+independence, non-reviving queued duplicates, bounded cleanup and healing, reentrant provider
+and reservation callbacks, generation exhaustion, clock faults and retryable close. Peer
+cases additionally cover bounded shared-budget admission, exact-address matching, isolation
+from unrelated peers, queued duplicate invalidation, overlapping all-peer rules, per-peer
+empty-poll healing, conservative reentrant polling, staged commit/release double faults and
+ordered policy cleanup. When LuaSocket is available it also sends conditioned datagrams and
+exercises exact-address isolation and healing over real IPv4 loopback. These are transport-level cases, not an
+end-to-end connection, physical-link bandwidth or authenticated peer-identity test; general
+scripted fault rules beyond packet-ordinal loss remain unimplemented.
 
 ## Non-blocking acceptance
 
@@ -669,6 +842,60 @@ These are planned L01-L20 verification labels, not additions to the original 200
 items or cluster C01-C40 matrix. [Logging](Logging.md) is canonical. Use deterministic
 clocks, byte sinks with scripted partial outcomes, failure-injecting class-based providers,
 and isolated library/Lua-state fixtures for configuration freeze/default tests.
+
+The standalone route-queue source adds 11 focused tests covering independent bounded
+admission, error reserve, destination batch limits, stream/order checks, explicit
+prefix release, interrupted ownership, cleanup retry, and actual asynchronous memory
+delivery. Linux passes 578 standalone LuaJIT cases and 584 LÖVE cases, with all five
+runner classifications; full Linux lint checks 210 entries without warnings or errors.
+A separate plain Lua 5.1 source smoke verifies route admission and retirement.
+That checkpoint's Windows full suite reports 583 passing and one failure: the existing
+FFI `ByteWriter` warmed scalar-build guard observes 4.633 KiB against its 4 KiB
+limit. A separate focused writer diagnostic passes 20 cases and does not reproduce or
+attribute the failed full-suite interval. The limits and workload are unchanged; this
+was not a passing Windows qualification or an installed-package qualification.
+
+The subsequent FIFO cleanup source adds reservation-failure, recursive-disposal and
+nested-owner rollback cases. Ninety-four related cases pass on Windows. The full
+Linux source suite passes 587 standalone and 593 LÖVE cases, with all five runner
+classifications and lint 211. That checkpoint's Windows full suite reports 592 passing and
+one failure in the FFI routing-envelope allocation guard: 4.699 KiB against 4 KiB.
+A separate 12-case focused envelope diagnostic passes and does not reproduce or
+attribute the failed full-suite interval. The earlier FFI writer failure and this
+envelope failure are distinct observations; neither is explained by a later passing
+focused run. No allocation threshold or workload was weakened, and the current source
+was not fully Windows-qualified or installed-package qualified.
+
+The subsequent immediate-fan-out source adds 27 focused cases for global and per-route
+limits, error reserve, immutable full/partial/uncertain evidence, scoped capture binding,
+rate and sequence admission, retryable ownership and actual asynchronous memory delivery.
+The prior full Windows LÖVE suite passed 620 cases; Linux passed 613 standalone and
+619 LÖVE cases, all five runner classifications, and lint 215 before the latest route
+release-fencing case. The later reservation-cleanup changes now add 15 focused cases;
+the three full-host results below precede the final two sequence cases.
+Three subsequent unchanged full Windows hosts each passed 632 and failed one: the first
+two reported pure nullable dispatch growth of 7.797 and 5.465 KiB, respectively, and
+the third reported pure native compiled write/skip growth of 23.164 KiB, each against
+the unchanged 4 KiB guard. A separate nullable/cleanup selection passed 35 cases, and
+the codec-only suite passed 297; neither focused result reproduces or attributes the
+full-host failures. One separately copied, trace-instrumented full host passed all 633;
+it did not reproduce or attribute the failures and is not acceptance evidence. The
+diagnostic copy was removed. Two subsequent uninstrumented full hosts with the final two
+sequence cases each passed all 635, but do not explain the earlier failures; repeated-host
+qualification remains unresolved. A plain Lua 5.1
+source smoke covers the earlier active capture, fan-out and explicit retirement.
+Passing runs do not erase earlier failures or qualify an installed package or the
+still-unimplemented route scheduler, flush barriers or Telemetry facade.
+
+The subsequent nested codec cleanup changes add 16 cases for retryable backend,
+native-workspace, reader and writer ownership, constructor rollback and reentrancy.
+The focused dependent selection passes 72 cases and one Windows LÖVE full host passes
+651. Neither run attributes the preceding allocation-guard failures; the updated
+source has not yet been requalified on Linux or as an installed package. A separate
+plain Lua 5.1 source smoke passes pure reader/writer round-trip and cleanup without FFI.
+Two additional stop-admission fault cases verify that a previously created handle is
+returned for retirement; the subsequent full Windows LÖVE host passes 653 cases. A third
+case interrupts after cancellation is sealed; the next full Windows host passes 654.
 
 The implemented library-profile subset has ten focused cases for default/explicit
 selection, immutable snapshots, bounded custom metadata, nominal class-owned overrides,
@@ -1437,7 +1664,7 @@ interfaces production code uses, so no test-only branches exist in the library.
 
 | Injector | Faults |
 | --- | --- |
-| `NetworkConditioner` | Loss, delay, jitter, duplication, reordering, bandwidth caps, one-way links, partitions between chosen endpoints, size-dependent loss |
+| `NetworkConditioner` | Loss, delay, jitter, duplication, reordering, finite packet-ordinal scripted loss, size-dependent loss, payload-byte pacing, and all-peer or exact-address directional partitions are implemented; other scripted faults and authenticated identities are planned. |
 | `VirtualClock` | Stalls, backward and forward jumps, clocks running at slightly different rates on different nodes |
 | Faulty `Transport` | Send and receive errors, a socket that must be reopened |
 | Faulty `FileStore` and `SnapshotStore` | Write errors, a full disk, truncated and corrupted files |

@@ -92,6 +92,122 @@ for _, backend in ipairs({ "pure", "ffi" }) do
             assert.is_true(codec:skipExact(reader))
         end)
 
+        --- Strict named-boolean maps encode to the legacy numeric-mask wire representation.
+        --- @return nil
+        it("accepts bounded named maps while preserving numeric-mask decode compatibility", function()
+            local flags = T.flags({ "a", "b", "c" })
+            local named = { a = true, b = false }
+            assert.is_true(flags:validate(named))
+            assert.equals(3, flags:measure(named))
+            assert.is_true(flags:write(writer, named))
+            assert.equals("\1", writer:finish())
+            assert.is_true(reader:reset("\1"))
+            assert.equals(1, flags:read(reader))
+            assert.is_true(reader:finish().ok)
+
+            local codec = compile({ { "prefix", T.uint8 }, { "mask", flags } })
+            assert.is_true(codec:validate(9, { a = true, c = true }))
+            assert.is_true(writer:reset())
+            assert.is_true(codec:write(writer, 9, { a = true, c = true }))
+            assert.equals("\9\5", writer:finish())
+            assert.is_true(reader:reset("\9\5"))
+            local prefix, decoded = codec:readExact(reader)
+            assert.equals(9, prefix)
+            assert.equals(5, decoded)
+            assert.is_true(reader:reset("\9\5"))
+            assert.is_true(codec:skipExact(reader))
+
+            local wideNames = {}
+            for index = 1, 48 do wideNames[index] = "f" .. index end
+            local wide = T.flags(wideNames)
+            assert.is_true(writer:reset())
+            assert.is_true(wide:write(writer, { f48 = true }))
+            assert.equals("\0\0\0\0\0\128", writer:finish())
+        end)
+
+        --- Unknown names, nonboolean values and non-plain maps fail before output progress.
+        --- @return nil
+        it("rejects malformed named maps atomically", function()
+            local flags = T.flags({ "a", "b", "c" })
+            local invalid = {
+                { unknown = true }, { a = 1 }, { [1] = true },
+                setmetatable({ a = true }, {}),
+            }
+            for _, value in ipairs(invalid) do
+                local valid, reason = flags:validate(value)
+                assert.is_false(valid)
+                assert.is_truthy(reason)
+                assert.is_nil(flags:measure(value))
+                assert.is_false(flags:write(writer, value))
+                assert.equals(0, writer:getLength())
+                assert.is_true(writer:reset())
+            end
+
+            local codec = compile({ { "prefix", T.uint8 }, { "mask", flags } })
+            assert.is_false(codec:validate(9, { a = true, unknown = true }))
+            assert.is_false(codec:write(writer, 9, { a = true, unknown = true }))
+            assert.equals(0, writer:getLength())
+
+            assert.is_true(writer:reset())
+            assert.is_true(writer:writeBool(true))
+            local length = writer:getLength()
+            assert.is_false(flags:write(writer, { a = "true" }))
+            assert.equals(1, writer:getBitOffset())
+            assert.equals(length, writer:getLength())
+        end)
+
+        --- A prior byte write can reenter through allocation/finalization and mutate the source map.
+        --- @return nil
+        it("snapshots named maps before earlier compiled fields can mutate them", function()
+            local flags = T.flags({ "a", "b", "c" })
+            local codec = compile({ { "prefix", T.uint8 }, { "mask", flags } })
+            local named = { a = true, c = true }
+            local writeUnsigned = writer.writeUnsigned
+            --- Writes the prefix first, then deterministically models a finalizer mutating the map.
+            --- @param target SyncByteWriter Bounded writer receiving the prefix.
+            --- @param value integer Prefix value.
+            --- @param width integer Prefix width in bytes.
+            --- @return boolean accepted Whether the prefix write succeeded.
+            --- @return string? reason Writer failure, if any.
+            local function mutateAfterPrefix(target, value, width)
+                local accepted, reason = writeUnsigned(target, value, width)
+                named.unknown = true
+                return accepted, reason
+            end
+            writer.writeUnsigned = mutateAfterPrefix
+            local accepted = codec:write(writer, 9, named)
+            writer.writeUnsigned = nil
+            assert.is_true(accepted)
+            assert.equals("\9\5", writer:finish())
+        end)
+
+        --- Recursive snapshots cover mutable maps inside structs, arrays and optionals.
+        --- @return nil
+        it("snapshots nested flag maps before preceding output can mutate them", function()
+            local flags = T.named("PermissionSet", T.flags({ "a", "b", "c" }))
+            local group = T.struct({ { "values", T.array(T.optional(flags), 1) } })
+            local codec = compile({ { "prefix", T.uint8 }, { "group", group } })
+            local named = { a = true, c = true }
+            local value = { values = { n = 1, [1] = named } }
+            local writeUnsigned = writer.writeUnsigned
+            --- Writes the prefix first, then deterministically models a finalizer mutating the nested map.
+            --- @param target SyncByteWriter Bounded writer receiving the prefix.
+            --- @param prefix integer Prefix value.
+            --- @param width integer Prefix width in bytes.
+            --- @return boolean accepted Whether the prefix write succeeded.
+            --- @return string? reason Writer failure, if any.
+            local function mutateNestedAfterPrefix(target, prefix, width)
+                local accepted, reason = writeUnsigned(target, prefix, width)
+                named.unknown = true
+                return accepted, reason
+            end
+            writer.writeUnsigned = mutateNestedAfterPrefix
+            local accepted = codec:write(writer, 9, value)
+            writer.writeUnsigned = nil
+            assert.is_true(accepted)
+            assert.equals("\9\1\11", writer:finish())
+        end)
+
         --- Signed 32-bit bit libraries must not narrow flags above their integer range.
         --- @return nil
         it("encodes every supported width and all 48 exact numeric flag bits", function()
@@ -121,7 +237,7 @@ for _, backend in ipairs({ "pure", "ffi" }) do
         it("rejects malformed or out-of-domain masks before output progress", function()
             local flags = T.flags({ "a", "b", "c" })
             local codec = compile({ { "prefix", T.uint8 }, { "mask", flags } })
-            for _, value in ipairs({ -1, 8, 0.5, math.huge, 0 / 0, "1", false, {} }) do
+            for _, value in ipairs({ -1, 8, 0.5, math.huge, 0 / 0, "1", false, setmetatable({}, {}) }) do
                 assert.is_true(writer:reset())
                 assert.is_false(codec:write(writer, 9, value))
                 assert.equals(0, writer:getLength())

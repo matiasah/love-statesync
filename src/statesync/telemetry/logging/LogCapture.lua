@@ -15,6 +15,7 @@ local Ring = require("statesync.core.RingBuffer")
 local Bucket = require("statesync.core.TokenBucket")
 local Record = require("statesync.telemetry.logging.LogRecord")
 local Batch = require("statesync.telemetry.logging.LogRecordBatch")
+local Fanout = require("statesync.telemetry.logging.LogFanout")
 local CaptureLogger = require("statesync.telemetry.logging.CaptureLogger")
 local limits = Limits.bootstrap()
 
@@ -31,6 +32,7 @@ local limits = Limits.bootstrap()
 --- @field level "debug"|"info"|"warn"|"error"? Fixed threshold; defaults to info.
 --- @field maximumRecords integer? Four through 1024 pending slots; defaults to 1024.
 --- @field maximumBytes integer? One through 1048576 logical bytes; defaults to 1048576.
+--- @field fanout SyncLogFanout? Exclusive borrowed route owner; defaults to standalone capture.
 
 --- @class SyncLogCaptureStatus
 --- @field state "open"|"closing"|"disposed" Local ownership state.
@@ -39,6 +41,8 @@ local limits = Limits.bootstrap()
 --- @field handles integer Independently owned logger ports.
 --- @field nextSequence integer Next admission sequence, possibly exhausted.
 --- @field fault string? Latched safe internal failure code.
+--- @field lifecycleClaimed boolean Whether an exclusive lifecycle identity is retained.
+--- @field retiring boolean Whether disposal is in progress or requires retry.
 
 --- @class SyncLogCapture
 --- @field protected logger SyncLogger? Dedicated out-of-band diagnostics.
@@ -55,10 +59,14 @@ local limits = Limits.bootstrap()
 --- @field private _handles integer Live independent logger ports.
 --- @field private _nextSequence integer Next admission sequence, possibly exhausted.
 --- @field private _queue SyncRingBuffer? Owned non-evicting storage.
+--- @field private _fanout SyncLogFanout? Borrowed route owner, absent for standalone capture.
+--- @field private _fanoutAttached boolean Whether this capture holds the exclusive route binding.
+--- @field private _lifecycle table? Borrowed exact lifecycle identity, absent while unclaimed.
 --- @field private _capacity SyncReservation? Cold metadata/component admission.
 --- @field private _busy boolean Shared mutation/ownership guard.
 --- @field private _closing boolean Whether new records and ports are fenced.
 --- @field private _disposed boolean Whether owned cleanup completed.
+--- @field private _retiring boolean Whether partial disposal requires retry.
 --- @field private _fault string? Safe latched internal failure.
 --- @field private _levels table<string, integer> Fixed neutral severity ordering.
 --- @field private _results table<string, SyncResult> Shared finite runtime outcomes.
@@ -73,20 +81,35 @@ Capture._results = {
     pending = Result.failure("log_capture_pending"), handles = Result.failure("log_capture_handles"),
     empty = Result.failure("log_capture_empty"), batch = Result.failure("stale_log_batch"),
     unknown = Result.failure("log_capture_unknown"),
+    routed = Result.failure("log_capture_routed"),
     limited = Result.failure("rate_limited"),
     recordCapacity = Result.failure("log_capture_record_capacity"),
+    lifecycle = Result.failure("log_capture_lifecycle_owned"),
+    lifecycleIdentity = Result.failure("invalid_log_capture_lifecycle"),
 }
 
 --- Initializes already reserved cold storage and dedicated diagnostic ownership.
 --- @param parent SyncLogger Validated diagnostic parent.
 --- @return nil
 function Capture:_initialize(parent)
+    if self._fanout then
+        Fanout._attach(self._fanout, self)
+        self._fanoutAttached = true
+        if self._fanout._lastSequence ~= nil then self._nextSequence = self._fanout._lastSequence + 1 end
+    end
     self.logger = LoggerFactory.derive(parent, "LogCapture")
     self._clock = GuardedClock:new({ source = self._source, logger = self.logger })
-    self._queue = Ring:new({
-        budget = self._budget, logger = self.logger,
-        capacity = self._maximumRecords, maximumBytes = self._maximumBytes,
-    })
+    if not self._fanout then
+        local ok, queue = pcall(Ring.new, Ring, {
+            budget = self._budget, logger = self.logger,
+            capacity = self._maximumRecords, maximumBytes = self._maximumBytes,
+        })
+        if not ok then
+            if Class.isInstance(queue, Ring) then self._queue = queue end
+            error("log_capture_queue_initialization_failed", 2)
+        end
+        self._queue = queue
+    end
 end
 
 --- Reserves capture capacity without sampling time, starting output or freezing format configuration.
@@ -97,11 +120,18 @@ function Capture:new(options)
     for key in next, options do
         assert(key == "budget" or key == "clock" or key == "streamId" or key == "privacy"
             or key == "logger" or key == "level" or key == "maximumRecords"
-            or key == "maximumBytes", "invalid_log_capture_option")
+            or key == "maximumBytes" or key == "fanout", "invalid_log_capture_option")
     end
     local budget, source = options.budget, Clock.validate(options.clock)
     assert(Class.isInstance(budget, Budget), "invalid_log_capture_budget")
     assert(Record._validStream(options.streamId), "invalid_log_stream")
+    local fanout = options.fanout
+    if fanout ~= nil then
+        assert(Class.isInstance(fanout, Fanout), "invalid_log_capture_fanout")
+        assert(fanout._budget == budget and fanout._streamId == options.streamId, "log_fanout_scope_mismatch")
+        assert(not fanout._closing and not fanout._busy and not fanout._captureOwner, "log_fanout_unavailable")
+        assert(options.maximumRecords == nil and options.maximumBytes == nil, "invalid_routed_capture_limits")
+    end
     local level = options.level
     if level == nil then level = "info" end
     assert(Declaration.isLevel(level), "invalid_log_level")
@@ -122,7 +152,8 @@ function Capture:new(options)
         _budget = budget, _source = source, _privacy = privacy, _streamId = options.streamId,
         _level = Capture._levels[level], _maximumRecords = records, _maximumBytes = bytes,
         _entries = {}, _entryCount = 0, _handles = 0, _nextSequence = 0,
-        _busy = false, _closing = false, _disposed = false,
+        _fanout = fanout, _fanoutAttached = false, _busy = false, _closing = false, _disposed = false,
+        _retiring = false,
     }, self)
     assert(Class.isInstance(owner, Capture), "invalid_log_capture_class")
     local admission = budget:reserve({ items = 1 + limits:get("logFamilyDescriptors"),
@@ -137,12 +168,51 @@ function Capture:new(options)
     return owner
 end
 
+--- Checks exact claimed lifecycle identity or the legacy unclaimed convention.
+--- @param identity table? Candidate lifecycle identity; nil selects the unclaimed API.
+--- @return boolean authorized Whether this caller may close or dispose the capture.
+function Capture:_lifecycleAuthorized(identity)
+    if self._lifecycle then return rawequal(self._lifecycle, identity) end
+    return identity == nil
+end
+
+--- Claims exclusive close and disposal control without taking ownership of logger ports.
+--- @param identity table Opaque borrowed lifecycle identity.
+--- @return SyncResult result Claim, ownership, reentrancy, closed-state or fault evidence.
+function Capture:claimLifecycle(identity)
+    if self._disposed or self._retiring then return Capture._results.closed end
+    if self._busy or (self._fanout and self._fanout._busy) then return Capture._results.busy end
+    if type(identity) ~= "table" then return Capture._results.lifecycleIdentity end
+    if self._lifecycle then
+        if rawequal(self._lifecycle, identity) then return Capture._results.accepted end
+        return Capture._results.lifecycle
+    end
+    if self._closing or (self._fanout and self._fanout._closing) then return Capture._results.closed end
+    if self._fault or (self._clock and self._clock._fault) or (self._fanout and self._fanout._fault) then
+        return Capture._results.unknown
+    end
+    self._lifecycle = identity
+    return Capture._results.accepted
+end
+
+--- Releases the exact lifecycle identity unless retryable disposal has started.
+--- @param identity table Exact currently claimed identity.
+--- @return SyncResult result Release or retained-ownership refusal.
+function Capture:releaseLifecycle(identity)
+    if self._disposed then return Capture._results.closed end
+    if self._busy or (self._fanout and self._fanout._busy) then return Capture._results.busy end
+    if not self._lifecycle or not rawequal(self._lifecycle, identity) then return Capture._results.lifecycle end
+    if self._retiring then return Capture._results.pending end
+    self._lifecycle = nil
+    return Capture._results.accepted
+end
+
 --- Allocates a validated independent port without retaining parents or game objects.
 --- @param scope string Complete component path.
 --- @param context SyncLogContext Flattened immutable context.
 --- @return SyncCaptureLogger logger Active scoped handle.
 function Capture:_logger(scope, context)
-    assert(not self._closing, "logging_closed")
+    assert(not self._closing and (not self._fanout or not self._fanout._closing), "logging_closed")
     assert(not self._busy, "log_capture_in_use")
     self._busy = true
     local ok, logger = pcall(Capture._makeLogger, self, scope, context)
@@ -175,7 +245,7 @@ end
 --- @param descriptor table Exact static declaration.
 --- @return SyncCaptureEntry entry Shared declaration and rate owner.
 function Capture:_register(descriptor)
-    assert(not self._closing, "logging_closed")
+    assert(not self._closing and (not self._fanout or not self._fanout._closing), "logging_closed")
     assert(not self._busy, "log_capture_in_use")
     self._busy = true
     local ok, entry = pcall(Capture._intern, self, descriptor)
@@ -216,6 +286,7 @@ function Capture:_enabled(declaration)
     if self._closing or self._busy or self._nextSequence > limits:get("sequenceValue") then return false end
     if self._clock:getFault() then return false end
     if Capture._levels[declaration.level] < self._level then return false end
+    if self._fanout then return Fanout._enabled(self._fanout, declaration.level) end
     local ceiling = self._maximumRecords
     if declaration.level ~= "error" then ceiling = math.floor(ceiling * 0.75) end
     local bytes = self._maximumBytes
@@ -239,18 +310,38 @@ function Capture:_capture(entry, scope, context, values)
     if fields == nil then return Capture._results.values end
     local bytes = Record._measureBase(self._streamId, entry.declaration, scope, context, fieldBytes)
     if bytes > limits:get("logRecordBytes") then return Capture._results.recordCapacity end
-    local ceiling = self._maximumBytes
-    if entry.declaration.level ~= "error" then ceiling = math.floor(ceiling * 0.75) end
-    if bytes > ceiling - self._queue:getBytes() then return Capture._results.full end
+    if self._queue then
+        local ceiling = self._maximumBytes
+        if entry.declaration.level ~= "error" then ceiling = math.floor(ceiling * 0.75) end
+        if bytes > ceiling - self._queue:getBytes() then return Capture._results.full end
+    end
     local record = Record:new({
         streamId = self._streamId, sequence = self._nextSequence, declaration = entry.declaration,
         component = scope, context = context, values = fields, privacy = self._privacy, monotonicSeconds = now,
     })
+    local routed
+    if self._fanout then
+        routed = Fanout._admitFrom(self._fanout, self, record)
+        if not routed.ok then
+            if routed.error == "log_fanout_unknown" then
+                self._closing, self._fault = true, "log_capture_fanout_unknown"
+                self._nextSequence = self._nextSequence + 1
+            end
+            return routed
+        end
+    end
     local consumed, reason = entry.bucket:tryConsume(1)
-    if not consumed then return Result.failure(reason) end
-    assert(self._queue:push(record, record:getScalarBytes()).ok, "log_capture_storage_failed")
+    if not consumed then
+        if routed then
+            self._closing, self._fault = true, "log_capture_rate_commit_failed"
+            self._nextSequence = self._nextSequence + 1
+            return Result.failure("log_capture_unknown", routed.value)
+        end
+        return Result.failure(reason)
+    end
+    if self._queue then assert(self._queue:push(record, record:getScalarBytes()).ok, "log_capture_storage_failed") end
     self._nextSequence = self._nextSequence + 1
-    return Capture._results.accepted
+    return routed or Capture._results.accepted
 end
 
 --- Guards synchronous active capture and contains opaque failures without retaining error objects.
@@ -265,6 +356,8 @@ function Capture:_emit(entry, scope, context, values)
     if Capture._levels[entry.declaration.level] < self._level then return Capture._results.filtered end
     if self._clock:getFault() then return Capture._results.clock end
     if self._nextSequence > limits:get("sequenceValue") then return Capture._results.exhausted end
+    if self._fanout and self._fanout._closing then return Capture._results.closed end
+    if self._fanout and self._fanout._busy then return Capture._results.busy end
     if not self:_enabled(entry.declaration) then return Capture._results.full end
     self._busy = true
     local ok, result = pcall(Capture._capture, self, entry, scope, context, values)
@@ -280,6 +373,7 @@ end
 --- @return SyncResult result Immutable batch or empty/busy/closed failure.
 function Capture:peekBatch()
     if self._disposed then return Capture._results.closed end
+    if self._fanout then return Capture._results.routed end
     if self._busy then return Capture._results.busy end
     if self._queue:getCount() == 0 then return Capture._results.empty end
     self._busy = true
@@ -306,6 +400,7 @@ end
 --- @return SyncResult result Exact-prefix release, or unchanged stale/busy/closed failure.
 function Capture:releaseBatch(batch)
     if self._disposed then return Capture._results.closed end
+    if self._fanout then return Capture._results.routed end
     if self._busy then return Capture._results.busy end
     self._busy = true
     local ok, result = pcall(Capture._releaseBatch, self, batch)
@@ -332,9 +427,13 @@ function Capture:_releaseBatch(batch)
 end
 
 --- Permanently seals admission while keeping pending records readable and releasable.
+--- @param identity table? Exact claimed lifecycle identity, or nil while unclaimed.
 --- @return SyncResult result Successful seal or reentrant refusal.
-function Capture:close()
+function Capture:close(identity)
+    if self._disposed then return Capture._results.accepted end
+    if self._retiring then return Capture._results.closed end
     if self._busy then return Capture._results.busy end
+    if not Capture._lifecycleAuthorized(self, identity) then return Capture._results.lifecycle end
     self._closing = true
     return Capture._results.accepted
 end
@@ -342,12 +441,16 @@ end
 --- Reads a passive caller-owned local status without advancing time or exposing retained records.
 --- @return SyncLogCaptureStatus status Caller-owned passive local observations.
 function Capture:status()
+    local records, bytes = 0, 0
+    if self._queue then records, bytes = self._queue:getCount(), self._queue:getBytes()
+    elseif self._fanout then records, bytes = Fanout._totals(self._fanout) end
+    local closing = self._closing or (self._fanout and self._fanout._closing)
     return {
-        state = self._disposed and "disposed" or (self._closing and "closing" or "open"),
-        records = self._queue and self._queue:getCount() or 0,
-        bytes = self._queue and self._queue:getBytes() or 0,
+        state = self._disposed and "disposed" or (closing and "closing" or "open"),
+        records = records, bytes = bytes,
         handles = self._handles, nextSequence = self._nextSequence,
-        fault = self._fault or (self._clock and self._clock:getFault()),
+        fault = self._fault or (self._fanout and self._fanout._fault) or (self._clock and self._clock:getFault()),
+        lifecycleClaimed = self._lifecycle ~= nil, retiring = self._retiring,
     }
 end
 
@@ -367,20 +470,30 @@ function Capture:_retire()
     end
     if self._clock then self._clock:dispose(); self._clock = nil end
     if self.logger then self.logger:dispose(); self.logger = nil end
-    if self._capacity then self._capacity:release(); self._capacity = nil end
+    if self._capacity then
+        assert(self._capacity:release().ok, "log_capture_reservation_release_failed")
+        self._capacity = nil
+    end
+    if self._fanoutAttached then
+        Fanout._detach(self._fanout, self)
+        self._fanoutAttached = false
+    end
+    self._fanout = nil
     self._source = nil
     self._budget = nil
-    self._disposed = true
+    self._lifecycle, self._retiring, self._disposed = nil, false, true
 end
 
 --- Refuses to discard live ports or pending records and retries failed owned cleanup explicitly.
+--- @param identity table? Exact claimed lifecycle identity, or nil while unclaimed.
 --- @return SyncResult result Complete disposal or explicit pending/handle/busy/cleanup refusal.
-function Capture:dispose()
+function Capture:dispose(identity)
     if self._disposed then return Capture._results.accepted end
     if self._busy then return Capture._results.busy end
+    if not Capture._lifecycleAuthorized(self, identity) then return Capture._results.lifecycle end
     if self._handles > 0 then return Capture._results.handles end
     if self._queue and self._queue:getCount() > 0 then return Capture._results.pending end
-    self._closing, self._busy = true, true
+    self._closing, self._busy, self._retiring = true, true, true
     local ok = pcall(Capture._retire, self)
     self._busy = false
     if not ok then return Capture._results.cleanup end

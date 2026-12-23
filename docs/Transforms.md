@@ -1,6 +1,10 @@
 # Transforms and parenting
 
-> **Status: plan.** `Platform` and `Player` in the examples are demo code.
+> **Status: standalone no-op and spatial transform primitives implemented; entity integration planned.**
+> The common role, standalone no-op value, and bounded spatial hierarchy exist. Worlds,
+> entities, transform components, authority, physics integration, and replication described
+> below are not implemented.
+> `Platform` and `Player` in the examples are demo code.
 
 Every entity exposes `entity.transform`, a common transform interface. Non-spatial classes
 use a no-op transform; spatial classes opt into a hierarchical transform with local position,
@@ -14,6 +18,83 @@ children, `ToWorld`/`ToLocal`, cycle rejection, and change propagation to descen
 The minimal interface and no-op implementation belong to the baseline, without LÖVE or
 `spatial/` dependencies. The hierarchy, attributes and math remain in the **optional**
 spatial module. A class opts in by including the transform component.
+
+## Implemented no-op transform
+
+`statesync.core.TransformBase` defines and validates the common class-owned role.
+`statesync.core.NoopTransform:new()` returns one shared immutable, stateless value with
+no world, entity, logger, or platform dependency. Its zero pose is **not a location**:
+`isNoop()` distinguishes it from a spatial object at the origin. Point and angle
+conversions preserve their inputs; `children()` returns a reusable empty callable
+iterator. All position, rotation, and parenting mutators return `false, "not_spatial"`.
+Ordinary writes to the shared value and iterator are rejected.
+
+```lua
+local NoopTransform = require("statesync.core.NoopTransform")
+local transform = NoopTransform:new()
+assert(transform:isNoop())
+local x, y = transform:toWorld(10, 20) -- unchanged; no location is implied
+local accepted, reason = transform:setPosition(x, y)
+assert(not accepted and reason == "not_spatial")
+```
+
+The primitive is independently usable but is **not attached to entities**, because the
+world/entity runtime does not exist yet. Entity-bound spatial classes, physics bindings,
+and network replication remain planned. See [Testing](Testing.md) for qualification.
+The standalone role/no-op cases pass on Windows LÖVE and Linux standalone/LÖVE;
+the complete local suites pass 559 on each LÖVE host and 553 on Linux standalone.
+An actual plain Lua 5.1 source smoke test also passes without LÖVE, LuaJIT, or LuaSocket.
+These results qualify the primitive, not the planned integration.
+
+## Implemented standalone spatial transform
+
+`statesync.spatial.Transform` implements the common role without requiring LÖVE. Each
+instance reserves its own child slots and borrows a `Budget`; only transforms sharing
+the exact same budget may be linked. This is a resource ownership boundary, **not**
+the planned same-world or authority check. The constructor accepts finite local `x`,
+`y`, `depth`, and `rotation` values (all default to zero), an optional parent logger,
+and `maximumChildren` (default 8, maximum 32). Parent assignment is explicit.
+
+```lua
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local Transform = require("statesync.spatial.Transform")
+
+local budget = Budget:new({ limits = Limits:new({ items = 100 }) })
+local platform = Transform:new({ budget = budget, x = 10, rotation = 90 })
+local rider = Transform:new({ budget = budget, x = 2 })
+assert(rider:setParent(platform, { keepWorld = false }))
+local x, y, depth = rider:getPosition() -- approximately 10, 2, 0
+assert(rider:setParent(nil))            -- preserves the world pose by default
+assert(rider:dispose().ok)
+assert(platform:dispose().ok)
+assert(budget:dispose().ok)
+```
+
+Coordinates compose in the parent's rotated 2D frame, and depths add. Angles are
+degrees normalized to -180 through 180. Point and angle conversion use the current
+world pose. The position setters preserve the current local or world depth respectively
+when omitted. `setParent(parent, { keepWorld = false })` retains the local pose; the
+default preserves the world pose, including when detaching with a nil parent. Setters
+return `true` or `false, reason`; malformed or non-finite constructor options throw.
+Descendant poses and versions are preflighted before mutation, including overflow.
+
+Trees admit at most 64 levels and 256 transforms, with at most 32 direct children per
+transform. Moves reject cycles, exceeded capacities, different budgets, invalid parents,
+and unrepresentable poses without partially changing links. `getVersion()` starts at zero
+and increments on a transform or ancestor change; it never wraps. The reusable `children()`
+iterator does not own its children, and structural mutation may invalidate a traversal.
+
+Dispose each transform only after detaching it and its direct children; linked disposal
+returns `transform_linked`. Disposal is idempotent. If diagnostic cleanup fails,
+`transform_disposal_failed` leaves the transform closed and its reservation held for a
+retry; reentrant cleanup returns `transform_in_use`. Dispose the budget only after all
+transform reservations have been released. These standalone objects do not represent
+entities and do not implement replication, world membership, authority, or physics.
+The standalone-transform checkpoint passed the 573-case Windows and Linux LÖVE suites,
+the 567-case Linux standalone LuaJIT selection, and a plain Lua 5.1 spatial lifecycle
+smoke. These are source tests, not evidence of entity integration or installed-package
+qualification. Later source qualification is reported in [Testing](Testing.md).
 
 ## Universal transform contract
 

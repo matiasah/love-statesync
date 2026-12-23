@@ -15,7 +15,7 @@ local maximumStringBytes = Limits.bootstrap():get("codecStringBytes")
 local maximumBlobBytes = Limits.bootstrap():get("codecBlobBytes")
 
 --- @class SyncByteReader
---- @field protected logger SyncLogger Dedicated reader diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _reservation SyncReservation? Cold input-reference capacity reservation.
 --- @field private _maximumBytes integer Maximum whole retained input string.
 --- @field private _input string Borrowed immutable input, empty when retired/uninitialized.
@@ -24,7 +24,9 @@ local maximumBlobBytes = Limits.bootstrap():get("codecBlobBytes")
 --- @field private _bitsValue integer Unconsumed high bits shifted to the low end.
 --- @field private _remainingBits integer Unconsumed bits in the current byte, zero when aligned.
 --- @field private _error string? First sticky failure, cleared only by a successful reset.
---- @field private _disposed boolean Whether the reader has retired.
+--- @field private _disposed boolean Whether read admission is closed.
+--- @field private _retiring boolean Whether cleanup is active.
+--- @field private _retired boolean Whether all owned resources retired.
 --- @field private _integer64Adapter SyncNativeInteger64|false Optional owned native-value workspace.
 --- @field private _integer64Mode "number"|"cdata" Frozen value representation, including after retirement.
 --- @field private _results table<string, SyncResult> Finite shared immutable parse outcomes.
@@ -56,11 +58,17 @@ function ByteReader._initialize(reader, options, parent)
     reader.logger = LoggerFactory.derive(parent, "ByteReader")
     if options.integer64 == "cdata" then
         local native = require("statesync.codec.backend.NativeInteger64")
-        reader._integer64Adapter = native:new({ budget = options.budget, logger = reader.logger })
+        local ok, adapter = pcall(native.new, native, { budget = options.budget, logger = reader.logger })
+        if not ok then
+            if Class.isInstance(adapter, native) then reader._integer64Adapter = adapter end
+            error("reader_native_initialization_failed", 2)
+        end
+        reader._integer64Adapter = adapter
     end
 end
 
 --- Constructs a reusable input owner without sampling, decoding or retaining peer input.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget, maximumBytes, optional logger and integer64 ("number" by default).
 --- @return SyncByteReader reader Uninitialized reserved reader.
 function ByteReader:new(options)
@@ -78,7 +86,8 @@ function ByteReader:new(options)
     Logger.validate(parent)
     local reader = setmetatable({
         _maximumBytes = maximum, _input = "", _position = 1, _limit = 0,
-        _bitsValue = 0, _remainingBits = 0, _error = "reader_uninitialized", _disposed = false, _integer64Adapter = false,
+        _bitsValue = 0, _remainingBits = 0, _error = "reader_uninitialized", _disposed = false,
+        _retiring = false, _retired = false, _integer64Adapter = false,
         _integer64Mode = options.integer64 or "number",
     }, self)
     assert(Class.isInstance(reader, ByteReader), "invalid_reader_class")
@@ -87,10 +96,7 @@ function ByteReader:new(options)
     reader._reservation = admission.value
     local initialized = pcall(ByteReader._initialize, reader, options, parent)
     if not initialized then
-        if reader._integer64Adapter then reader._integer64Adapter:dispose() end
-        if reader.logger then reader.logger:dispose() end
-        reader._reservation:release()
-        reader._reservation = nil
+        if not pcall(ByteReader.dispose, reader) then error(reader, 0) end
         error("reader_initialization_failed", 2)
     end
     return reader
@@ -487,18 +493,30 @@ function ByteReader:getBitOffset()
     return 8 - self._remainingBits
 end
 
---- Releases input/storage accounting and diagnostics without closing borrowed owners.
+--- Retires nested native storage, diagnostics and reader accounting in retryable order.
 --- @return nil
-function ByteReader:dispose()
-    if self._disposed then return end
+function ByteReader:_retire()
     if self._integer64Adapter then self._integer64Adapter:dispose() end
     self._integer64Adapter = false
-    self.logger:dispose()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "reader_reservation_release_failed")
+        self._reservation = nil
+    end
+    self._retired = true
+end
+
+--- Fences input and retries cleanup without closing borrowed owners.
+--- @return nil
+function ByteReader:dispose()
+    if self._retiring then error("reader_in_use", 2) end
+    if self._retired then return end
     self._input, self._position, self._limit = "", 1, 0
-    self._bitsValue, self._remainingBits, self._error, self._disposed = 0, 0, "reader_closed", true
-    local reservation = assert(self._reservation, "reader_reservation_missing")
-    reservation:release()
-    self._reservation = nil
+    self._bitsValue, self._remainingBits, self._error, self._disposed, self._retiring =
+        0, 0, "reader_closed", true, true
+    local ok = pcall(ByteReader._retire, self)
+    self._retiring = false
+    if not ok then error("reader_disposal_failed", 2) end
 end
 
 return ByteReader

@@ -24,7 +24,7 @@ NoopInstrument._invalid = Result.failure("invalid_metric_value")
 NoopInstrument._operation = Result.failure("invalid_metric_operation")
 
 --- @class SyncNoopMeter:SyncMeter
---- @field protected logger SyncLogger Dedicated diagnostic owner.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _scope string Static instrumentation scope.
 --- @field private _reservation SyncReservation? Owned cold item.
 --- @field private _closing boolean Whether cleanup has fenced declarations.
@@ -55,14 +55,40 @@ function NoopMeter._name(name)
     return name
 end
 
---- Validates optional cold unit/description metadata without retaining it.
---- @param options table? Plain unit/description options; defaults to none.
+--- Validates a dense bounded sequence of strictly increasing finite histogram boundaries.
+--- @param boundaries any Candidate boundary sequence.
+--- @return integer count Number of admitted boundaries.
+function NoopMeter._boundaries(boundaries)
+    assert(type(boundaries) == "table" and getmetatable(boundaries) == nil, "invalid_metric_boundaries")
+    local count, maximumIndex = 0, 0
+    for key in next, boundaries do
+        count = count + 1
+        assert(count <= limits:get("metricHistogramBoundaries"), "metric_boundary_limit")
+        assert(type(key) == "number" and key >= 1 and key < math.huge and key % 1 == 0,
+            "invalid_metric_boundaries")
+        if key > maximumIndex then maximumIndex = key end
+    end
+    assert(maximumIndex == count, "invalid_metric_boundaries")
+    local previous
+    for index = 1, count do
+        local value = rawget(boundaries, index)
+        assert(type(value) == "number" and value > -math.huge and value < math.huge
+            and value == value and (previous == nil or value > previous), "invalid_metric_boundaries")
+        previous = value
+    end
+    return count
+end
+
+--- Validates optional cold unit, description and histogram boundaries without retaining them.
+--- @param options table? Plain declaration options; defaults to none.
+--- @param kind "counter"|"gauge"|"histogram"? Metric kind; defaults to non-histogram validation.
 --- @return nil
-function NoopMeter._metadata(options)
+function NoopMeter._metadata(options, kind)
     if options == nil then return end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_metric_options")
     for key in next, options do
-        assert(key == "unit" or key == "description", "invalid_metric_option")
+        assert(key == "unit" or key == "description" or (key == "boundaries" and kind == "histogram"),
+            "invalid_metric_option")
     end
     if options.unit ~= nil then
         assert(type(options.unit) == "string" and #options.unit <= limits:get("metricUnitBytes")
@@ -71,6 +97,7 @@ function NoopMeter._metadata(options)
     if options.description ~= nil then
         assert(Utf8.validate(options.description, limits:get("metricDescriptionBytes")), "invalid_metric_description")
     end
+    if options.boundaries ~= nil then NoopMeter._boundaries(options.boundaries) end
 end
 
 --- Validates bounded semantic string labels without capturing values or interning series.
@@ -90,6 +117,7 @@ function NoopMeter._attributes(attributes)
 end
 
 --- Admits one diagnostic owner while leaving all metric aggregation disabled.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget, required static name and optional logging parent.
 --- @return SyncNoopMeter meter Open independently owned factory.
 function NoopMeter:new(options)
@@ -112,8 +140,10 @@ function NoopMeter:new(options)
     meter._reservation = admission.value
     local initialized, logger = pcall(LoggerFactory.derive, parent, "NoopMeter")
     if not initialized then
-        meter._reservation:release()
-        meter._reservation = nil
+        meter._closing, meter._retiring = true, true
+        local retired = pcall(NoopMeter._retire, meter)
+        meter._retiring = false
+        if not retired then error(meter, 0) end
         error("meter_initialization_failed", 2)
     end
     meter.logger = logger
@@ -128,7 +158,7 @@ end
 function NoopMeter:_create(name, options, kind)
     assert(not self._closing, "meter_closed")
     NoopMeter._name(name)
-    NoopMeter._metadata(options)
+    NoopMeter._metadata(options, kind)
     return NoopMeter._instruments[kind]
 end
 
@@ -150,7 +180,7 @@ end
 
 --- Declares a disabled signed finite distribution observation.
 --- @param name string Static bounded metric name.
---- @param options table? Unit/description; defaults to none.
+--- @param options table? Unit, description and optional histogram boundaries; defaults to none.
 --- @return SyncNoopMetricInstrument histogram Shared disabled histogram capability.
 function NoopMeter:createHistogram(name, options)
     return self:_create(name, options, "histogram")
@@ -165,8 +195,10 @@ end
 --- Retires the diagnostic resource before releasing admitted metadata.
 --- @return nil
 function NoopMeter:_retire()
-    self.logger:dispose()
-    self._reservation:release()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "meter_reservation_release_failed")
+    end
     self._reservation, self._disposed = nil, true
 end
 

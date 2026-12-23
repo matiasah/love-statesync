@@ -8,10 +8,11 @@ local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 
 --- @class SyncNativeInteger64
---- @field protected logger SyncLogger Dedicated integer workspace diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _reservation SyncReservation? Owned fixed workspace admission.
 --- @field private _storage ffi.cdata*|false Owned mutable union, never returned.
 --- @field private _disposed boolean Whether the workspace has retired.
+--- @field private _retiring boolean Whether cleanup is active.
 --- @field private _storageType ffi.ctype* Shared eight-byte union type.
 --- @field private _signedType ffi.ctype* Exact accepted signed scalar type.
 --- @field private _unsignedType ffi.ctype* Exact accepted unsigned scalar type.
@@ -42,6 +43,7 @@ function NativeInteger64._initialize(owner, parent)
 end
 
 --- Reserves one fixed native workspace without exposing it or loading a byte backend.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget and optional parent logger.
 --- @return SyncNativeInteger64 owner Open reusable workspace.
 function NativeInteger64:new(options)
@@ -51,17 +53,14 @@ function NativeInteger64:new(options)
     local parent = options.logger
     if parent == nil then parent = options.budget.logger end
     Logger.validate(parent)
-    local owner = setmetatable({ _storage = false, _disposed = false }, self)
+    local owner = setmetatable({ _storage = false, _disposed = false, _retiring = false }, self)
     assert(Class.isInstance(owner, NativeInteger64), "invalid_integer64_class")
     local admission = options.budget:reserve({ items = 1, bytes = 8 })
     assert(admission.ok, "integer64_capacity_unavailable")
     owner._reservation = admission.value
     local initialized = pcall(NativeInteger64._initialize, owner, parent)
     if not initialized then
-        if owner.logger then owner.logger:dispose() end
-        owner._storage = false
-        owner._reservation:release()
-        owner._reservation = nil
+        if not pcall(NativeInteger64.dispose, owner) then error(owner, 0) end
         error("integer64_initialization_failed", 2)
     end
     return owner
@@ -113,15 +112,26 @@ function NativeInteger64:join(low, high, signed)
     return storage.unsignedValue
 end
 
---- Retires owned accounting/storage without claiming synchronous native RSS reclamation.
+--- Retires diagnostic, workspace and accounting in retryable order.
+--- @return nil
+function NativeInteger64:_retire()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    self._storage = false
+    if self._reservation then
+        assert(self._reservation:release().ok, "integer64_reservation_release_failed")
+        self._reservation = nil
+    end
+end
+
+--- Fences use and retries cleanup without claiming synchronous native RSS reclamation.
 --- @return nil
 function NativeInteger64:dispose()
-    if self._disposed then return end
-    self.logger:dispose()
-    self._storage, self._disposed = false, true
-    local reservation = assert(self._reservation, "integer64_reservation_missing")
-    reservation:release()
-    self._reservation = nil
+    if self._retiring then error("integer64_in_use", 2) end
+    if not self._reservation then return end
+    self._disposed, self._retiring = true, true
+    local ok = pcall(NativeInteger64._retire, self)
+    self._retiring = false
+    if not ok then error("integer64_disposal_failed", 2) end
 end
 
 return NativeInteger64

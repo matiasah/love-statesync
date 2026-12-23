@@ -24,7 +24,7 @@ PrimitiveType._codes = {
     float64 = 7, string = 8, blob = 9, bytes = 10, uint64 = 11, int64 = 12, bits = 13,
 }
 
---- Rejects mutation without maintaining a global instance registry.
+--- Rejects mutation of an immutable primitive declaration.
 --- @param _self SyncPrimitiveType Target immutable value, ignored.
 --- @param _key any Attempted field, ignored.
 --- @param _value any Attempted value, ignored.
@@ -85,7 +85,7 @@ function PrimitiveType.new(_self, options)
     local value = setmetatable({}, {
         __index = state, __newindex = PrimitiveType.__newindex, __metatable = PrimitiveType,
     })
-    return WireType.validateRole(value)
+    return WireType._qualify(value)
 end
 
 --- Reads intrinsic bit bounds without rounding away packed-field information.

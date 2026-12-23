@@ -1,13 +1,14 @@
 # Structured logging, adapters and formats
 
-> **Status: active capture and standalone memory output implemented; route composition planned.**
+> **Status: active capture, bounded fan-out and a limited memory-route pump implemented.**
 > Core `Logger`, `LogSite`, `NoopLogger`, immutable site declarations/scalar/context capture,
 > canonical record snapshots/batches, bounded structured history, text/JSON Lines/logfmt encoders,
 > format-profile selection, `LogFormatter`/`LogAdapter` roles and asynchronous
-> `MemoryLogAdapter` exist. `LogCapture` now supplies concrete active scoped ports,
-> automatic capture privacy, shared site rates and a bounded non-evicting handoff queue.
-> Telemetry construction, fan-out route composition and external output remain plans.
-> Library-wide Telemetry/pipeline integration does not yet exist. The finite cross-host
+> `MemoryLogAdapter` exist. `LogCapture` supplies concrete active scoped ports,
+> automatic capture privacy and shared site rates. It can use a standalone handoff queue
+> or synchronously admit records to a `LogFanout` with independently bounded routes.
+> A scoped Telemetry host can drive a borrowed routed capture and memory-route pump;
+> full adapter scheduling and external output remain plans. The finite cross-host
 > encoder/package checkpoint passes; historical intermittent VM allocation causes remain
 > unresolved rather than being attributed to formatting or claimed fixed.
 > A metadata-only matrix later failed Linux's existing FFI flags heap guard. The subsequent
@@ -327,11 +328,45 @@ to filtered success or stringified. `formatInfo()` remains a passive read.
 The internal `_freeze()` hook captures an immutable frozen snapshot and the borrowed
 custom provider, if any; it is idempotent and rejects subsequent configuration, even an
 equivalent selection, with `logging_configuration_locked`. There is no public reset.
-The future `Telemetry` constructor must call this hook after validating its declarations
-and before publishing runtime ownership or invoking external providers. **That constructor
-integration is not implemented yet.** Creating bootstrap `NoopLogger` or `NoopMeter`
+The scoped `Telemetry` constructor calls this hook after validating its declarations
+and before publishing runtime ownership. Creating bootstrap `NoopLogger` or `NoopMeter`
 handles does not freeze the profile. Tests restore fixture-owned private state only;
 games cannot use that as a supported unfreeze API.
+
+### Implemented library-selected batch formatting
+
+`Logging:formatBatch(batch, writer)` appends an immutable ordered `LogRecordBatch` to a
+caller-owned bounded, byte-aligned `ByteBuilder` using the single library-wide selected
+formatter. Omit configuration for the default text profile, or configure `jsonl`,
+`logfmt` or one class-based custom formatter before the first freeze. The call freezes
+the selection after preflight, uses the same profile for every record, and returns a
+`Result` containing the frozen format metadata on complete formatting. It does not reset
+or finalize the builder, admit an adapter write, perform I/O or prove delivery. The caller
+must reserve output capacity and account for the finalized byte string separately.
+
+Preflight rejects invalid batch/builder roles, unavailable or unaligned output, and a
+multi-record batch with `record` framing; these failures do not start formatting. For
+`record` framing, format one record per builder so the boundary is preserved. Once
+formatting starts, an exception, malformed formatter result, formatter failure or invalid
+writer state returns `log_batch_format_failed`; `value.index` identifies the failed
+record when known and `value.reason` is a stable code. The builder is asked to reject,
+so a conforming builder cannot finalize a partial batch until reset. Failure of that
+rejection returns `log_batch_writer_rejection_failed`; the caller must quarantine the
+builder rather than use its output. The selected profile stays frozen after a formatting
+failure. Concurrent or recursive formatting fails `logging_format_in_use`, including
+attempts to change configuration from a builder or formatter callback.
+
+Role validation alone cannot establish that a game-supplied builder actually enforces
+sticky rejection or that a game-supplied formatter honors its framing, bounded work or
+non-I/O contract. Those providers require independent qualification. The existing
+`codec.ByteWriter` and the three built-in formatters are covered by focused tests.
+
+```lua
+local Logging = require("statesync.telemetry.logging.Logging")
+local formatted = Logging:formatBatch(batch, writer)
+if not formatted.ok then return formatted end
+local bytes = writer:finish() -- caller owns the bounded writer and resulting string
+```
 
 ### Implemented JSON Lines byte encoder
 
@@ -383,8 +418,8 @@ Encoding allocates bounded temporary/output strings and is not an ordinary zero-
 path. Record logical bytes are not encoded bytes or native/retained memory admission.
 The worst-control 8,192-logical-byte fixture fits a 64 KiB builder on both real backends;
 each caller must still provision/check its actual capacity and resource budget.
-Active capture/privacy is separately implemented below. Route ownership and automatic
-use of the library-selected formatter remain implementation gates.
+Active capture/privacy is separately implemented below. Routes do not yet automatically
+call the library-selected batch formatter or deliver bytes to external sinks.
 Current source has functional JSONL coverage on both backends, actual Windows/Linux
 hosts and installed plain Lua 5.1, including real comma-decimal rendering. The finite
 Windows496x3/Linux496/standalone490 checkpoint passes the original heap guards; it
@@ -400,7 +435,7 @@ open byte-aligned `ByteBuilder`, append one complete LF-terminated frame, and ne
 reset/finalize output, select/freeze configuration, sample clocks, apply game redaction
 or own queues/I/O. Partial output poisons the builder until explicit reset; formatting
 success does not mean admission or delivery. All three are direct module APIs while
-automatic Telemetry construction remains unimplemented.
+automatic Telemetry pipeline composition remains unimplemented.
 
 Text emits the [uniform human layout](#formats-and-interoperability). UTC comes only
 from the supplied canonical `timestampUnixNano`; the internal `LogTime` helper splits
@@ -722,25 +757,66 @@ assert(nextPage.ok, nextPage.error)
 assert(history:dispose().ok)
 ```
 
+### Implemented route-local pending queue
+
+`statesync.telemetry.logging.LogRouteQueue` provides one independently bounded
+pending queue of immutable `LogRecord` values. It is a building block, not the
+automatic fan-out scheduler, `Telemetry`, an adapter, or an output destination.
+Construct it with a borrowed `budget` and a fixed `streamId`. Optional `logger`
+defaults to the budget logger. `maximumRecords` defaults to 1024 (range 4–1024),
+and `maximumBytes` defaults to 1,048,576 (range 1–1,048,576). It reserves one
+component item plus the ring's full configured item and logical-byte capacity.
+
+The fixed `maximumBatchRecords` (default 64, range 1–64), `maximumBatchBytes`
+(default 65,536, range 1–65,536), and `maximumRecordBytes` (default the lesser of
+8,192 and the batch byte ceiling) can be selected to fit a known structured
+destination. A record larger than the individual bound is rejected before enqueue;
+all bounds count canonical logical bytes, not heap size or encoded output bytes.
+
+| API | Actual behavior |
+| --- | --- |
+| `admit(record)` | Admit a canonical record in the fixed stream with strictly increasing sequence, or return an explicit failure. Non-errors can use at most 75% of each queue bound; errors can use the entire bound. Admission means only this queue accepted responsibility, not delivery or another queue's acceptance. |
+| `peekBatch()` | Copy a bounded immutable oldest prefix without releasing records or progressing a destination. |
+| `releaseBatch(batch)` | Verify the entire current prefix by record identity before releasing it. A stale batch changes nothing. Release itself is not a delivery acknowledgment. |
+| `close()` | Permanently fence new admissions while retaining pending records for explicit handling. |
+| `status()` | Return passive queue counts, bytes, last admitted sequence, state, and any safe internal fault. |
+| `dispose()` | Refuse pending records. Retry owned cleanup after failure without disposing the borrowed budget or diagnostic parent. |
+
+Sequences may have gaps, but duplicates and regressions are refused even after a
+queue drains. An unexpected interruption during admission or release fences the
+queue and reports `log_route_unknown`; inspect the retained prefix rather than
+assuming zero effects or blindly replaying it. Queue cleanup failures report
+`log_route_disposal_failed` and retain remaining obligations for retry.
+
+Records must already satisfy the capture owner's privacy policy; the queue itself
+does not validate game privacy declarations, apply rate limits, attach adapters,
+drive asynchronous writes, perform fan-out, expire old records, or provide flush
+barriers. A focused interoperability test keeps a prefix charged while the real
+memory adapter writes it and releases it only after successful terminal evidence.
+
 ### Implemented active capture
 
 `statesync.telemetry.logging.LogCapture` owns actual active capture and bounded
-handoff, independently of the still-planned route scheduler and root Telemetry facade.
+handoff or immediate fan-out independently of the memory-route pump. It can be
+explicitly supplied to the [scoped Telemetry host](Telemetry.md#active-memory-route-logging).
 Its concrete `CaptureLogger` and bound `LogSite` implement the existing core roles;
 this is not a no-output alias. No formatter, sink, platform module or I/O is imported.
 It does not freeze library-wide format configuration or accept per-object formats.
 
 Construct with required `budget`, concrete `clock` and reviewed `streamId`; optional
 `privacy` is a `core.LogPrivacy` immutable definition, `logger` is a diagnostic parent
-(default the budget logger), and fixed `level` defaults to `info`. `maximumRecords`
-defaults to1024, range4–1024; `maximumBytes` defaults to1,048,576, range1–1,048,576.
-Smaller byte ceilings can explicitly refuse every otherwise valid record.
+(default the budget logger), and fixed `level` defaults to `info`. With no `fanout`,
+`maximumRecords` defaults to1024, range4–1024; `maximumBytes` defaults to1,048,576,
+range1–1,048,576. Smaller byte ceilings can explicitly refuse every otherwise valid
+record. Alternatively, pass a same-budget, same-stream `fanout` and configure its
+route/global bounds there; capture rejects standalone `maximumRecords`/`maximumBytes`
+overrides in that mode.
 Construction does not sample the borrowed clock. Diagnostics remain out-of-band by
 default; do not make a logging owner's diagnostics recursively feed itself.
 
 Cold admission reserves257 metadata/component items and1,048,576 logical metadata
-bytes (256 declarations at a conservative4096-byte ceiling), plus the ring's full
-configured count/byte capacity. Each independent logger additionally reserves257
+bytes (256 declarations at a conservative4096-byte ceiling), plus the standalone ring's
+full configured count/byte capacity when no fanout is bound. Each independent logger additionally reserves257
 items (itself plus its bounded256 possible cached sites), its scope bytes and full
 logical context bytes. At most256 independent loggers can coexist per capture.
 Each distinct static site additionally owns the existing TokenBucket's item, guarded
@@ -754,18 +830,41 @@ budgets, not physical heap or encoded-byte promises. No pending record is evicte
 | `logger:withContext(context)` | Derive additional noncolliding immutable scalar context without changing scope. |
 | `logger:site(descriptor)` | Snapshot and intern exact static metadata. Matching names share one rate owner across all scopes; conflicting declarations fail. Additional privacy exclusions apply even to absent optional fields. At most256 names exist per capture generation. Repeated registration on one logger reuses its port. |
 | `site:isEnabled()` | Passive severity, clock-fault, count and known-byte availability hint; no time observation or dynamic-value traversal. It does not reserve remaining bytes or predict rate replenishment. |
-| `site:emit(values?)` | Check filtered/closed/count conditions before inspecting values. Observe guarded time, update the shared site's rate and capture immutable declared scalars before exact byte admission. Default aggregate rate is10/s, burst20. Invalid inputs and refused admission consume neither sequence nor tokens. Success means pending capture only. |
-| `peekBatch()` | Return a Result carrying a copied immutable oldest prefix, at most64 records/65,536 logical bytes. Empty returns `log_capture_empty`. Repeated peeks do not consume ownership, advance time or imply destination acceptance. |
-| `releaseBatch(batch)` | Verify the entire current prefix by record identity before removing anything. A stale/foreign/reordered prefix returns `stale_log_batch` unchanged. This is explicit release of capture responsibility, **not** a sink or durability acknowledgment. |
-| `close()` | Permanently seal emission and new ports; pending batches remain readable/releasable and existing ports remain disposable. |
-| `status()` | Caller-owned passive state/count/bytes/live-loggers/next-sequence/safe-fault snapshot. |
+| `site:emit(values?)` | Check filtered/closed/count conditions before inspecting values. Observe guarded time, update the shared site's rate and capture immutable declared scalars before exact byte admission. Default aggregate rate is10/s, burst20. Invalid inputs and known all-route refusals consume neither sequence nor tokens. Standalone success means pending capture; routed success carries full or partial local fan-out evidence, never output delivery. |
+| `peekBatch()` | In standalone mode return a copied immutable oldest prefix, at most64 records/65,536 logical bytes. Empty returns `log_capture_empty`; routed mode returns `log_capture_routed`. Peeking does not release ownership or advance a destination. |
+| `releaseBatch(batch)` | In standalone mode verify and release the entire current identity prefix; stale prefixes return `stale_log_batch`. Routed mode returns `log_capture_routed`; release each route through its fanout instead. Neither release is a delivery acknowledgment. |
+| `claimLifecycle(identity)`, `releaseLifecycle(identity)` | Claim or release exact exclusive close/disposal control; this does not own producer ports. |
+| `close(identity?)` | Permanently seal emission and new ports; pending batches remain readable/releasable and existing ports remain disposable. Supply the exact identity while claimed. |
+| `status()` | Caller-owned passive state/count/bytes/live-loggers/next-sequence/safe-fault snapshot, plus lifecycle claim and cleanup state. In routed mode count and bytes sum all pending route deliveries, including repeated references to the same record. |
 | `logger:dispose()` | Release this logger's context/site capacity without closing children, the capture or already retained records. Later bound-site emission returns `logging_closed`. |
-| `dispose()` | Refuse live logger ports (`log_capture_handles`) or pending records (`log_capture_pending`). Never discard them implicitly. Retry owned rate/queue/clock/diagnostic cleanup; leave borrowed clock/budget/parent alive. |
+| `dispose(identity?)` | Refuse live logger ports (`log_capture_handles`) or standalone pending records (`log_capture_pending`). Retry owned rate/queue/clock/diagnostic cleanup. A routed capture detaches without disposing the borrowed fanout or discarding its pending records; borrowed clock/budget/parent remain alive. Supply the exact identity while claimed. |
+
+`claimLifecycle(identity)` borrows one opaque table identity for exclusive `close` and
+`dispose` control. Reclaiming the same identity is idempotent; another identity, or a
+missing/stale identity on an open claimed capture, gets `log_capture_lifecycle_owned`.
+An invalid identity gets `invalid_log_capture_lifecycle`. An unclaimed capture keeps
+the existing no-identity API. A closed, retiring or disposed capture cannot be newly
+claimed; a new claim on a known capture, clock or fanout fault returns
+`log_capture_unknown`. An idempotent reclaim only confirms identity, not continuing
+health or admission availability. Claim or
+release during a guarded capture or fanout operation returns `log_capture_in_use`.
+`releaseLifecycle(identity)` does not close the capture or retire its independent logger
+ports. It refuses with `log_capture_pending` after a partial disposal, so the exact owner
+must retry disposal until it succeeds; successful disposal clears the claim. Unclaimed
+partial disposal remains retryable without an identity. `status().lifecycleClaimed` and
+`status().retiring` expose passive state without exposing the identity. The lease retains
+one borrowed identity reference and does not copy the token or add a reservation.
+
+This is a cooperative lifecycle lease, not an exclusive producer claim: existing or
+new logger ports can still emit until capture or fanout admission is fenced. It does not
+keep the separately borrowed clock, budget or fanout alive, prevent source faults, or
+attach the capture to Telemetry. Owners must coordinate those independent lifetimes.
 
 Nonerror admissions cannot exceed `floor(0.75 * maximumRecords)` or
 `floor(0.75 * maximumBytes)` **including all currently pending traffic**. Errors can
 use the full bounds, but are still refused when genuinely full. Neither count nor byte
-refusals burn rate credit or sequence. Each generation starts at sequence0; it admits
+refusals burn rate credit or sequence. Each fresh generation starts at sequence0; a capture attached to an already-used fanout
+continues after its last accepted or uncertain sequence. It admits
 the exact48-bit maximum once and thereafter returns `log_sequence_exhausted`, never
 wraps/restarts after draining. Clock faults latch across all sites through the common
 capture guard; a recovered-looking provider cannot revive that owner generation.
@@ -815,11 +914,404 @@ interoperability test retains capture ownership until the actual memory write su
 External batch views are immutable caller-owned values and may outlive capture release;
 their retention is not counted as remaining capture ownership.
 
-This helper deliberately does not claim per-route/global fan-out admission, age-based
-expiry, round-robin route service, asynchronous captured queue flush/stop or Telemetry
-format freeze. Those remain the route owner's work, not responsibilities delegated to
-game callbacks or hidden inside a site. The host manually pumps existing adapters and
-the shared CompletionQueue until that owner is implemented.
+The standalone handoff does not itself perform fan-out. The optional routed mode below
+implements immediate per-route/global admission. The optional memory-route pump below
+provides bounded round-robin service and limited captured flush/all-route stop barriers,
+not age-based expiry or independent format freeze. A configured Telemetry host can
+drive the pump; its caller separately drives the shared CompletionQueue.
+
+### Implemented bounded immediate fan-out
+
+`statesync.telemetry.logging.LogFanout` owns one through eight named
+`LogRouteQueue` instances in declaration order. It reserves one component item plus
+one item per route, in addition to each queue's own reservation. It borrows the common
+`budget` and a diagnostic parent, and fixes the `streamId` at construction. Route
+options are copied and validated before resources are acquired; names are unique fixed
+ASCII identifiers. Each route accepts the count, byte and batch options described
+above. Global pending limits default to 4,096 route deliveries and 4,194,304 logical
+bytes; `maximumRecords` and `maximumBytes` may lower them, but not exceed them.
+
+`admit(record)` synchronously attempts each independent route in declaration order.
+The global limits count each admitted route reference separately. Both global and
+per-route count/byte bounds reserve the final 25% for errors. Success carries immutable
+`value` evidence with `outcome = "accepted"` or `"partial"`, accepted/rejected/unknown/
+unattempted counts, and a read-only `routes` list containing each route's name,
+outcome and safe refusal reason. Read details by numeric index from 1 through `count`;
+the immutable lookup is not a Lua 5.1 `ipairs` array. No route accepted returns `log_fanout_unavailable`
+with `"rejected"` evidence. Known complete refusal does not consume the sequence;
+any accepted route does, so do not replay a partially accepted record to the group.
+Admission is local pending memory, not delivery, persistence or sink acceptance.
+
+An uncertain route mutation returns `log_fanout_unknown`, marks later routes
+`"unattempted"`, and fences further admission; inspect retained route prefixes rather
+than blindly replaying. Unexpected errors outside per-route evidence also fence the
+fanout and return `log_fanout_unknown`. `peekBatch(name)` and `releaseBatch(name, batch)`
+operate on one fixed route; release requires an exact current identity prefix and is not
+a delivery acknowledgment. `status()` returns passive global and per-route counts,
+bytes, state, last sequence, fault, and whether a capture is attached. `close()` fences
+admission without dropping records; `dispose()` refuses pending records and retries
+cleanup after failure.
+
+To bind an active producer, pass `fanout = fanout` to `LogCapture:new`. The binding is
+exclusive and requires the exact same `budget` and `streamId`. While attached, manual
+`fanout:admit`, `close`, and `dispose` return `log_fanout_owned`; route peeks and explicit
+releases remain available to the host unless a route consumer has claimed them as described
+below. A failed constructor or cleanup retains that
+binding until its owner is successfully retired. After all capture loggers are disposed,
+retiring the capture detaches it; pending routes remain owned by the fanout. Captured
+records receive the capture's privacy and shared rate policy before fan-out. Manually
+admitted records must already satisfy the caller's privacy policy. An uncertain host
+release fences the bound producer too: its status reports the route fault and closing
+state, and new loggers, sites, and emissions are refused.
+
+```lua
+local Fanout = require("statesync.telemetry.logging.LogFanout")
+local Capture = require("statesync.telemetry.logging.LogCapture")
+local fanout = Fanout:new({
+    budget = budget, streamId = "local-1",
+    routes = {
+        { name = "memory", maximumRecords = 8, maximumBytes = 65536 },
+        { name = "secondary", maximumRecords = 8, maximumBytes = 65536 },
+    },
+})
+local capture = Capture:new({ budget = budget, clock = clock, streamId = "local-1", fanout = fanout })
+local logger = capture:getLogger("Server")
+local site = logger:site({
+    name = "server.queue", level = "info", message = "Work admitted",
+    fields = { queued = { type = "number" } },
+})
+local result = site:emit({ queued = 3 })
+assert(result.ok, result.error)
+-- result.value.outcome can be "accepted" or "partial".
+-- The host must submit each route prefix to its adapter and resolve its outcome.
+```
+
+The host retains responsibility for each prefix until its chosen destination's terminal
+outcome is resolved; after explicitly releasing all prefixes and assuring that no manual
+peek remains in use, abandon manual peeks on each route and dispose logger, capture and
+fanout in that order. Fanout itself does not attach or schedule adapters; the separate
+limited memory-route pump below can take exclusive ownership and supplies bounded captured
+flush and all-route stop barriers. Neither provides automatic failed-delivery replay,
+queue-age expiry, format freezing or automatic Telemetry construction.
+
+### Exclusive local consumer ownership
+
+The fanout and concrete memory adapter expose independent, explicit ownership primitives;
+they do not automatically bind to each other. `consumer` is a
+non-nil table used as an identity, compared with `rawequal` and retained until detachment.
+It is a coordination mechanism for cooperating Lua code, not a security boundary against
+direct access to private Lua fields or bypasses of documented methods. Claims refuse
+unresolved manual peeks; the host must still coordinate all manual peek holders and
+external delivery before releasing or explicitly abandoning them.
+
+| API | Actual behavior |
+| --- | --- |
+| `fanout:claimRoute(name, consumer)` | Exclusively claim one route. An existing claim, even by the same identity, is refused. An unresolved manual peek returns `log_route_consumer_pending`. Producers and other unclaimed routes remain independent. |
+| `fanout:fenceAdmission(consumer)` | Permanently fence new admissions, even with capture attached, only when that exact consumer claims every route and no guarded operation or relevant owner fault prevents a clean fence. |
+| `fanout:peekBatch(name, consumer?)` | When claimed, only the exact consumer can peek. Its first successful peek leases the immutable prefix; repeated peeks return that same batch. Unclaimed peeks continue to return current prefixes and advance a bounded per-route high-water mark. |
+| `fanout:captureRouteWatermarks(consumer)` | Atomically snapshot the last admitted sequence on each route claimed by that exact consumer, without closing capture or granting a lease. |
+| `fanout:peekBatchThrough(name, watermark, consumer)` | With the exact claimed consumer, lease a bounded exact queue prefix through the inclusive captured watermark, never including a later record. |
+| `fanout:releaseBatch(name, batch, consumer?)` | When claimed, require both the exact identity and its exact leased batch. Unclaimed releases never clear manual peek tracking. Release is the caller's explicit responsibility decision, not proof of downstream acceptance. Interrupted or failed release retains tracking or the lease. |
+| `fanout:returnBatch(name, batch, consumer)` | Return the exact claimed lease without removing records, only after all holders are unable to use it and the consumer has proved every downstream effect is absent. It refuses a faulted fanout. This is an explicit caller assurance, not a way to abandon pending or uncertain delivery. |
+| `fanout:abandonRoutePeeks(name)` | Clear unclaimed manual peek tracking without releasing records. Call only when all manual peek holders are known unable to use their batches and no associated downstream effect is pending or uncertain. Claimed routes refuse this operation. |
+| `fanout:detachRoute(name, consumer)` | Require the exact identity and no outstanding lease; otherwise retain the claim for retry. Closure does not prevent detachment. Disposal refuses any claimed route, even an empty one. |
+| `memory:claimConsumer(consumer)` | Claim an idle `MemoryLogAdapter`; a pending write/control operation or another claim prevents it. |
+| `memory:start(options?, consumer?)`, `writeBatch(batch, options?, consumer?)`, `flush(options?, consumer?)`, `stop(options?, consumer?)`, `update(consumer?)` | When claimed, require the exact consumer; manual calls and other identities return `log_adapter_consumer_owned`. Observation through `describe`, `status`, and `readPage` remains available. |
+| `memory:detachConsumer(consumer)` | Require the exact identity, no pending operation and disposal of every claimed caller-owned control/write handle, including one returned in a failure `Result`. Return `log_adapter_in_use` or `log_adapter_consumer_handles` without detaching while obligations remain. Adapter disposal also refuses an active claim. |
+
+Manual peek tracking uses one greatest exposed sequence per fixed route, not a list of
+batch objects. Multiple peeks remain possible, including a longer prefix after additional
+admissions. No release clears this mark: another overlapping snapshot may still be in
+flight even after the whole prefix is removed. Inspect
+`status().routes[index].manualPeekThrough` without progressing the route. Before a claim
+or disposal, call `abandonRoutePeeks` only after every manual peek holder and associated
+delivery is known resolved, including duplicate or stale snapshots. This explicit assurance
+cannot be checked by the library; never give it while effects remain pending or uncertain.
+
+Malformed route peek or release results are contained as `log_fanout_unknown`; the fanout
+fences admission, records the safe fault and clears its busy guard. Any existing manual
+tracking or claimed lease remains owned. The fault is not evidence that a release had no
+effect, and retry is safe only when the caller can prove the relevant outcome.
+
+Claimed memory adapters retain at most one control and one write handle reference. A new
+operation in a slot requires the previous handle in that slot to have been disposed, so
+handle tracking stays bounded. A failure result with a handle transfers that handle to
+the consumer exactly as before; the consumer must still drive publication and dispose it.
+Neither detachment nor a terminal handle automatically resolves a route lease. The
+consumer must classify effects before releasing the exact prefix; uncertain outcomes must
+remain retained, not be blindly replayed or abandoned. This mechanism only protects
+`LogFanout` routes and `MemoryLogAdapter` through their documented APIs; other adapter
+classes require their own equivalent integration before use by a future scheduler.
+
+### Claimed all-route admission fence
+
+`fenceAdmission(consumer)` is a bounded, permanent producer-admission fence, not a drain
+or delivery receipt. It requires the same exact consumer identity to own **every** fixed
+route, including empty routes. A partial owner, an unclaimed route or an equal-but-distinct
+table returns `log_route_consumer_owned`; a non-table identity returns
+`invalid_log_consumer`. It does not acquire or transfer claims. It preserves all queued
+records, existing exact leases and the attached capture, and does not reserve additional
+budget or start adapter work. Calls are idempotent while the same identity still owns
+every route; detachment does not reopen admission and prevents subsequent reclaims.
+
+The fence returns `log_fanout_in_use` without changing admission while the fanout or
+attached capture is in a guarded operation. Retry after that operation completes. An
+emission interrupted before entering the capture guard may instead observe the completed
+fence and return a closed-admission error; it cannot admit records past the fence. A
+latched fanout, route, capture or capture-clock fault returns `log_fanout_unknown`,
+not a clean-fence success. Any earlier uncertain admission still requires explicit
+handling; this method does not relabel it as absent or delivered. Once the fence succeeds,
+the exact owner can separately snapshot watermarks and resolve retained leases, and the
+capture may later detach without reopening admission. Existing `close()` behavior remains
+unchanged: it still refuses while a capture is attached.
+
+The limited pump below invokes this fence for stop using its private consumer identity.
+A subset-route pump cannot stop the shared producer: it must own every route before
+sealing global admission.
+
+### Claimed route watermarks and bounded leases
+
+`captureRouteWatermarks(consumer)` takes one guarded observation of all routes currently
+claimed by that exact identity, in fanout declaration order. It returns an immutable,
+caller-owned value with `streamId`, `count`, and indexed `routes`: each entry has a
+`name` and an inclusive `watermark`. The watermark is the last sequence admitted to
+that route, or nil if it has never admitted one. Different routes can have different
+watermarks after partial fanout admission. An empty queue retains its previous admitted
+watermark; it does not reset the stream. A faulted fanout or route refuses the snapshot,
+and reentrant capture or admission returns `log_fanout_in_use`. Snapshot construction
+failure returns `log_fanout_snapshot_failed` without closing or changing the fanout.
+
+After capture, `peekBatchThrough(name, watermark, consumer)` leases only the oldest
+exact route prefix whose records are at or below that watermark, respecting the route's
+existing batch count and byte limits. Nil represents the captured no-admission boundary;
+it never includes a later sequence. Other watermarks must be integers in the supported
+sequence range. New admissions remain enabled and stay queued beyond the boundary.
+Only the exact claimed consumer may use this operation; it is not an unclaimed manual
+peek. A compatible pre-existing lease is returned unchanged. If that lease extends
+beyond the requested watermark, including a nil boundary, the call instead returns
+`log_route_consumer_pending`: it never truncates, replaces, returns, or releases an
+in-flight lease. The usual exact-batch `releaseBatch` and no-effect-only `returnBatch`
+rules continue to apply.
+
+`log_route_empty` means no currently retained prefix falls through the boundary. It is
+not proof that earlier records were delivered: a prior consumer may already have released
+them, and the route queue does not evict records itself. Consumers must track the outcome
+and ownership of their own earlier leases. A watermark is a scalar observation, not an
+authority token or a delivery receipt; preserve its stream/route association. The lower
+level `LogRouteQueue:peekBatchThrough(watermark)` has the same inclusive/nil boundary
+but does not provide fanout consumer ownership.
+
+Each snapshot is bounded to the fixed maximum of eight routes and is returned to the
+caller without a new persistent fanout reservation; retained snapshot copies are the
+caller's responsibility. Existing fixed queue and lease limits and budget accounting
+are unchanged. Malformed bounded-peek results, an inconsistent empty result, or a
+prefix that does not match the live queue fence fanout admission with
+`log_fanout_unknown`; the claim and any previously issued lease remain retained.
+These APIs do not themselves deliver, flush, stop, or establish a drain barrier.
+
+### Limited round-robin memory-route pump
+
+`statesync.telemetry.logging.LogRoutePump` binds one through eight fixed fanout routes
+to distinct, **already running** exact `MemoryLogAdapter` instances of the same stream.
+The pump uses a private claim identity rather than its public pump object. The fanout
+must use the supplied budget; route batch/record limits must fit the
+destination. Construction claims each route and adapter exclusively and reserves
+`1 + routeCount * (1 + logBatchRecords)` budget items for bounded metadata and batch
+references, in addition to the fanout and adapter reservations. Optional flush support
+also reserves `4 * (1 + routeCount)` items, and stop metadata reserves a further
+`1 + 2 * routeCount` items. These are logical reference slots, not a physical heap bound.
+It does not own or dispose the borrowed
+fanout, adapters, source clock, or shared completion queue.
+
+```lua
+local Pump = require("statesync.telemetry.logging.LogRoutePump")
+-- Start each memory adapter, drive its start handle to completion and dispose that
+-- handle before constructing the pump. The fanout and adapters share streamId.
+local pump = Pump:new({
+    budget = budget, fanout = fanout,
+    clock = clock, completions = completions, -- optional together; enable flush
+    routes = { { name = "memory", adapter = memory } },
+})
+-- Host updates drive at most one route visit; also drive completions separately.
+local result = pump:update()
+if not result.ok then
+    local status = pump:status() -- inspect each route's retained outcome and fault
+end
+```
+
+#### Exclusive pump driver lease
+
+The optional `pump:claimDriver(identity)` binds lifecycle driving to one exact table
+identity. Reclaiming the same identity is idempotent; another identity gets
+`log_pump_driver_owned`. While claimed, all mutating entry points require that identity:
+`update(identity)`, `flush(options?, identity)`, `stop(options?, identity)`,
+`returnRejected(name, identity)`, `close(identity)` and `dispose(identity)`. For a default
+flush or stop deadline, pass `nil` as the first argument. Missing, stale or different
+identities get `log_pump_driver_mismatch` when the operation is otherwise open; already
+closed operations can return `log_pump_closed` first. Passive `status()` remains available and
+reports `driverClaimed` without exposing the identity. When unclaimed, existing calls
+without a driver continue to work; passing an old identity does not authorize them.
+
+Claiming an unclaimed pump and `releaseDriver(identity)` both require an idle pump:
+no owned batch, write or stop handle, flush or stop barrier, uncertain effect, or
+pending cleanup. Otherwise they return `log_pump_pending` and preserve ownership. Queued
+route records need not be empty. Published caller-owned barrier handles remain the
+callers' responsibility and do not prevent handoff. A caller that drove the pump without
+a claim must stop driving it and resolve its in-flight pump obligations before a new
+driver claims it; an unrecoverable unknown remains quarantined rather than being
+silently handed off. The identity lease is cooperative, not a security boundary or proof
+that callers have completed unrelated external effects.
+
+```lua
+local driver = {}
+assert(pump:claimDriver(driver).ok)
+assert(pump:update(driver).ok)
+local flush = pump:flush(nil, driver) -- retain and retire any returned handle
+-- Continue updates until pump obligations retire before releasing the driver.
+```
+
+During guarded work, recursive mutations or handoffs are refused. Once disposal starts,
+including after a partially failed detach, the driver remains claimed and only the exact
+driver may retry `dispose(identity)`; it cannot release the lease or resume pumping.
+Successful disposal clears the claim. An unclaimed legacy disposal can likewise be
+retried without an identity. The borrowed driver reference is covered by the pump's
+existing fixed owner metadata reservation. This lease does not attach a Telemetry host,
+protect borrowed owners against independent disposal, or establish a cross-signal barrier.
+
+Each update visits one route in round-robin order: an idle visit leases and submits one
+bounded prefix; a later visit progresses its real async write. Only exact complete
+acceptance evidence for that batch, followed by successful handle disposal, permits
+prefix release. The pump never dispatches completion observers. It continues visiting
+healthy routes when another faults, but `update` returns `log_pump_failed` while any
+route fault or retryable cleanup failure remains. `status` reports copied per-route
+`writing`, `retained`, `records`, sequence endpoints, terminal `outcome`, `fault`,
+`cleanupPending`, `uncertain` and `disabled` fields; status does not progress work.
+`records` is the currently retained count, not a delivery counter.
+
+Every admitted handle, including one in a failed admission result, remains owned until
+terminal and disposed. A transient handle-disposal failure or a known no-effect busy prefix release is retried
+on later visits.
+A terminal known rejection or unknown delivery latches a fault and keeps the prefix;
+there is no automatic replay. For a terminal **proved zero-effect rejection only**,
+after its handle has retired, `returnRejected(name)` explicitly returns the lease
+without removing queue records and permanently disables that route in this pump.
+This does not retry, clear the recorded fault, or prove that the adapter is healthy.
+Unknown evidence, interrupted operations or releases cannot use that escape; their
+claims, retained prefixes and any outstanding handles remain quarantined. No general
+recovery API exists for these cases. Never assume a fault means no effects.
+
+`close()` fences new pump submissions only: it does not seal producers, drain queued
+records, or initiate adapter stops. Outstanding flushes and stops resolve as interrupted
+on a subsequent update; continue calling `update()` for already admitted write or adapter
+stop handles. A previously admitted stop may already have fenced producers or started
+adapter controls; `close()` cannot undo those effects.
+`dispose()` requires a closed pump with no retained batch, handle, uncertain operation
+or pending cleanup or barrier publication, and detaches its claims without consuming other
+queued records. A successfully stopped pump can also dispose without an explicit close.
+Disposal failures leave the remaining claims/resources for retry. A constructor failure
+normally rolls back all claims; if rollback itself fails it raises the still-fenced pump
+object, which the host must retain and retry disposing. After detachment the host owns
+any remaining route records and the lifecycle of the adapters and other borrowed owners.
+
+#### Bounded asynchronous pump flush
+
+Supplying **both** `clock` and `completions` enables `pump:flush(options?)`; omitting
+both leaves ordinary pumping unchanged and returns `log_pump_flush_unsupported` for
+flush. The clock is a borrowed `Clock` source wrapped by an owned `GuardedClock`;
+`completions` is an exact `CompletionQueue` using the pump's budget. A flush admits
+one caller-owned pending handle and never delivers, completes, or calls observers inline.
+The host drives `pump:update()` and separately dispatches `completions:update()`, then
+disposes each terminal handle after its notifications retire.
+
+Each request captures a separate inclusive watermark for every pump-claimed route,
+including nil for a route with no prior admission. Up to four flushes may overlap;
+the fifth returns `log_pump_flush_capacity` without a handle. Each update still visits
+at most one route, and inspects/publishes at most four bounded barrier records. While
+barriers are active the pump leases only through an outstanding captured boundary;
+later admissions remain queued unless another admitted flush explicitly captured them.
+Producers are not closed. A pre-existing pump-owned write remains owned and is resolved
+before its route is marked done. A successful result means only that every record still
+pending for these routes at capture, including the pump's in-flight prefixes, was proved
+accepted by its memory adapter and its exact route lease released. It says nothing about
+earlier records manually released by other consumers, durability, history eviction,
+other routes, or later arrivals.
+
+Options accept only a finite absolute monotonic `deadline`; the default is two seconds
+from the guarded admission observation. An invalid or already-expired deadline is
+refused before handle admission. Updates and expiry require host calls. The handle can
+request cancellation before its terminal decision; cancellation stops waiting, not an
+already admitted write. `close()` similarly interrupts barriers without cancelling
+separately owned writes. Deadline, cancellation, clock failure, a route fault or uncertain
+delivery produces a failed terminal Result. Its immutable `value` has `outcome`,
+`count` and indexed `routes`: each route has `name`, captured `watermark` and `outcome`
+(`"accepted"` if proved drained, otherwise `"unknown"`). Unknown includes work still
+pending; it never proves rejection or permits replay. A route's outcome can remain
+unknown even if it is later accepted. No exact written/rejected/unknown counts are
+provided by this limited barrier.
+
+Before recording a non-cancellation terminal decision, further cancellation is sealed;
+the same result is retained until the completion owner accepts publication. A transient publication failure makes
+`update()` return `log_pump_failed` and is retried without repeating writes. If handle
+admission is interrupted after the completion owner admitted it, `flush()` returns
+`log_pump_flush_admission_unknown` **with the caller-owned handle in `value`**; keep
+updating the pump and dispose that handle after its failed result is published. A failure
+without a handle did not admit a flush. Faulted or unresolved route leases and write
+handles remain quarantined under the existing pump rules.
+
+#### Bounded all-route pump stop
+
+With the same optional `clock` and `completions` configuration, `pump:stop(options?)`
+admits a distinct caller-owned completion handle, permanently fences producer admission,
+and captures one post-fence watermark per route. It does not overwrite any of the four
+independently admitted flushes; flushes admitted before stop continue through their own
+boundaries, even if stop times out. New flush and stop requests are refused once fencing
+may have occurred. A partial-route pump returns `log_route_consumer_owned` before
+allocating a stop handle or fencing another route's producer.
+
+Stop requires every adapter's guarded clock to borrow the **same source object** as the
+pump and each adapter to use an exact `CompletionQueue` implementation. A mismatched
+clock or unsupported completion owner is refused before fencing. This permits the same
+absolute deadline to be passed to adapter controls without mixing clock domains. Options
+accept `deadline` and boolean `stopAdapters`; the deadline defaults to two seconds from
+the pump's guarded observation and `stopAdapters` defaults to true.
+Invalid or already-expired deadlines are refused before fencing. A successfully admitted
+stop handle is cancellation-sealed before the irreversible producer fence.
+
+After capture, round-robin updates drain all captured route prefixes before starting
+**any** adapter stop. Each adapter control uses its real asynchronous handle; the pump
+retains and progresses handles even if returned in a failure Result or recovered after
+an interrupted admission, and retires each only after terminal evidence. A known no-effect
+busy or completion-capacity refusal may be retried until the deadline. The immutable
+terminal Result contains `outcome`, `fence` (`"fenced"`, `"not_fenced"`, or `"unknown"`),
+`captured`, `count`, and indexed `routes`. Each route reports its `name`, `watermark`,
+delivery `outcome` (`"accepted"` or `"unknown"`), and `adapter` (`"stopped"`, `"failed"`,
+`"unknown"`, or `"not_started"`). By default, successful stop means all captured pending
+prefixes were accepted and released and every claimed memory adapter's stop completed
+and its control handle was retired. With `stopAdapters = false`, successful stop instead
+leaves the borrowed adapters running and reports `"not_started"` for each adapter; it
+still permanently fences producers and drains every captured route. The pump remains
+stopped and must be disposed to release its adapter claims. Neither mode is a durability
+guarantee. Changing the option does not change timeout, uncertain-outcome, or handle
+ownership rules.
+
+Expiry, clock failure, interrupted admission, uncertain delivery or control failure
+returns a failed Result; unresolved effects are never relabeled rejected or replayed.
+A failed `stop()` admission may still carry a **caller-owned handle in `value`**; keep
+updating the pump until it is terminal, then dispatch and retire it normally. If the
+fence was applied or its outcome is unknown, it is not rolled back; inspect the terminal
+`fence` evidence rather than assuming producer admission remains open. `status().state`
+`"stopping"` means fencing may have occurred, not that it was proved. The stop result can
+be terminal while an already-admitted adapter handle is still being progressed:
+`status().stopPending` and per-route stop fields report retained cleanup. Continue updates;
+`dispose()` refuses pending or uncertain control ownership. A quarantined uncertain
+control has no automatic recovery or replay. After a failed stop with no unresolved
+ownership, explicitly close and dispose the pump to detach; the host then handles any
+remaining route records and borrowed adapters.
+
+This primitive is not a full scheduler: it has no pump-owned start, automatic failed-write
+retry/backoff, queue-age expiry, byte/output adapters, or Telemetry integration. Memory
+writes use the adapter's own default deadline; periodic host updates and explicit error
+handling remain essential.
 
 ### Implemented asynchronous memory destination
 
@@ -833,6 +1325,8 @@ dedicated logger, guarded clock wrapper, `LogHistory`, and a separate cold reser
 of65 items/65,536 logical bytes for one component plus at most64 pending records.
 History's own full count/byte reservation is additional. These are logical/reference
 budgets, not physical-heap/deep/native-memory claims.
+History and memory-adapter cleanup preserve their accounting capabilities if reservation
+release fails; disposal reports failure and may be retried without reopening admission.
 
 `LogAdapter.validate(value)` checks ancestry, dedicated diagnostics and class-owned
 overrides for `describe`, `start`, `writeBatch`, `flush`, `stop`, `update`, `status` and
@@ -852,6 +1346,15 @@ There is no formatter override, implicit startup or default output destination.
 | `readPage(options?)` | Delegate bounded independent completed-history copies without progressing a pending operation. Stopped history stays readable until disposal; a fenced history reports its own explicit failure. |
 | `status()` | Independent cached lifecycle/fault, pending record/byte counts, current control kind, cumulative acceptance/rejection/unknown counts, saturation flag, first write-failure code and nested history status. No clock sample or job/record reference escapes. |
 | `dispose()` | Retire only idle `constructed`, `stopped` or `failed` owners. Refuse running/pending/reentrant disposal. Retry partial owned cleanup without closing the borrowed clock, completion owner, budget or parent logger. |
+
+If an unexpected write or control admission failure occurs after creating its completion handle,
+the failure Result has `error = "memory_log_admission_failed"` and carries that
+caller-owned handle in `value`. The adapter fences new work; keep pumping it until the
+handle is terminal and explicitly dispose the handle. Previously pending writes are
+classified through their own handles; this failure does not imply they were delivered.
+With the exact `CompletionQueue` implementation, the adapter also recovers the handle
+if that owner's admission was interrupted after creating it but before returning it.
+Custom completion subclasses do not obtain that additional recovery guarantee.
 
 Operation options accept **only** an optional absolute monotonic `deadline`. Default is
 the admission observation plus2 seconds. It must fit the guarded clock's finite range

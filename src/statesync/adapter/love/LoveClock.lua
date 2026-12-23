@@ -25,7 +25,7 @@ end
 --- @return number? seconds Native monotonic observation.
 --- @return string? reason clock_closed after local disposal.
 function LoveClock:now()
-    if self._disposed then return nil, "clock_closed" end
+    if self._closing then return nil, "clock_closed" end
     local timer = assert(self._timer, "clock_source_missing")
     return timer.getTime()
 end

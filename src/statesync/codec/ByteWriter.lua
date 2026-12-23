@@ -14,7 +14,7 @@ local maximumStringBytes = Limits.bootstrap():get("codecStringBytes")
 local maximumBlobBytes = Limits.bootstrap():get("codecBlobBytes")
 
 --- @class SyncByteWriter:SyncByteBuilder
---- @field protected logger SyncLogger Dedicated writer diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _backend SyncByteBackend|false Owned reserved storage.
 --- @field private _capacity integer Reserved output byte capacity.
 --- @field private _position integer Next byte available for a flushed value.
@@ -23,7 +23,9 @@ local maximumBlobBytes = Limits.bootstrap():get("codecBlobBytes")
 --- @field private _output string? Retained immutable finalized snapshot, absent before finish/reset.
 --- @field private _finished boolean Whether the current message has been finalized.
 --- @field private _error string? First sticky build failure.
---- @field private _disposed boolean Whether owned storage has retired.
+--- @field private _disposed boolean Whether output admission is closed.
+--- @field private _retiring boolean Whether cleanup is active.
+--- @field private _retired boolean Whether all owned resources retired.
 --- @field private _integer64Adapter SyncNativeInteger64|false Optional owned native-value workspace.
 --- @field private _integer64Mode "number"|"cdata" Frozen value representation, including after retirement.
 local ByteWriter = Class.define("SyncByteWriter", ByteBuilder)
@@ -38,14 +40,27 @@ function ByteWriter._initialize(writer, options, parent)
     local backendClass
     if options.backend == "ffi" then backendClass = require("statesync.codec.backend.FfiBackend")
     else backendClass = require("statesync.codec.backend.PureBackend") end
-    writer._backend = backendClass:new({ budget = options.budget, capacity = options.capacity, logger = writer.logger })
+    local ok, backend = pcall(backendClass.new, backendClass, {
+        budget = options.budget, capacity = options.capacity, logger = writer.logger,
+    })
+    if not ok then
+        if Class.isInstance(backend, backendClass) then writer._backend = backend end
+        error("writer_backend_initialization_failed", 2)
+    end
+    writer._backend = backend
     if options.integer64 == "cdata" then
         local native = require("statesync.codec.backend.NativeInteger64")
-        writer._integer64Adapter = native:new({ budget = options.budget, logger = writer.logger })
+        local nativeOk, adapter = pcall(native.new, native, { budget = options.budget, logger = writer.logger })
+        if not nativeOk then
+            if Class.isInstance(adapter, native) then writer._integer64Adapter = adapter end
+            error("writer_native_initialization_failed", 2)
+        end
+        writer._integer64Adapter = adapter
     end
 end
 
 --- Constructs one reusable message builder without implicit buffer growth.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget/capacity, optional backend ("pure"), integer64 ("number") and logger.
 --- @return SyncByteWriter writer Empty open builder.
 function ByteWriter:new(options)
@@ -64,15 +79,14 @@ function ByteWriter:new(options)
     Logger.validate(parent)
     local writer = setmetatable({
         _backend = false, _capacity = options.capacity, _position = 1, _bitsValue = 0,
-        _pendingBits = 0, _finished = false, _disposed = false, _integer64Adapter = false,
+        _pendingBits = 0, _finished = false, _disposed = false, _retiring = false, _retired = false,
+        _integer64Adapter = false,
         _integer64Mode = options.integer64 or "number",
     }, self)
     assert(Class.isInstance(writer, ByteWriter), "invalid_writer_class")
     local initialized = pcall(ByteWriter._initialize, writer, options, parent)
     if not initialized then
-        if writer._integer64Adapter then writer._integer64Adapter:dispose() end
-        if writer._backend then writer._backend:dispose() end
-        if writer.logger then writer.logger:dispose() end
+        if not pcall(ByteWriter.dispose, writer) then error(writer, 0) end
         error("writer_initialization_failed", 2)
     end
     return writer
@@ -461,17 +475,26 @@ function ByteWriter:getLength()
     return self._position - 1 + (self._pendingBits > 0 and 1 or 0)
 end
 
---- Drops owned output/storage and diagnostics without closing borrowed accounting parents.
+--- Retires nested native/storage owners and diagnostics in retryable order.
 --- @return nil
-function ByteWriter:dispose()
-    if self._disposed then return end
+function ByteWriter:_retire()
     if self._integer64Adapter then self._integer64Adapter:dispose() end
     self._integer64Adapter = false
-    self.logger:dispose()
-    local backend = assert(self._backend, "writer_storage_missing")
-    backend:dispose()
-    self._backend, self._output, self._disposed, self._error = false, nil, true, "writer_closed"
+    if self._backend then self._backend:dispose(); self._backend = false end
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    self._retired = true
+end
+
+--- Fences output and retries cleanup without closing borrowed accounting parents.
+--- @return nil
+function ByteWriter:dispose()
+    if self._retiring then error("writer_in_use", 2) end
+    if self._retired then return end
+    self._output, self._disposed, self._error, self._retiring = nil, true, "writer_closed", true
     self._position, self._bitsValue, self._pendingBits = 1, 0, 0
+    local ok = pcall(ByteWriter._retire, self)
+    self._retiring = false
+    if not ok then error("writer_disposal_failed", 2) end
 end
 
 return ByteWriter

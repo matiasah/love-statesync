@@ -12,7 +12,7 @@ local Result = require("statesync.core.Result")
 --- @field costs integer[] Preinitialized accounted byte costs.
 
 --- @class SyncRingBuffer
---- @field protected logger SyncLogger Dedicated diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _storage SyncRingStorage|false Owned storage, false after retirement.
 --- @field private _capacity integer Reserved slot count.
 --- @field private _maximumBytes integer Reserved accounted payload capacity.
@@ -21,6 +21,8 @@ local Result = require("statesync.core.Result")
 --- @field private _head integer Next occupied slot.
 --- @field private _tail integer Next free slot.
 --- @field private _reservation SyncReservation? Cold capacity capability, absent after disposal.
+--- @field private _closing boolean Whether cleanup has permanently fenced queue access.
+--- @field private _busy boolean Whether owned cleanup is active.
 --- @field private _disposed boolean Whether this queue has retired.
 --- @field private _results table<string, SyncResult> Shared immutable admission outcomes.
 local RingBuffer = Class.define("SyncRingBuffer")
@@ -31,6 +33,7 @@ RingBuffer._results = {
     item = Result.failure("invalid_queue_item"),
     cost = Result.failure("invalid_queue_cost"),
     inUse = Result.failure("queue_in_use"),
+    cleanup = Result.failure("queue_disposal_failed"),
 }
 
 --- Initializes already reserved storage before acquiring its dedicated logger.
@@ -64,7 +67,7 @@ function RingBuffer:new(options)
     Logger.validate(parentLogger)
     local queue = setmetatable({
         _storage = { values = {}, costs = {} }, _capacity = capacity, _maximumBytes = maximumBytes,
-        _count = 0, _bytes = 0, _head = 1, _tail = 1, _disposed = false,
+        _count = 0, _bytes = 0, _head = 1, _tail = 1, _closing = false, _busy = false, _disposed = false,
     }, self)
     assert(Class.isInstance(queue, RingBuffer), "invalid_queue_class")
     local admission = options.budget:reserve({ items = capacity, bytes = maximumBytes })
@@ -72,8 +75,8 @@ function RingBuffer:new(options)
     queue._reservation = admission.value
     local initialized = pcall(RingBuffer._initialize, queue, parentLogger)
     if not initialized then
-        queue._reservation:release()
-        queue._reservation = nil
+        queue._closing = true
+        if not pcall(RingBuffer._retire, queue) then error(queue, 0) end
         error("queue_initialization_failed", 2)
     end
     return queue
@@ -84,7 +87,7 @@ end
 --- @param bytes integer Accounted bytes, at least the length of a string value.
 --- @return SyncResult result Shared success or explicit unchanged-queue failure.
 function RingBuffer:push(value, bytes)
-    if self._disposed then return RingBuffer._results.closed end
+    if self._closing then return RingBuffer._results.closed end
     if value == nil then return RingBuffer._results.item end
     if type(bytes) ~= "number" or bytes < 0 or bytes > 281474976710655 or bytes % 1 ~= 0
         or (type(value) == "string" and bytes < #value) then
@@ -100,12 +103,37 @@ function RingBuffer:push(value, bytes)
     return RingBuffer._results.accepted
 end
 
+--- Captures an exclusively owned queue's tail accounting before a guarded append group.
+--- @return integer tail Next free slot before the group.
+--- @return integer count Occupied slots before the group.
+--- @return integer bytes Accounted bytes before the group.
+function RingBuffer:_appendCheckpoint()
+    return self._tail, self._count, self._bytes
+end
+
+--- Restores a guarded append group whose entire possible suffix was initially free.
+--- @param tail integer Captured next free slot.
+--- @param count integer Captured occupied slot count.
+--- @param bytes integer Captured accounted byte count.
+--- @param attempts integer Maximum slots the group could have touched.
+--- @return nil
+function RingBuffer:_rollbackAppends(tail, count, bytes, attempts)
+    assert(attempts >= 0 and attempts <= self._capacity - count, "invalid_queue_append_rollback")
+    local storage = assert(self._storage, "queue_storage_missing")
+    local position = tail
+    for _ = 1, attempts do
+        storage.values[position], storage.costs[position] = false, 0
+        position = position % self._capacity + 1
+    end
+    self._tail, self._count, self._bytes = tail, count, bytes
+end
+
 --- Removes one oldest item and clears its retained reference.
 --- @return any value Oldest value, including false, or nil when empty/closed.
 --- @return integer? bytes Removed item's accounted bytes, absent when empty/closed.
 --- @return string? reason queue_closed after disposal, absent for an empty open queue.
 function RingBuffer:pop()
-    if self._disposed then return nil, nil, "queue_closed" end
+    if self._closing then return nil, nil, "queue_closed" end
     if self._count == 0 then return nil end
     local storage = assert(self._storage, "queue_storage_missing")
     local value, bytes = storage.values[self._head], storage.costs[self._head]
@@ -120,7 +148,7 @@ end
 --- @return integer? bytes Oldest item's accounted bytes.
 --- @return string? reason queue_closed after disposal.
 function RingBuffer:peek()
-    if self._disposed then return nil, nil, "queue_closed" end
+    if self._closing then return nil, nil, "queue_closed" end
     if self._count == 0 then return nil end
     local storage = assert(self._storage, "queue_storage_missing")
     return storage.values[self._head], storage.costs[self._head]
@@ -132,7 +160,7 @@ end
 --- @return integer? bytes Accounted cost; absent on invalid/closed access.
 --- @return string? reason Stable invalid_queue_index or queue_closed failure.
 function RingBuffer:peekAt(index)
-    if self._disposed then return nil, nil, "queue_closed" end
+    if self._closing then return nil, nil, "queue_closed" end
     if type(index) ~= "number" or index < 1 or index > self._count or index % 1 ~= 0 then
         return nil, nil, "invalid_queue_index"
     end
@@ -153,17 +181,26 @@ function RingBuffer:getBytes()
     return self._bytes
 end
 
---- Retires only an empty queue, preserving admitted payloads until the owner drains them.
---- @return SyncResult result Success or queue_in_use with ownership unchanged.
+--- Releases already empty queue resources in retryable ownership order.
+--- @return nil
+function RingBuffer:_retire()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "queue_reservation_release_failed")
+        self._reservation = nil
+    end
+    self._storage, self._disposed = false, true
+end
+
+--- Retires only an empty queue, preserving reservations until cleanup succeeds.
+--- @return SyncResult result Success, queue_in_use or retryable queue_disposal_failed.
 function RingBuffer:dispose()
     if self._disposed then return RingBuffer._results.accepted end
-    if self._count ~= 0 then return RingBuffer._results.inUse end
-    self.logger:dispose()
-    self._disposed = true
-    self._storage = false
-    local reservation = assert(self._reservation, "queue_reservation_missing")
-    reservation:release()
-    self._reservation = nil
+    if self._busy or self._count ~= 0 then return RingBuffer._results.inUse end
+    self._closing, self._busy = true, true
+    local ok = pcall(RingBuffer._retire, self)
+    self._busy = false
+    if not ok then return RingBuffer._results.cleanup end
     return RingBuffer._results.accepted
 end
 

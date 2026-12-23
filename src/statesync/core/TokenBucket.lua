@@ -146,7 +146,10 @@ end
 function TokenBucket:_retire()
     if self._clock then self._clock:dispose(); self._clock = nil end
     if self.logger then self.logger:dispose(); self.logger = nil end
-    if self._reservation then self._reservation:release(); self._reservation = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "token_bucket_reservation_release_failed")
+        self._reservation = nil
+    end
 end
 
 --- Closes admission and releases ownership; a cleanup failure retains accounting for retry.

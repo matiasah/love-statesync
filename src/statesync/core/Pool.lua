@@ -21,7 +21,7 @@ local Slot = Class.define("SyncPoolSlot")
 Slot._fieldMeta = { __index = Slot }
 
 --- @class SyncPool
---- @field protected logger SyncLogger Dedicated owner diagnostic handle.
+--- @field protected logger SyncLogger? Dedicated diagnostic handle until cleanup.
 --- @field private _reservation SyncReservation? Cold slot/owner admission.
 --- @field private _records table<SyncPoolSlot, SyncPoolRecord> Exact owner-local capability index.
 --- @field private _free (SyncPoolSlot|false)[] Cold reusable free-slot stack.
@@ -56,6 +56,7 @@ function Pool._initialize(pool, parent)
 end
 
 --- Reserves cold index storage without creating or retaining feature-owned payloads.
+--- Failed rollback throws the fenced owner for explicit cleanup retry.
 --- @param options table Budget, capacity and optional logging parent.
 --- @return SyncPool pool Dedicated reusable slot owner.
 function Pool:new(options)
@@ -80,8 +81,10 @@ function Pool:new(options)
     pool._reservation = admission.value
     local initialized = pcall(Pool._initialize, pool, parent)
     if not initialized then
-        pool._reservation:release()
-        pool._reservation = nil
+        pool._closing, pool._retiring = true, true
+        local retired = pcall(Pool._retire, pool)
+        pool._retiring = false
+        if not retired then error(pool, 0) end
         error("pool_initialization_failed", 2)
     end
     return pool
@@ -146,8 +149,10 @@ end
 --- Retires the diagnostic port before dropping accounting and capability owner references.
 --- @return nil
 function Pool:_retire()
-    self.logger:dispose()
-    self._reservation:release()
+    if self.logger then self.logger:dispose(); self.logger = nil end
+    if self._reservation then
+        assert(self._reservation:release().ok, "pool_reservation_release_failed")
+    end
     for _, record in next, self._records do record.owner = false end
     self._records, self._free, self._available, self._reservation = {}, {}, 0, nil
     self._disposed = true
