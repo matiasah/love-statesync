@@ -56,6 +56,13 @@ idle time, uncompensated progress, keep-alive scheduling, reliable retry/deadlin
 and cleanup retry. It does not establish peer freshness or exercise a connection endpoint.
 `spec/statesync/connection/ProfileWidth_spec.lua` checks numeric width selection, symmetry,
 malformed offers and exact 48-bit boundaries. It does not negotiate a complete profile.
+`spec/statesync/connection/ProfileVector_spec.lua` checks atomic multi-slot publication,
+malformed vectors, maximum slot count and retryable cleanup. It does not validate field
+meanings or negotiate the complete profile.
+`spec/statesync/connection/ProfileOffer_spec.lua` checks golden bootstrap offer bytes,
+all truncated prefixes, single-byte mutations on both backends, atomic retention, and
+selection after an in-memory datagram. It also checks canonical selected-vector bytes and
+verification failures. It does not test a complete handshake or authenticate the offer.
 `spec/statesync/connection/OrderedWindow_spec.lua` checks atomic staging and rollback,
 ordered release across gaps, duplicate handling, byte backpressure, transferred leases
 and retryable terminal cleanup. It does not test reassembly or end-to-end reliability.

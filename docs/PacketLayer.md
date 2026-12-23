@@ -1,7 +1,7 @@
 # Packet layer
 
 > **Status: L1 datagram transports, bounded network conditioning, routing-prefix,
-> connected-header, message/fragment headers, numeric profile-width selection,
+> connected-header, message/fragment headers, numeric bootstrap offers and profile-width/vector selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
 > ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
@@ -944,9 +944,47 @@ returns the smallest common width representing `required` and the minimum of bot
 semantic ceilings and the selected width's representable maximum. Selection uses at
 most 48 exact-integer iterations and is symmetric in the two offers.
 
-The caller must validate version-specific field width ranges and select the whole vector,
-including acknowledgements, features, security providers, MTU and fragment fixed point.
-This helper neither parses bootstrap traffic nor authenticates or binds a profile.
+`statesync.connection.ProfileVector:new({ budget = budget, slots = count })` selects
+1–32 ordered independent numeric slots. It reserves `1 + 4 * count` metadata items,
+preallocates published and staging arrays, and owns a logger. `select(localOffers,
+remoteOffers, requirements)` accepts exact dense plain arrays; each offer is a plain
+`{ minimum = bits, maximum = bits, ceiling = value }` record and each requirement is
+the highest required semantic value. It applies the numeric selector above to every
+slot, publishing the vector only when all slots succeed. Failure returns `false,
+reason, slot?`, retaining any previous selection unchanged. `get(index)` reads a
+published width and ceiling, or refuses if the vector is not ready, the index is
+invalid, or the selector is closed. `dispose()` releases owned resources with retryable
+cleanup. Selection does not retain input tables and inspects at most 32 entries per
+vector and three keys per offer.
+
+`statesync.connection.ProfileOffer:new({ budget = budget, slots = count })` owns
+1–32 active numeric offer slots and reserves `1 + 6 * count` metadata items. A caller
+constructs local offers with `set(index, minimum, maximum, ceiling)` and reads slots
+with `get(index)`; `getStatus()` returns the fixed count and whether all slots are set.
+`write(writer)` writes each slot in order as one minimum-width byte, one maximum-width
+byte and an eight-byte little-endian semantic ceiling. The ceiling is at most 2^48−1,
+so its two high bytes must be zero. The complete byte-aligned extent is preflighted
+before writing. `read(reader)` validates every slot and the high bytes before atomically
+publishing any of them; on malformed or truncated input it preserves the previous offer,
+restores the input cursor and leaves the reader error sticky. Neither operation handles
+reserved slots, outer bootstrap fields, authentication or whole-datagram validation.
+The version-specific caller must parse any reserved zero slots separately and verify
+field-specific ranges, length, protocol version and supported features.
+
+`ProfileVector:selectOffers(localOffer, remoteOffer, requirements)` applies the same
+atomic independent-slot selection directly to two complete `ProfileOffer` owners;
+their slot counts must match. These offers are mutable and borrowed only during the call.
+The selector copies numeric results, not references to the offers.
+`write(writer)` writes each selected slot as one width byte and an eight-byte
+little-endian semantic ceiling. `verify(reader)` compares an encoded selection exactly
+with a previously computed numeric vector, requiring zero high bytes. A mismatch or
+truncation restores the cursor and leaves the reader error sticky. This exact comparison
+is appropriate only when the verifier has independently computed the same requirements;
+it does not authenticate the input or prove the rest of the negotiated profile.
+
+The caller must validate version-specific field width ranges and complete the full
+profile, including acknowledgements, features, security providers, MTU and the fragment
+fixed point. These helpers neither parse bootstrap traffic nor authenticate or bind a profile.
 
 Include the
 largest mandatory control/fragment header plus at least one payload byte in the MTU check;

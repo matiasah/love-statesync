@@ -41,6 +41,10 @@ reserves one metadata item and bounds datagram-byte credit by its configured bur
 not reserve packet storage or represent a connection queue.
 The [liveness tracker](PacketLayer.md#implemented-liveness-tracker) reserves one metadata
 item and stores no packets or peer progress history beyond its latest accepted counter.
+The [numeric profile-vector selector](PacketLayer.md#implemented-numeric-width-selection)
+reserves `1 + 4 * slots` metadata items for at most 32 ordered slots; a rejected selection
+does not publish a partial vector. The companion bootstrap offer reserves `1 + 6 * slots`
+items for its published and staged fields; packet buffers are accounted separately.
 The [type descriptor decoder](Schema.md#implemented-wire-type-descriptor-decoder) reserves
 result capacity before accepting input and transfers that reservation with a completed
 type. Descriptor node count and progress transitions are separately bounded.
