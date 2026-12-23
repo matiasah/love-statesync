@@ -31,6 +31,9 @@ pre-admits bounded reference slots and keeps resolved records until their outcom
 The [unfragmented packet-body receiver](PacketLayer.md#implemented-unfragmented-packet-body-receiver)
 reserves fixed mapping/staging slots and a 1200-byte temporary-frame allowance; its
 borrowed output queue and reliable receive owners account retained frames separately.
+The [established-packet receiver](PacketLayer.md#implemented-established-packet-receiver)
+reserves one item and the token length plus 16 scratch bytes; its borrowed bounded reader
+accounts the entire datagram separately.
 The [reliable-unordered receiver](PacketLayer.md#implemented-reliable-unordered-receive-retention)
 separately bounds its deduplication horizon, staged/queued delivery slots and payload bytes.
 The [reliable block sender](PacketLayer.md#implemented-reliable-block-send-retention)

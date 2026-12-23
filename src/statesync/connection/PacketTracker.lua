@@ -141,19 +141,31 @@ function PacketTracker:cancel(slot, sequence)
     return true
 end
 
+--- Validates an acknowledgement without publishing any packet outcome.
+--- The caller must authenticate and authorize the packet before invoking this method.
+--- @param header SyncPacketHeader Codec holding its last successfully parsed header.
+--- @return boolean valid Whether the acknowledgement can be applied.
+--- @return string? reason Closed, unavailable header or acknowledgement beyond sent history.
+function PacketTracker:validateAcknowledgement(header)
+    if self._closed then return false, "packet_tracker_closed" end
+    if self._pendingSlot then return false, "packet_send_pending" end
+    assert(Class.isInstance(header, PacketHeader), "invalid_packet_tracker_header")
+    local valid, ack = PacketHeader.getAck(header)
+    if valid == nil then return false, ack end
+    if valid and (self._highest == nil or ack > self._highest) then return false, "ack_unsent_packet" end
+    return true
+end
+
 --- Applies the acknowledgement in a previously verified connected header.
 --- The caller must authenticate and authorize the packet before invoking this method.
 --- @param header SyncPacketHeader Codec holding its last successfully parsed header.
 --- @return integer? count Newly acknowledged outstanding packets, absent on refusal.
 --- @return string? reason Closed, unavailable header or acknowledgement beyond sent history.
 function PacketTracker:acknowledge(header)
-    if self._closed then return nil, "packet_tracker_closed" end
-    if self._pendingSlot then return nil, "packet_send_pending" end
-    assert(Class.isInstance(header, PacketHeader), "invalid_packet_tracker_header")
+    local accepted, reason = self:validateAcknowledgement(header)
+    if not accepted then return nil, reason end
     local valid, ack = PacketHeader.getAck(header)
-    if valid == nil then return nil, ack end
     if not valid then return 0 end
-    if self._highest == nil or ack > self._highest then return nil, "ack_unsent_packet" end
     local width = PacketHeader.getAckWidth(header)
     local count = 0
     for slot = 1, self._capacity do

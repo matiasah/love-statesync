@@ -7,7 +7,7 @@
 > packet-outcome and message-association,
 > round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
 > acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention
-> and bounded four-mode unfragmented packet parsing and admission,
+> and bounded four-mode unfragmented packet parsing and admission with a host-verifier receive path,
 > bounded fragment reassembly and sequenced filtering,
 > local message declarations and bindings,
 > bounded type-descriptor reconstruction, standalone message-catalog transfer,

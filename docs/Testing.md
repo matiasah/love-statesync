@@ -106,6 +106,11 @@ memory datagrams plus bidirectional real IPv4 UDP loopback to check coalesced fo
 body parsing, duplicate and stale filtering, queue backpressure, malformed-frame
 rollback, mapping validation and rollback retry. The fixture assembles packet headers
 manually; it does not test authentication, fragmentation or an endpoint.
+`spec/statesync/connection/ConnectionReceiver_spec.lua` uses a deliberately non-cryptographic
+exact-byte test verifier to check route and peer gates, whole-datagram verification ordering,
+malformed headers and bodies, impossible ACKs, backpressure, rollback retry, provider and
+cleanup failures, and memory-transport delivery. It does not qualify a production provider,
+implement a handshake, or exercise an endpoint or encrypted payloads.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
 cleanup retry. It does not test a schema compiler or manifest.

@@ -5,9 +5,9 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering and acknowledgement-window helpers implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
-> datagrams. Bootstrap bodies, negotiation, complete packet framing, delivery and connected message
-> handling do not exist yet. Profiled layouts and endpoint examples below remain design
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and a host-verifier unfragmented receive path implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
+> delivery do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
 
 The packet layer is two layers working together:
@@ -1245,6 +1245,7 @@ datagrams, and its accounting covers metadata, not message payloads.
 | `begin(sequence, sentAt)` | Reserve an outcome slot **before** a transport send; return the slot or `nil, reason`. Sequences must increase and never wrap. The finite nondecreasing time is a caller-supplied monotonic observation. |
 | `commit(slot, sequence)` | After complete local transport acceptance, mark that exact pending attempt outstanding. |
 | `cancel(slot, sequence)` | After a failed local send, release the pending slot but never reuse its sequence. Stale slot/sequence pairs are rejected. |
+| `validateAcknowledgement(header)` | Preflight the authenticated header without publishing outcomes; reject pending sends, unavailable headers and ACKs beyond the greatest transport-accepted sequence. |
 | `acknowledge(header)` | Apply the most recently parsed header's acknowledgement and return the number of newly acknowledged outstanding packets. An ACK beyond the greatest transport-accepted sequence fails without changing outcomes. A caller must first authenticate and authorize the packet. |
 | `markLost(sequence)` | Resolve one outstanding packet as lost according to the caller's independent loss policy. Pending, absent and already-resolved packets are explicitly rejected. |
 | `poll()` | Consume exactly one acknowledged or lost packet outcome with its original sequence and send time, or return an explicit empty/closed reason. A resolved packet retains its slot until consumed. |
@@ -1441,6 +1442,44 @@ handle fragmented frames, allocate streams, retransmit, or create an endpoint. I
 static mapping allows only one stream per type, so entity-pooled types require a
 future dynamic stream resolver rather than this receiver.
 Unknown/control types are rejected unless explicitly bound; do not pass it a fragmented packet.
+
+#### Implemented established-packet receiver
+
+`statesync.connection.ConnectionReceiver` composes an already selected peer, token,
+connected-header codec, body receiver and sent-packet tracker. It reserves one budget item
+and `#token + 16` bytes for its token and bounded comparison scratch; its borrowed reader
+separately accounts the entire datagram. Supply `budget`, `peer` (`Address`), `token`
+(4, 8, 12 or 16 bytes), `reader`, `header`, `packets` (`PacketReceiver`), `tracker`,
+`dataKind`, `maximumDatagramBytes` (at most 1200), `verifier` and optional `logger`.
+The reader, header and body receiver are exclusively borrowed; tracker access must be
+serialized with sending. The receive ACK window must match the header bitmap width and
+the packet-number limits must fit the selected header. This path accepts only the selected
+data kind and the ACK-valid flag; fragmented or other control packets are unsupported.
+
+The host implements `statesync.connection.PacketVerifier` as a class-owned role with
+`getTagBytes()` and `verify(datagram)`. The fixed nonzero tag size must fit the selected
+datagram. `verify` must authenticate the complete immutable datagram, including envelope,
+token, connected header, payload and tag, without retaining its input, blocking or
+publishing plaintext early. It returns `true` for authentic input, `false` for a bad tag,
+or `nil` for provider failure. A connection exclusively borrows its verifier until cleanup;
+`verifier:dispose()` refuses an active borrow. The host is responsible for a qualified
+provider, key establishment and negotiated protection. The library supplies no
+cryptography or production verifier. This receiver parses the verified payload as plaintext;
+it does not decrypt encrypted packets.
+
+`receive(datagram, source)` first checks bounded size, exact peer address and routing token,
+then verifies the complete datagram. Only after verification does it parse the header,
+preflight the peer ACK and admit the complete body. It applies the peer ACK only after body
+admission succeeds, returning `true, "new"|"duplicate", newlyAcknowledgedCount`.
+Ordinary refusals return `false, reason`; no receive ACK, body delivery or peer ACK is
+published for a rejected packet. Provider exceptions or invalid provider results fence
+the receiver. If rollback fails, `receive` returns
+`false, "packet_rollback_failed", originalReason`; retry `abort()` before disposal.
+An internal failure after body publication fences the receiver for terminal connection
+cleanup; already-published frames cannot be rolled back. `dispose()` releases only this
+receiver's resources and verifier borrow; borrowed owners stay open and cleanup can be
+retried. It does not read a transport, negotiate profiles, establish keys, handle
+fragments, implement encryption or supply an endpoint.
 
 #### Implemented unreliable-sequenced filtering
 
