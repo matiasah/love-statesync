@@ -41,6 +41,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _services table<integer, SyncService>? Insertion-order service definitions.
 --- @field private _events table<integer, SyncEventType>? Insertion-order event definitions.
 --- @field private _types table<integer, table>? Insertion-order named type records.
+--- @field private _declaredStreams table<integer, table>? Explicit named stream records.
 --- @field private _maximumMessages integer Maximum number of message declarations.
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
@@ -59,6 +60,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _serviceCount integer Number of retained service declarations.
 --- @field private _eventCount integer Number of retained event declarations.
 --- @field private _typeCount integer Number of retained named type declarations.
+--- @field private _declaredStreamCount integer Number of explicitly declared stream names.
 --- @field private _bindingCount integer Number of live per-owner message bindings.
 --- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
 --- @field private _frozen boolean Whether all declarations have been frozen.
@@ -150,6 +152,7 @@ function Schema:new(options)
     Logger.validate(parent)
     local owner = setmetatable({
         _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {}, _events = {}, _types = {},
+        _declaredStreams = {},
         _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
         _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices,
@@ -157,7 +160,7 @@ function Schema:new(options)
         _maximumOperations = maximumOperations,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
         _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _eventCount = 0,
-        _typeCount = 0, _bindingCount = 0,
+        _typeCount = 0, _declaredStreamCount = 0, _bindingCount = 0,
         _frozen = false, _closed = false, _busy = false,
     }, Schema)
     local admitted = Budget.reserve(budget, {
@@ -585,6 +588,29 @@ function Schema:getNamedTypeCount()
     return self._typeCount
 end
 
+--- Interns an explicit named ordering stream for the frozen schema.
+--- @param name string Nonreserved bounded UTF-8 stream name.
+--- @return string name The exact stream selector for use in declarations.
+function Schema:stream(name)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(StreamMap._validName(name), "invalid_stream_name")
+    for index = 1, self._declaredStreamCount do
+        if self._declaredStreams[index].name == name then return name end
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._declaredStreamCount < Limits.bootstrap():get("schemaNamedStreams")
+        and self._declaredStreamCount < self._maxStreams - self._poolSize - 1, "schema_stream_capacity")
+    local bytes = #name + 1
+    assert(bytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local admitted = Budget.reserve(self._budget, { items = 2 })
+    assert(admitted.ok, "schema_stream_capacity_unavailable")
+    self._declaredStreamCount = self._declaredStreamCount + 1
+    self._declaredStreams[self._declaredStreamCount] = { name = name, reservation = admitted.value }
+    self._usedBytes = self._usedBytes + bytes
+    return name
+end
+
 --- Prepares direct operation formats and collects their canonical stream names.
 --- @param owner SyncComponent|SyncEntityClass|SyncService Declaration containing direct operations.
 --- @param formats table<SyncOperation, SyncFormat> Tentative operation format map.
@@ -618,6 +644,10 @@ function Schema:_prepareFreeze()
     local formats, names, seen, usesEntity = {}, {}, {}, false
     local componentFormats, operationFormats, eventFormats = {}, {}, {}
     local entityAttributes, entityBytes = {}, 0
+    for index = 1, self._declaredStreamCount do
+        local name = self._declaredStreams[index].name
+        seen[name], names[#names + 1] = true, name
+    end
     for index = 1, self._componentCount do
         local component = self._components[index]
         componentFormats[index] = component:_prepareFormat()
@@ -749,6 +779,17 @@ function Schema:_retire()
     if self._types then
         for index = 1, self._typeCount do Schema._retireType(self._types[index]) end
         self._types = nil
+    end
+    if self._declaredStreams then
+        for index = 1, self._declaredStreamCount do
+            local entry = self._declaredStreams[index]
+            entry.name = nil
+            if entry.reservation then
+                assert(entry.reservation:release().ok, "schema_stream_reservation_release_failed")
+                entry.reservation = nil
+            end
+        end
+        self._declaredStreams = nil
     end
     if self._messages then
         for index = 1, self._count do self._messages[index]:_retire() end

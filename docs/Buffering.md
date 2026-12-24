@@ -36,6 +36,9 @@ Each local typed event reserves `2 + 5 * maximumFields` items and charges payloa
 explicit stream names, signatures and encoded defaults to schema declaration bytes.
 Each schema-local named type reserves four items; its name and canonical named signature
 consume the schema's configured declaration-byte capacity.
+Each explicitly declared schema stream separately reserves two items and charges its
+name plus one byte against declaration capacity. The frozen stream map has separate
+name and byte admission.
 Local message binding pre-admits one item plus five per declared message, then owns
 separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
 definitions; incomplete or failed bindings do not publish their staged plans.

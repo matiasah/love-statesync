@@ -1,4 +1,4 @@
---- Incrementally reconstructs a bounded message schema from a version-one catalog.
+--- Incrementally reconstructs a bounded message schema from a version-one or version-two catalog.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -38,12 +38,16 @@ local TypeDecoder = require("statesync.schema.TypeDecoder")
 --- @field private _maxStreams integer Selected stream capacity.
 --- @field private _position integer Next input byte.
 --- @field private _count integer Advertised message count.
+--- @field private _version integer Parsed catalog version.
+--- @field private _streamCount integer Advertised version-two named-stream count.
+--- @field private _stream integer One-based stream being read.
+--- @field private _previousStream string? Last canonical stream name.
 --- @field private _message integer One-based current message.
 --- @field private _field integer One-based current field.
 --- @field private _fieldCount integer Declared current-message field count.
 --- @field private _definition SyncMessageType? Current tentative message.
 --- @field private _fieldName string? Pending descriptor's field name.
---- @field private _phase "header"|"message"|"field"|"type"|"ready"|"failed"|"closed" Lifecycle state.
+--- @field private _phase "header"|"stream"|"message"|"field"|"type"|"ready"|"failed"|"closed" Lifecycle state.
 --- @field private _failure string? Stable failure after input or capacity refusal.
 --- @field private _busy boolean Whether progress or cleanup is active.
 --- @field private _modes table<integer, SyncDeliveryMode> Fixed version-one delivery modes.
@@ -109,7 +113,8 @@ function MessageCatalogReader:new(options)
         _budget = budget, _input = bytes, _leases = {}, _leaseCount = 0,
         _maximumMessages = maximumMessages, _maximumFields = maximumFields,
         _maximumBytes = maximumBytes, _maximumNodes = maximumNodes, _maxStreams = maxStreams,
-        _position = 1, _count = 0, _message = 1, _field = 1, _fieldCount = 0,
+        _position = 1, _count = 0, _version = 0, _streamCount = 0, _stream = 1,
+        _message = 1, _field = 1, _fieldCount = 0,
         _phase = "header", _busy = false,
     }, MessageCatalogReader)
     local admitted = Budget.reserve(budget, { items = 1 + maximumMessages * maximumFields, bytes = #bytes })
@@ -151,10 +156,16 @@ end
 --- Starts an empty schema after validating the exact version and resource ceilings.
 --- @return string? failure Stable malformed-input or allocation reason.
 function MessageCatalogReader:_header()
-    if #self._input < 9 or self._input:sub(1, 4) ~= "SMC\1" then return "invalid_message_catalog_header" end
+    if #self._input < 9 or self._input:sub(1, 3) ~= "SMC" then return "invalid_message_catalog_header" end
+    local version = self._input:byte(4)
+    if version ~= 1 and version ~= 2 then return "invalid_message_catalog_header" end
+    if version == 2 and #self._input < 11 then return "invalid_message_catalog_header" end
     self._position = 5
     local pool, count = self:_unsigned(3), self:_unsigned(2)
-    if count > self._maximumMessages or pool >= self._maxStreams then return "message_catalog_capacity_exceeded" end
+    local streamCount = version == 2 and self:_unsigned(2) or 0
+    if count > self._maximumMessages or pool >= self._maxStreams
+        or streamCount > Limits.bootstrap():get("schemaNamedStreams")
+        or streamCount > self._maxStreams - pool - 1 then return "message_catalog_capacity_exceeded" end
     local created, schema = pcall(Schema.new, Schema, {
         budget = self._budget, maximumMessages = math.max(1, count), maximumFields = self._maximumFields,
         maximumBytes = self._maximumBytes, poolSize = pool, maxStreams = self._maxStreams, logger = self.logger,
@@ -163,7 +174,22 @@ function MessageCatalogReader:_header()
         if Class.isInstance(schema, Schema) then self._schema = schema end
         return "message_catalog_schema_unavailable"
     end
-    self._schema, self._count, self._phase = schema, count, "message"
+    self._schema, self._count, self._version, self._streamCount = schema, count, version, streamCount
+    self._phase = version == 2 and "stream" or "message"
+end
+
+--- Reads one canonical named stream before processing version-two messages.
+--- @return string? failure Stable malformed-input or admission reason.
+function MessageCatalogReader:_streamName()
+    if self._stream > self._streamCount then self._phase = "message"; return end
+    local name, valid = self:_name(false)
+    if not valid or not StreamMap._validName(name)
+        or (self._previousStream and not Identifier.less(self._previousStream, name)) then
+        return "invalid_message_catalog_stream"
+    end
+    local declared = pcall(Schema.stream, self._schema, name)
+    if not declared then return "message_catalog_stream_refused" end
+    self._previousStream, self._stream = name, self._stream + 1
 end
 
 --- Reads a message header or atomically freezes and publishes the completed schema.
@@ -175,6 +201,9 @@ function MessageCatalogReader:_messageHeader()
         if not frozen then
             if Class.isInstance(result, StreamMap) then self._partialStream = result end
             return "message_catalog_freeze_failed"
+        end
+        if self._version == 2 and self._schema._streamMap:getCounts() ~= self._streamCount then
+            return "message_catalog_stream_mismatch"
         end
         self._phase = "ready"
         return
@@ -228,6 +257,7 @@ end
 --- @return string? failure Stable parser failure.
 function MessageCatalogReader:_advance()
     if self._phase == "header" then return self:_header() end
+    if self._phase == "stream" then return self:_streamName() end
     if self._phase == "message" then return self:_messageHeader() end
     if self._phase == "field" then return self:_fieldHeader() end
     return self:_type()
@@ -286,7 +316,7 @@ function MessageCatalogReader:_retire()
         end
         self._leases = nil
     end
-    self._input, self._definition, self._fieldName = nil, nil, nil
+    self._input, self._definition, self._fieldName, self._previousStream = nil, nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "message_catalog_reservation_release_failed")

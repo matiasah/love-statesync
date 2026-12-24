@@ -117,6 +117,39 @@ describe("Message catalog", function()
         payload:dispose()
     end)
 
+    --- Streams used only by omitted declarations still affect shared and pool IDs.
+    --- @return nil
+    it("preserves streams belonging to events, services and explicit declarations", function()
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 1,
+            maximumBytes = 2048, poolSize = 2 })
+        schema:message("Updates", "ordered", "updates"):field("value", T.uint8)
+        schema:event("alpha"):publishedBy("server")
+        schema:service("beta"):operation("call"):runsOn("clients")
+        schema:stream("gamma")
+        assert.is_true(schema:freeze())
+        output = ByteWriter:new({ budget = budget, capacity = 2048 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
+        decoder = CatalogReader:new({ bytes = encode(), budget = budget })
+        assert.equals("ready", decode(decoder))
+        local remote = assert(decoder:getSchema())
+        assert.equals(4, schema:getStreamId("updates"))
+        assert.equals(schema:getStreamId("updates"), remote:getStreamId("updates"))
+        assert.equals(schema:getStreamId("alpha"), remote:getStreamId("alpha"))
+        assert.equals(schema:getStreamId("beta"), remote:getStreamId("beta"))
+        assert.equals(schema:getStreamId("gamma"), remote:getStreamId("gamma"))
+        assert.equals(schema:getEntityStreamId(0), remote:getEntityStreamId(0))
+        serverBinding = MessageBinding:new({ schema = schema, budget = budget, maximumTypeId = 16,
+            maximumUnreliableBytes = 1, maximumReliableBytes = 1 })
+        clientBinding = MessageBinding:new({ schema = remote, budget = budget, maximumTypeId = 16,
+            maximumUnreliableBytes = 1, maximumReliableBytes = 1 })
+        assert.equals("ready", serverBinding:step(1))
+        assert.equals("ready", clientBinding:step(1))
+        assert.equals(serverBinding:getStreamId(16), clientBinding:getStreamId(16))
+    end)
+
     --- Every strict truncation and trailing byte is rejected without publishing a schema.
     --- @return nil
     it("rejects every truncated prefix and noncanonical trailing bytes", function()
@@ -175,12 +208,65 @@ describe("Message catalog", function()
     it("reports writer capacity failure before writing a partial record", function()
         encoder:dispose()
         output:dispose()
-        output = ByteWriter:new({ budget = budget, capacity = 9 })
+        output = ByteWriter:new({ budget = budget, capacity = 11 })
         encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
         assert.same({ "pending", 1 }, { encoder:step(1) })
         assert.same({ nil, "writer_capacity" }, { encoder:step(1) })
-        assert.equals(9, output:getLength())
+        assert.equals(11, output:getLength())
         assert.same({ nil, "writer_capacity" }, { encoder:step(1) })
+    end)
+
+    --- Version two rejects unsorted, repeated, reserved and missing stream entries.
+    --- @return nil
+    it("validates the complete canonical version-two stream list", function()
+        local header = "SMC\2\0\0\0\0\0"
+        local cases = {
+            { header .. "\2\0\1b\1a", "invalid_message_catalog_stream" },
+            { header .. "\2\0\1a\1a", "invalid_message_catalog_stream" },
+            { header .. "\1\0\6entity", "invalid_message_catalog_stream" },
+            { "SMC\2\0\0\0\1\0\0\0\1A\3\1x\0", "message_catalog_stream_mismatch" },
+        }
+        for _, case in ipairs(cases) do
+            local reader = CatalogReader:new({ bytes = case[1], budget = budget })
+            assert.same({ nil, case[2] }, { decode(reader) })
+            reader:dispose()
+        end
+    end)
+
+    --- Existing version-one catalogs remain readable under their original stream semantics.
+    --- @return nil
+    it("reads legacy version-one message catalogs", function()
+        decoder = CatalogReader:new({ bytes = "SMC\1\0\0\0\1\0\1A\2\0\0", budget = budget })
+        assert.equals("ready", decode(decoder))
+        assert.equals("A", decoder:getSchema():getMessageAt(1):getName())
+    end)
+
+    --- The documented 4,000-stream profile retains exact named and pooled IDs remotely.
+    --- @return nil
+    it("round-trips four thousand named streams", function()
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        assert.is_true(budget:dispose().ok)
+        budget = Budget:new({ limits = Limits:new({ items = 300000, bytes = 2000000 }),
+            maximumReservations = 10000 })
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 0,
+            maximumBytes = 65536, poolSize = 1, maxStreams = 4002 })
+        for index = 1, 4000 do schema:stream(string.format("s%04d", index)) end
+        schema:message("Updates", "ordered", "s4000")
+        assert.is_true(schema:freeze())
+        output = ByteWriter:new({ budget = budget, capacity = 65536 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
+        local writeState, writeReason = "pending", nil
+        while writeState == "pending" do writeState, writeReason = encoder:step(32) end
+        assert.equals("ready", writeState, writeReason)
+        decoder = CatalogReader:new({ bytes = assert(output:finish()), budget = budget, maxStreams = 4002 })
+        local state, reason = "pending", nil
+        while state == "pending" do state, reason = decoder:step(32) end
+        assert.equals("ready", state, reason)
+        local remote = assert(decoder:getSchema())
+        assert.equals(4000, remote:getStreamId("s4000"))
+        assert.equals(4001, remote:getEntityStreamId(0))
     end)
 
     --- Capacity and work arguments are checked before any parsing or publication.

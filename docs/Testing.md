@@ -129,7 +129,8 @@ admission, automatic liveness, or the complete schema manifest.
 cleanup retry. It does not test a schema compiler or manifest.
 `spec/statesync/schema/Schema_spec.lua` checks interned local message definitions,
 semantic UTF-8 fields, all-or-none freeze, independent compiled codecs, finite capacity
-and retryable cleanup. It does not test manifest decoding or remote binding.
+and retryable cleanup, including explicit named-stream lifetime. It does not test full
+manifest decoding or binding.
 `spec/statesync/schema/Component_spec.lua` checks interned component attributes, policy
 capture, structured default encoding and cleanup, whole-schema freeze failure, explicit
 unsupported-option rejection and retryable component admission cleanup. It does not test
@@ -159,7 +160,8 @@ prefixes of a nested type, primitive-byte mutations, depth/node/capacity refusal
 retryable ownership. It does not test a manifest parser or authentication.
 `spec/statesync/schema/MessageCatalog_spec.lua` checks independent message-schema
 reconstruction and codec interoperability, atomic remote binding, truncated inputs,
-malformed and duplicate declarations, profile refusal and cleanup retry. It does not test a full manifest,
+malformed and duplicate declarations, version-one compatibility, exact 4,000-stream
+version-two round trips, profile refusal and cleanup retry. It does not test a full manifest,
 hash verification or connection negotiation.
 `spec/statesync/schema/CatalogHashVerifier_spec.lua` checks SHA-256 verification through
 a test-only LÖVE adapter, mismatches, provider failures, exclusive ownership, cleanup

@@ -99,6 +99,48 @@ describe("Schema message declarations", function()
         assert.has_error(function() schema:message("Four", "unreliable") end, "schema_message_capacity")
     end)
 
+    --- Explicit streams participate in canonical ordering even if no message uses them.
+    --- @return nil
+    it("interns explicit streams and freezes them with the shared stream map", function()
+        assert.equals("alpha", schema:stream("alpha"))
+        assert.equals("alpha", schema:stream("alpha"))
+        schema:message("One", "ordered", "omega")
+        assert.has_error(function() schema:stream("entity") end, "invalid_stream_name")
+        assert.is_true(schema:freeze())
+        assert.equals(1, schema:getStreamId("alpha"))
+        assert.equals(2, schema:getStreamId("omega"))
+        assert.equals("alpha", schema:stream("alpha"))
+        assert.has_error(function() schema:stream("late") end, "schema_frozen")
+    end)
+
+    --- Failed named-stream lease cleanup remains reachable for explicit retry.
+    --- @return nil
+    it("retries explicit stream reservation cleanup", function()
+        schema:stream("alpha")
+        local lease = schema._declaredStreams[1].reservation
+        Reservation.release = function(owner)
+            if rawequal(owner, lease) then error("injected_release_failure") end
+            return release(owner)
+        end
+        assert.has_error(function() schema:dispose() end, "schema_disposal_failed")
+        Reservation.release = release
+        schema:dispose()
+    end)
+
+    --- Pool and declared-stream limits reject overflow without mutating existing names.
+    --- @return nil
+    it("enforces explicit stream capacity before mutation", function()
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 0,
+            maximumBytes = 32, poolSize = 1, maxStreams = 3 })
+        assert.equals("one", schema:stream("one"))
+        assert.has_error(function() schema:stream("two") end, "schema_stream_capacity")
+        assert.equals("one", schema:stream("one"))
+        assert.is_true(schema:freeze())
+        assert.equals(1, schema:getStreamId("one"))
+        assert.equals(2, schema:getEntityStreamId(0))
+    end)
+
     --- A failed whole-schema freeze publishes neither formats nor stream mapping.
     --- @return nil
     it("leaves all declarations mutable when stream capacity prevents freeze", function()

@@ -84,6 +84,7 @@ measurement; the frozen stream map makes its own additional budget admission.
 | --- | --- |
 | `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
 | `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
+| `stream(name)` | Intern an explicit named stream and return its exact name as a selector. It contributes to the frozen map even when no message uses it. |
 | `freeze()` | Validate all message, component, operation, event and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
 | `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
 | `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
@@ -97,6 +98,12 @@ succeeded. If map construction and its rollback both fail, the error is the fenc
 `StreamMap`; the caller must dispose it before retrying. Do not retain borrowed formats
 after disposing the schema. Identifiers use exact UTF-8 byte identity; no normalization
 or locale folding is performed.
+
+Explicit streams reject the reserved selector `entity`, intern by name and can be retrieved
+again after freeze. They reserve two items apiece and charge the name plus one byte to
+declaration capacity. Their count is limited by the bootstrap named-stream ceiling and
+the configured stream capacity after the entity pool; the final union with implicitly
+referenced streams must also fit. Stream-map admission remains separate and can fail.
 
 ### Implemented local named types
 
@@ -297,13 +304,20 @@ catalog is **not the complete manifest or its wire protocol**: it does not carry
 custom-type registries, components, classes, services, events, or hashes. It is not
 connected to the handshake. Integrating a complete manifest may require a new format.
 
-The version-one catalog contains `"SMC"` and version byte 1, a three-byte little-endian
-entity-pool size and a two-byte message count. Each message contains a one-byte-length
+The writer emits version two: `"SMC"` and version byte 2, a three-byte little-endian
+entity-pool size, a two-byte message count and a two-byte named-stream count, followed
+by the complete canonical stream names as one-byte-length-prefixed UTF-8 strings.
+The list includes streams from events, services and explicit declarations even though
+those definitions themselves are not in the catalog. This preserves message and pool
+stream IDs when reconstructing a message-only schema. Each message contains a one-byte-length
 UTF-8 name, one-byte delivery code (`0` unreliable, `1` sequenced, `2` reliable, `3`
 ordered), one-byte-length stream name (zero for absent), and a one-byte field count.
 Each field contains a one-byte-length UTF-8 name, a two-byte descriptor length, and the
 canonical version-one type descriptor. Messages and fields remain in declaration order;
 IDs are still assigned by `MessageBinding`, starting at 16.
+The reader also accepts version one, which lacks the stream list and can reconstruct only
+streams referenced by its messages; a version-one catalog cannot preserve IDs affected
+by other omitted declarations. Version-one-only readers cannot read version two.
 
 Create a writer with `MessageCatalogWriter:new({ schema = frozenSchema, writer = byteWriter,
 budget = budget })`. It retains the schema and exclusively borrows the byte-aligned writer.
@@ -321,11 +335,14 @@ schema; call `dispose()` even after failure. Cleanup failures are fenced and ret
 The defaults allow 32 messages, 16 fields per message, 65,536 catalog/declaration bytes,
 256 nodes per type and 4,096 total streams; the constructor permits bounded overrides.
 Schema, type-decoder and stream-map reservations are additional to the catalog input and
-slot reservation. A transition can copy or compare a descriptor up to 65,535 bytes,
+slot reservation. Version-two reconstruction also makes one schema reservation per
+named stream, so callers must budget enough reservation handles. A stream transition
+can compare against up to 4,095 previously declared names; a transition can also copy or compare a descriptor up to 65,535 bytes,
 and final schema freeze is a bounded but synchronous operation over all declarations;
 work units are not a per-byte CPU guarantee.
 
-The reader checks names, duplicates, delivery/stream combinations, canonical type
+The reader checks names, duplicates, canonical stream ordering and completeness,
+delivery/stream combinations, canonical type
 descriptors, limits, truncation and trailing bytes. It does **not** authenticate its input,
 verify a schema hash or negotiate compatibility. A higher layer must perform those gates
 before trusting the resulting schema or accepting application traffic.

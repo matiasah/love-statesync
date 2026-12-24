@@ -1,4 +1,4 @@
---- Incrementally writes the version-one message-declaration section of a schema.
+--- Incrementally writes the version-two message catalog with its complete stream map.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -21,9 +21,11 @@ local Schema = require("statesync.schema.Schema")
 --- @field private _writer SyncByteWriter? Exclusively borrowed output writer.
 --- @field private _reservation SyncReservation? Owned metadata admission.
 --- @field private _count integer Number of messages.
+--- @field private _stream integer One-based named stream being written.
+--- @field private _streamCount integer Number of named streams in the frozen schema.
 --- @field private _message integer One-based message being written.
 --- @field private _field integer One-based field being written.
---- @field private _phase "header"|"message"|"field"|"ready"|"failed"|"closed" Current state.
+--- @field private _phase "header"|"stream"|"message"|"field"|"ready"|"failed"|"closed" Current state.
 --- @field private _failure string? Stable failure after writer refusal.
 --- @field private _busy boolean Whether progress or disposal is active.
 --- @field private _modes table<SyncDeliveryMode, integer> Fixed version-one delivery codes.
@@ -63,6 +65,7 @@ function MessageCatalogWriter:new(options)
     Logger.validate(parent)
     local owner = setmetatable({
         _schema = schema, _writer = writer, _retained = false, _count = schema._count,
+        _stream = 1, _streamCount = schema._streamMap:getCounts(),
         _message = 1, _field = 1, _phase = "header", _busy = false,
     }, MessageCatalogWriter)
     local admitted = Budget.reserve(budget, { items = 1 })
@@ -76,17 +79,28 @@ function MessageCatalogWriter:new(options)
     return owner
 end
 
---- Writes one complete header, message header, or field after capacity preflight.
+--- Writes one complete header, stream, message header, or field after capacity preflight.
 --- @return string? failure Stable writer or invariant failure.
 function MessageCatalogWriter:_advance()
     local writer = self._writer
     if self._phase == "header" then
-        local ok, reason = writer:checkCapacity(9)
+        local ok, reason = writer:checkCapacity(11)
         if not ok then return reason end
-        assert(writer:writeBytes("SMC\1"))
+        assert(writer:writeBytes("SMC\2"))
         assert(writer:writeUnsigned(self._schema._poolSize, 3))
         assert(writer:writeUnsigned(self._count, 2))
-        self._phase = "message"
+        assert(writer:writeUnsigned(self._streamCount, 2))
+        self._phase = "stream"
+        return
+    end
+    if self._phase == "stream" then
+        if self._stream > self._streamCount then self._phase = "message"; return end
+        local name = assert(self._schema._streamMap:getName(self._stream))
+        local ok, reason = writer:checkCapacity(1 + #name)
+        if not ok then return reason end
+        assert(writer:writeUnsigned(#name, 1))
+        assert(writer:writeBytes(name))
+        self._stream = self._stream + 1
         return
     end
     if self._phase == "message" then
