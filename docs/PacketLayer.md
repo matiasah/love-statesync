@@ -1521,7 +1521,8 @@ version byte `1`, and a six-byte little-endian inclusive last completed block ID
 corresponding floor is that ID plus one, including when it equals 2^48. The receiver
 rejects unknown versions, trailing or truncated bytes, out-of-range IDs, and a claimed
 new range that is not wholly represented by its retained fragment identities. A valid
-floor is retained before acknowledging the packet; older floors are harmless. It never
+range must also contain only fully reassembled blocks. A valid floor is retained before
+acknowledging the packet; older floors are harmless. It never
 releases live blocks merely because a peer reports progress. This control is valid only
 after packet authentication and direction-specific profile selection.
 

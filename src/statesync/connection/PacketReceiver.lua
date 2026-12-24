@@ -241,8 +241,14 @@ function PacketReceiver:_parseFragmentProgress(reader)
         if expected > registry._capacity then return false, "invalid_fragment_progress" end
         local retained = 0
         for index = 1, registry._capacity do
-            local block = registry._records[index].block
-            if block ~= nil and block >= registry._floor and block < floor then retained = retained + 1 end
+            local record = registry._records[index]
+            local block = record.block
+            if block ~= nil and block >= registry._floor and block < floor then
+                if not record.done and (not record.receiver or not record.receiver._complete) then
+                    return false, "invalid_fragment_progress"
+                end
+                retained = retained + 1
+            end
         end
         if retained ~= expected then return false, "invalid_fragment_progress" end
     end
