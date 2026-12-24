@@ -111,6 +111,23 @@ function PacketAdmission:begin(sequence)
     return true, "new"
 end
 
+--- Enlists one distinct exclusively borrowed receiver for the current packet.
+--- @param owner table Supported participant.
+--- @param class table Matching concrete receiver class.
+--- @return boolean opened Whether this participant is staged.
+--- @return string? reason Capacity or receiver refusal.
+function PacketAdmission:_enlist(owner, class)
+    for index = 1, self._count do
+        if self._owners[index] == owner then return true end
+    end
+    if self._count == self._capacity then self._rejected = true; return false, "packet_admission_owners_full" end
+    local opened, reason = class.beginPacket(owner)
+    if not opened then self._rejected = true; return false, reason end
+    self._count = self._count + 1
+    self._owners[self._count] = owner
+    return true
+end
+
 --- Stages one reliable, ordered, sequenced or fragmented identity in its matching receive owner.
 --- Each owner is exclusively borrowed until commit or successful abort.
 --- Sequenced payloads must be separately admitted before commit.
@@ -130,19 +147,37 @@ function PacketAdmission:stage(owner, id, payload)
         self._rejected = true
         return false, "invalid_packet_admission_owner"
     end
-    local found = false
-    for index = 1, self._count do
-        if self._owners[index] == owner then found = true; break end
-    end
-    if not found then
-        if self._count == self._capacity then self._rejected = true; return false, "packet_admission_owners_full" end
-        local opened, reason = class.beginPacket(owner)
-        if not opened then self._rejected = true; return false, reason end
-        self._count = self._count + 1
-        self._owners[self._count] = owner
-    end
+    local opened, reason = self:_enlist(owner, class)
+    if not opened then return false, reason end
     self._busy = true
     local called, accepted, status = pcall(class.stage, owner, id, payload)
+    self._busy = false
+    if not called then self._rejected = true; error(accepted, 0) end
+    if not accepted then self._rejected = true end
+    return accepted, status
+end
+
+--- Stages an ordered fragmented-parent claim in the packet transaction.
+--- @param owner any Ordered receive window for the parent stream.
+--- @param id any Parent ordered message ID.
+--- @param block any Non-reused fragment block ID.
+--- @param totalBytes any Complete parent byte length.
+--- @return boolean accepted Whether the claim was staged or already retained.
+--- @return string status new, duplicate or a stable refusal.
+function PacketAdmission:stageFragmentParent(owner, id, block, totalBytes)
+    if self._closed or self._failed then return false, "packet_admission_closed" end
+    if self._busy or self._aborting then return false, "packet_admission_in_use" end
+    if self._sequence == nil then return false, "packet_admission_not_started" end
+    if self._rejected then return false, "packet_admission_rejected" end
+    if not self:_queuesValid() then self._failed = true; return false, "packet_admission_queue_changed" end
+    if not Class.isInstance(owner, OrderedWindow) then
+        self._rejected = true
+        return false, "invalid_packet_admission_owner"
+    end
+    local opened, reason = self:_enlist(owner, OrderedWindow)
+    if not opened then return false, reason end
+    self._busy = true
+    local called, accepted, status = pcall(OrderedWindow.stageFragment, owner, id, block, totalBytes)
     self._busy = false
     if not called then self._rejected = true; error(accepted, 0) end
     if not accepted then self._rejected = true end

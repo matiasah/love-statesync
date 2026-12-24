@@ -1322,8 +1322,10 @@ authentication, an endpoint, or connection-wide failure propagation.
 #### Implemented ordered receive window
 
 `statesync.connection.OrderedWindow:new({ budget = budget, capacity = count,
-maximumBytes = bytes, maximumSequence = maximum })` owns a bounded window beginning at
-message ID zero. It reserves `7 * count + 1` metadata `items` for at most 256 slots and
+maximumBytes = bytes, maximumSequence = maximum, maximumFragmentParentBytes = limit })`
+owns a bounded window beginning at message ID zero. The fragment limit is optional and
+defaults to zero (disabled); otherwise it cannot exceed `maximumBytes`. It reserves
+`11 * count + 1` metadata `items` for at most 256 slots and
 borrows an `items`/`bytes` budget. Each staged payload reserves one additional item and
 its actual byte length; aggregate retained bytes are limited by `maximumBytes`, at most
 262,144. The caller must bound and validate the complete packet, authenticate and authorize
@@ -1333,10 +1335,13 @@ its sender, and supply complete immutable payload strings before admitting frame
 | --- | --- |
 | `beginPacket()` | Open one packet transaction; no consumer can pop during staging. |
 | `stage(id, payload)` | Retain a frame, or report a duplicate; IDs outside the fixed horizon, conflicting retained duplicates, invalid input and insufficient capacity reject the transaction until it is aborted. |
+| `stageFragment(id, block, totalBytes)` | Claim the same ordered ID for a fragmented parent and its logical capacity without reserving payload memory; conflicting unfragmented or block identities reject the transaction. |
+| `fulfillFragment(id, block, receiver)` | Attach a committed, validated, completed receiver to its existing claim; the receiver is exclusively borrowed until delivery or failure. |
 | `commitPacket()` | Publish the complete staged set only after every packet frame has been validated and admitted. |
 | `abortPacket()` | Roll back a rejected packet. Failed reservation release fences staging and must be retried before use. |
-| `pop()` | Transfer the next in-order ID, payload and payload reservation to an already-admitted consumer. The consumer must retain and eventually release that reservation. A gap does not advance the stream. |
+| `pop()` | Transfer the next in-order ID, payload and payload reservation to an already-admitted consumer. For a fragmented parent, the fifth result is its block ID; retire that block after transfer. A missing or incomplete parent does not advance the stream. |
 | `getStatus()` | Return the next ID, committed count, retained byte count and staged count. |
+| `getFragmentReservedBytes()` | Return the total logical capacity reserved for staged and committed fragmented parents, separate from actual retained payload bytes. |
 | `fail()` / `dispose()` | After terminal connection failure, fence the window and explicitly release retained payloads, with retry on failure; ordinary disposal refuses to discard them. |
 
 IDs do not wrap. IDs below the delivered horizon but no more than `capacity` behind it
@@ -1344,7 +1349,13 @@ are treated as duplicates without retaining old payloads for comparison; older I
 reject the packet as outside the replay horizon. The future connection must abort on any failed
 frame, acknowledge only after all reliable frames and any reassembly/output obligations
 have been admitted, and supply a separately bounded ready consumer before `pop()`.
-This window alone does not provide fragmentation, retransmission, ACK generation,
+When fragmentation is enabled, later messages cannot consume the logical capacity
+needed for a maximum-sized fragmented parent at an earlier unseen ID. A claim reserves
+the parent's declared length against the window ceiling, not the budget's payload bytes;
+the fragment receiver charges actual bytes as they arrive. Ensure the shared budget also
+has room for fragments and temporary assembled output. Fragment receivers remain
+registry-owned: remove window and queue references before terminal registry cleanup.
+This window alone does not parse fragments, retransmit, generate ACKs, provide
 authentication, an endpoint or a reliable-delivery implementation.
 
 #### Implemented reliable-unordered receive retention
@@ -1384,6 +1395,8 @@ participating receiver exclusively until the transaction ends.
 transaction. After authenticating the packet, the caller validates its complete framing
 and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame;
 for a sequenced frame, pass `nil` for payload and separately admit new output.
+For an ordered fragment, `stageFragmentParent(window, id, block, totalBytes)` enlists
+the ordered window in the same transaction before staging its fragment receiver.
 For a fragment, pass its zero-based index and bytes to its `FragmentReceiver`. Before
 committing a packet completing a block, call `prepareFragment(receiver, queue)` with a
 bounded `RingBuffer`. It assembles the output and reserves a queue slot holding the
@@ -1391,7 +1404,10 @@ receiver. The queue is exclusively borrowed until commit or abort; consumers mus
 inspect or modify it during that transaction. A full queue rejects preparation without
 acknowledging the packet. `commit()` refuses a final fragment without assembled output
 and a reserved queue slot, and `abort()` removes staged queue slots as well as fragments.
-After commit, pop the receiver, call `take()`, and release the returned payload lease.
+After commit, pop the receiver. For an ordered parent, attach it with
+`window:fulfillFragment(id, block, receiver)`; after `window:pop()` transfers it, call
+`registry:complete(block)` and release the returned payload lease. For an unordered
+parent, call `take()` directly and release its lease.
 Before commit, use the receiver's borrowed `peekCompletion()` bytes to validate the
 complete parent against the selected message codec and abort on invalid input.
 Repeated use of an owner consumes only one participant slot. Any refusal fences the
