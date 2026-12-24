@@ -102,8 +102,9 @@ describe("EstablishedConnection", function()
     --- @param token string? Selected routing token; defaults to "test".
     --- @param fragmentEnabled boolean? Whether to enable fragment profiles; defaults to false.
     --- @param large boolean? Whether to use maximum-sized fragment bodies; defaults to false.
+    --- @param cleanupReceive boolean? Whether terminal cleanup includes receive obligations; defaults to false.
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer, token, fragmentEnabled, large)
+    local function side(transport, peer, token, fragmentEnabled, large, cleanupReceive)
         token = token or "test"
         local value = {}
         local datagramBytes = large and 400 or 128
@@ -175,6 +176,7 @@ describe("EstablishedConnection", function()
         value.connection = EstablishedConnection:new({
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
             writer = value.writer, header = value.messageHeader, estimator = value.estimator,
+            cleanupReceive = cleanupReceive,
             fragmentEnvelope = value.fragmentEnvelope, fragmentType = fragmentEnabled and 0 or nil, bindings = {
                 { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec,
                     sender = value.orderedSend, owner = 1 },
@@ -372,6 +374,36 @@ describe("EstablishedConnection", function()
         for _ = 1, 3 do assert.is_true(receiveSide.connection:update(10, 32)) end
         assert.same({ false, "delivery_timeout" }, { receiveSide.connection:update(10, 32) })
         assert.equals(1, block._bytes)
+    end)
+
+    --- Opt-in terminal cleanup drains receive owners and fragment references before registry retirement.
+    --- @return nil
+    it("incrementally cleans admitted fragment receives on terminal failure", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        receiveSide = side(rightTransport, leftTransport:getLocalAddress(), nil, true, false, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42", fragmentBytes = 1,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        local packet, peer = rightTransport:receive()
+        assert.is_true(receiveSide.connection:receive(packet, peer, 0.5))
+        assert.is_not_nil(receiveSide.fragmentOutput:peek())
+        local status
+        for _ = 1, 32 do
+            local progressed
+            progressed, status = receiveSide.connection:fail(1)
+            assert.is_true(progressed)
+            if status == "done" then break end
+        end
+        assert.equals("done", status)
+        assert.is_nil(receiveSide.fragmentOutput:peek())
+        assert.equals(0, receiveSide.fragmentRegistry._count)
+        assert.same({ nil, "ordered_window_closed" }, { receiveSide.orderedReceive:getStatus() })
+        repeat
+            local progressed
+            progressed, status = fragmentSide.connection:fail(32)
+            assert.is_true(progressed)
+        until status == "done"
     end)
 
     --- Resolved packet references retire fragmented parents only after all ACKs.

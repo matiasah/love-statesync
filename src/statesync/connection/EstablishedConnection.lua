@@ -35,6 +35,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field bindings SyncEstablishedConnectionBinding[] Dense selected type mappings.
 --- @field fragmentEnvelope SyncFragmentEnvelope? Exclusively borrowed selected fragment codec; defaults to disabled.
 --- @field fragmentType integer? Reserved outer fragment message type; required with fragmentEnvelope.
+--- @field cleanupReceive boolean? Whether terminal failure also clears borrowed receive obligations; defaults to false.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncEstablishedConnection
@@ -67,6 +68,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _pendingFragment integer? Fragment index for a consumed fragment acknowledgement.
 --- @field private _ackDue boolean Whether received message data needs an outgoing acknowledgement.
 --- @field private _failOwner integer Next send owner to release during terminal failure.
+--- @field private _cleanupReceive boolean Whether terminal cleanup includes receive obligations.
 --- @field private _time number Last accepted nondecreasing active-time observation.
 --- @field private _failed boolean Whether a terminal invariant or delivery failure fenced admission.
 --- @field private _closed boolean Whether final cleanup has begun.
@@ -148,10 +150,12 @@ function EstablishedConnection:new(options)
     for key in next, options do
         assert(key == "budget" or key == "sender" or key == "receiver" or key == "reader" or key == "writer"
             or key == "header" or key == "estimator" or key == "bindings" or key == "fragmentEnvelope"
-            or key == "fragmentType" or key == "logger",
+            or key == "fragmentType" or key == "cleanupReceive" or key == "logger",
             "invalid_established_connection_option")
     end
     local budget, sender, receiver, header = options.budget, options.sender, options.receiver, options.header
+    assert(options.cleanupReceive == nil or type(options.cleanupReceive) == "boolean",
+        "invalid_established_receive_cleanup")
     assert(Class.isInstance(budget, Budget) and not budget._disposed
         and budget:getLimits():has("items") and budget:getLimits():has("bytes"), "invalid_established_connection_budget")
     assert(Class.isInstance(sender, ConnectionSender) and not sender._closed and not sender._failed
@@ -193,7 +197,8 @@ function EstablishedConnection:new(options)
         _reference = { { owner = 0, message = 0 } },
         _emptyReferences = {},
         _fragmentEnvelope = options.fragmentEnvelope, _fragmentType = options.fragmentType, _nextBlock = 0,
-        _time = 0, _ackDue = false, _failOwner = 1, _failed = false, _closed = false, _busy = false,
+        _time = 0, _ackDue = false, _failOwner = 1, _cleanupReceive = options.cleanupReceive or false,
+        _failed = false, _closed = false, _busy = false,
     }, EstablishedConnection)
     local admitted = Budget.reserve(budget, { items = 4 + 8 * count, bytes = sender._maximumBytes })
     assert(admitted.ok, "established_connection_capacity_unavailable")
@@ -618,6 +623,12 @@ function EstablishedConnection:_fail(maximumWork)
         self._failOwner, work = self._failOwner + 1, work + 1
     end
     if self._failOwner <= self._ownerCount or work == maximumWork then return true, "pending" end
+    if self._cleanupReceive and self._receiver._packets._failPhase ~= "done" then
+        local progressed, status, consumed = self._receiver._packets:fail(maximumWork - work)
+        if not progressed then return false, status end
+        work = work + consumed
+        if status ~= "done" or work == maximumWork then return true, "pending" end
+    end
     self._pendingOwner, self._pendingMessage, self._pendingFragment = nil, nil, nil
     local tracker, references = self._sender._tracker, self._sender._references
     while work < maximumWork do

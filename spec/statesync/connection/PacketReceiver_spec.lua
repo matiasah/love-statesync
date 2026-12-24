@@ -248,6 +248,73 @@ describe("PacketReceiver", function()
         assert.same({ 2, 3, 2, 0, false }, { block:getStatus() })
     end)
 
+    --- Terminal cleanup preserves unfinished owners and queues until a failed release succeeds.
+    --- @return nil
+    it("incrementally cleans reliable, fragment and unreliable receive obligations", function()
+        enableFragments()
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 0, nil, nil))
+        assert.is_true(fragmentEnvelope:write(writer, 0, 0, 16, "reliable", nil, 0, "\97\98", 2))
+        assert.is_true(reader:reset(writer:finish()))
+        assert.is_true(receiver:receive(reader, 0, 1))
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "ordered", 17, 1, 0))
+        assert.is_true(secondCodec:write(writer, true))
+        assert.is_true(header:write(writer, "unreliable", 18, nil, nil))
+        assert.is_true(thirdCodec:write(writer, 7))
+        assert.is_true(reader:reset(writer:finish()))
+        assert.is_true(receiver:receive(reader, 1, 1))
+        local target = ordered._leases[1]
+        Reservation.release = function(value)
+            if value == target then error("injected_release_failure") end
+            return release(value)
+        end
+        local progressed, reason = receiver:fail(32)
+        Reservation.release = release
+        assert.same({ false, "ordered_cleanup_failed" }, { progressed, reason })
+        assert.is_not_nil(fragmentOutput:peek())
+        assert.equals(1, fragmentRegistry._count)
+        local status
+        for _ = 1, 16 do
+            local work
+            progressed, status, work = receiver:fail(1)
+            assert.is_true(progressed)
+            assert.is_true(work <= 1)
+            if status == "done" then break end
+        end
+        assert.equals("done", status)
+        assert.is_nil(fragmentOutput:peek())
+        assert.is_nil(output:peek())
+        assert.equals(0, fragmentRegistry._count)
+        assert.same({ nil, "reliable_receiver_closed" }, { reliable:getStatus() })
+        assert.same({ nil, "ordered_window_closed" }, { ordered:getStatus() })
+    end)
+
+    --- Registry cleanup retains fragment ownership when a fragment lease cannot be released.
+    --- @return nil
+    it("retries fragment registry cleanup after terminal receive failure", function()
+        enableFragments()
+        assert.is_true(reader:reset(fragmentBody(0, "\97\98")))
+        assert.is_true(receiver:receive(reader, 0, 1))
+        local block = assert(fragmentRegistry:open({ block = 0, parentType = 16, mode = "reliable", id = 0,
+            totalBytes = 2, fragmentBytes = 1, fragmentCount = 2, now = 1, deadline = 11 }))
+        local target = block._leases[1]
+        Reservation.release = function(value)
+            if value == target then error("injected_release_failure") end
+            return release(value)
+        end
+        local progressed, reason = receiver:fail(32)
+        Reservation.release = release
+        assert.same({ false, "fragment_cleanup_failed" }, { progressed, reason })
+        assert.equals(1, fragmentRegistry._count)
+        local status
+        repeat
+            progressed, status = receiver:fail(1)
+            assert.is_true(progressed)
+        until status == "done"
+        assert.equals(0, fragmentRegistry._count)
+    end)
+
     --- Encodes a reliable message followed by an ordered boolean message.
     --- @param stream integer Ordered stream ID.
     --- @return string bytes Complete unfragmented packet body.

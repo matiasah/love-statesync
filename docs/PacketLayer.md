@@ -1479,6 +1479,15 @@ Internal or borrowed-owner invariant failures fence the receiver and require ter
 connection cleanup. The header, coordinator, codecs and receive owners must remain
 and output queue must remain live and exclusively borrowed while a receive is active.
 
+After any pending packet rollback succeeds, `fail(maximumWork)` fences the receiver and
+incrementally fails its reliable and ordered owners, removes completion-queue references,
+fails the fragment registry, and drains undelivered unreliable output. Work is 1–32
+transitions per call; owner and registry scans are separately bounded by their capacities.
+It returns `true, "pending"|"done", work` or `false, reason, work`; retry cleanup failures.
+It does not release payload leases already transferred to a consumer, close borrowed
+owners, or dispose the sequenced window. This operation discards undelivered receive
+obligations and is appropriate only after terminal connection failure.
+
 To enable fragment admission, supply `fragments = { envelope = envelope, typeId = typeId,
 registry = registry, output = completionQueue, reader = bodyReader, writer = headerWriter,
 timeout = timeout }`. The reserved `typeId` must not be a bound message type.
@@ -1613,6 +1622,9 @@ Optionally supply a borrowed `fragmentEnvelope` using the same message header, t
 with a distinct reserved `fragmentType`, to enable explicit fragmented sends. The
 envelope and its component codecs must remain live and exclusively serialized with the
 connection.
+Set `cleanupReceive = true` to make terminal `fail` also drive the packet receiver's
+bounded receive cleanup. The default is `false`, leaving those borrowed obligations to
+the caller as before. Transferred application leases remain the consumer's responsibility.
 
 | Method | Implemented contract |
 | --- | --- |
@@ -1623,7 +1635,7 @@ connection.
 | `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
 | `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. With a receive fragment profile, scan one registry slot each for timeouts and transferred completions, and prioritize at most one completion on alternate updates. `maximumWork` is 1–32 outcome transitions, losses, dispatches or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
-| `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and clean receive owners. |
+| `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. When `cleanupReceive` is enabled, also fail and drain undelivered receive obligations. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and, unless opted in, clean receive owners. |
 | `dispose()` | Release coordination resources only after retained packet/reference/send obligations and pending ACK work are drained; borrowed owners stay open. Cleanup is retryable. |
 
 `now` and `deadline` use caller-supplied nondecreasing **active time**; the coordinator

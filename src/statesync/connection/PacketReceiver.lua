@@ -67,6 +67,8 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field private _newFragmentBlock integer? Newly opened block requiring rollback cleanup.
 --- @field private _time number Last accepted fragment active-time observation.
 --- @field private _pending boolean Whether packet rollback requires completion.
+--- @field private _failPhase "owners"|"completion"|"registry"|"output"|"done" Terminal cleanup phase.
+--- @field private _failKey integer? Last receive binding visited during terminal cleanup.
 --- @field private _failed boolean Whether an internal failure fenced further admission.
 --- @field private _closed boolean Whether final cleanup has begun.
 --- @field private _busy boolean Whether parsing or cleanup is active.
@@ -184,7 +186,8 @@ function PacketReceiver:new(options)
     local owner = setmetatable({
         _header = header, _admission = admission, _output = output, _bindings = {}, _frames = {},
         _stagedCount = 0, _stagedBytes = 0, _queueAttempts = 0, _maximumFrames = options.maximumFrames,
-        _maximumFrameBytes = options.maximumFrameBytes, _time = 0, _pending = false, _failed = false,
+        _maximumFrameBytes = options.maximumFrameBytes, _time = 0, _pending = false, _failPhase = "owners",
+        _failed = false,
         _closed = false, _busy = false,
     }, PacketReceiver)
     if fragments then
@@ -531,6 +534,77 @@ function PacketReceiver:_dispatchFragment()
         return false, "packet_fragment_queue_invariant"
     end
     return true, "dispatched"
+end
+
+--- Fences admission and incrementally releases undelivered receive obligations.
+--- Pending packet rollback must finish before this terminal operation.
+--- @param maximumWork any Maximum cleanup transitions, from 1 through 32.
+--- @return boolean progressed Whether the cleanup step succeeded.
+--- @return string status pending, done, or a retryable cleanup refusal.
+--- @return integer? work Number of completed cleanup transitions.
+function PacketReceiver:fail(maximumWork)
+    if self._closed then return false, "packet_receiver_closed" end
+    if self._busy or self._pending then return false, "packet_receiver_in_use" end
+    if not MessageHeader._inRange(maximumWork, 1, 32) then return false, "invalid_packet_receiver_work" end
+    self._failed, self._busy = true, true
+    local called, progressed, status, work = pcall(PacketReceiver._fail, self, maximumWork)
+    self._busy = false
+    if not called then return false, "packet_receiver_cleanup_failed" end
+    return progressed, status, work
+end
+
+--- Releases receive owners, queued references, registry blocks and unreliable output in order.
+--- @param maximumWork integer Maximum cleanup transitions.
+--- @return boolean progressed Whether the cleanup step succeeded.
+--- @return string status pending, done, or a retryable cleanup refusal.
+--- @return integer? work Number of completed transitions.
+function PacketReceiver:_fail(maximumWork)
+    local work = 0
+    while work < maximumWork do
+        if self._failPhase == "owners" then
+            local key, entry = next(self._bindings, self._failKey)
+            if key == nil then
+                self._failPhase = "completion"
+            else
+                if entry.mode == "reliable" or entry.mode == "ordered" then
+                    local released, reason = entry.receiver:fail()
+                    if not released then return false, reason, work end
+                end
+                self._failKey, work = key, work + 1
+            end
+        elseif self._failPhase == "completion" then
+            local queue = self._fragments and self._fragments.output
+            if queue and queue._count > 0 then
+                local _, _, reason = queue:pop()
+                if reason then return false, reason, work end
+                work = work + 1
+            else
+                self._failPhase = "registry"
+            end
+        elseif self._failPhase == "registry" then
+            local registry = self._fragments and self._fragments.registry
+            if registry then
+                local before = registry._count
+                local released, status = registry:fail(maximumWork - work)
+                if not released then return false, status, work end
+                work = work + math.max(1, before - registry._count)
+                if status == "done" then self._failPhase = "output" end
+            else
+                self._failPhase = "output"
+            end
+        elseif self._failPhase == "output" then
+            if self._output._count > 0 then
+                local _, _, reason = self._output:pop()
+                if reason then return false, reason, work end
+                work = work + 1
+            else
+                self._failPhase = "done"
+            end
+        else
+            return true, "done", work
+        end
+    end
+    return true, self._failPhase == "done" and "done" or "pending", work
 end
 
 --- Fences the receiver after pending rollback is resolved.
