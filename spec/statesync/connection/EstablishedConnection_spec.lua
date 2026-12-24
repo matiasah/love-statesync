@@ -103,8 +103,9 @@ describe("EstablishedConnection", function()
     --- @param fragmentEnabled boolean? Whether to enable fragment profiles; defaults to false.
     --- @param large boolean? Whether to use maximum-sized fragment bodies; defaults to false.
     --- @param cleanupReceive boolean? Whether terminal cleanup includes receive obligations; defaults to false.
+    --- @param fragmentWindow integer? Optional outgoing block-ID progress window.
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer, token, fragmentEnabled, large, cleanupReceive)
+    local function side(transport, peer, token, fragmentEnabled, large, cleanupReceive, fragmentWindow)
         token = token or "test"
         local value = {}
         local datagramBytes = large and 400 or 128
@@ -176,7 +177,7 @@ describe("EstablishedConnection", function()
         value.connection = EstablishedConnection:new({
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
             writer = value.writer, header = value.messageHeader, estimator = value.estimator,
-            cleanupReceive = cleanupReceive,
+            cleanupReceive = cleanupReceive, fragmentWindow = fragmentWindow,
             fragmentEnvelope = value.fragmentEnvelope, fragmentType = fragmentEnabled and 0 or nil, bindings = {
                 { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec,
                     sender = value.orderedSend, owner = 1 },
@@ -286,8 +287,9 @@ describe("EstablishedConnection", function()
     --- Real established send and verified receive share the frame delivery contract.
     --- @return nil
     it("delivers and acknowledges a fragmented parent across established peers", function()
-        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true, nil, nil, 2)
         receiveSide = side(rightTransport, leftTransport:getLocalAddress(), nil, true)
+        assert.same({ nil, "fragment_progress_disabled" }, { receiveSide.connection:getFragmentRetirementFloor() })
         local block = ReliableBlock:new({ budget = budget, payload = "\42", fragmentBytes = 1,
             maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
         assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
@@ -303,13 +305,66 @@ describe("EstablishedConnection", function()
         local ack, peer = leftTransport:receive()
         assert.is_true(fragmentSide.connection:receive(ack, peer, 0.5))
         assert.is_true(fragmentSide.connection:update(0.5, 32))
+        assert.equals(1, fragmentSide.connection:getFragmentRetirementFloor())
         assert.same({ 1, 1, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
         for _ = 1, 3 do assert.is_true(receiveSide.connection:update(0.5, 32)) end
         assert.same({ nil, "fragment_parent_completed" }, { receiveSide.fragmentRegistry:open({
             block = 0, parentType = 16, mode = "ordered", stream = 1, id = 0,
             totalBytes = 1, fragmentBytes = 1, fragmentCount = 1, now = 0.5, deadline = 10.5,
         }) })
+        assert.is_true(receiveSide.fragmentRegistry:retireBefore(fragmentSide.connection:getFragmentRetirementFloor()))
+        assert.same({ nil, "fragment_block_stale" }, { receiveSide.fragmentRegistry:open({
+            block = 0, parentType = 16, mode = "ordered", stream = 1, id = 0,
+            totalBytes = 1, fragmentBytes = 1, fragmentCount = 1, now = 0.5, deadline = 10.5,
+        }) })
         assert.is_true(receiveSide.connection:update(2, 32))
+    end)
+
+    --- Out-of-order completions and retryable block cleanup cannot advance the acknowledged floor prematurely.
+    --- @return nil
+    it("bounds and advances fragment progress across independent send owners", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true, nil, nil, 2)
+        local first = ReliableBlock:new({ budget = budget, payload = "\1", fragmentBytes = 1,
+            maximumFragments = 1, maximumRetries = 3, now = 0, deadline = 10 })
+        local second = ReliableBlock:new({ budget = budget, payload = "\2", fragmentBytes = 1,
+            maximumFragments = 1, maximumRetries = 3, now = 0, deadline = 10 })
+        local third = ReliableBlock:new({ budget = budget, payload = "\3", fragmentBytes = 1,
+            maximumFragments = 1, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:getFragmentRetirementFloor())
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, first, 0))
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(17, second, 0))
+        assert.same({ nil, "fragment_progress_window_full" }, { fragmentSide.connection:enqueueFragmented(16, third, 0) })
+        for index, block in ipairs({ first, second }) do
+            assert.is_truthy(block:prepare(0, 0, 1))
+            assert.is_true(block:commit(0))
+            assert.is_true(fragmentSide.references:begin(index))
+            assert.is_true(fragmentSide.references:add(index, 0, 0))
+            assert.is_true(fragmentSide.references:commit(index))
+        end
+        assert.is_true(fragmentSide.references:resolve(2, "acked"))
+        assert.is_true(fragmentSide.connection:update(0, 2))
+        assert.equals(0, fragmentSide.connection:getFragmentRetirementFloor())
+        assert.is_true(fragmentSide.references:resolve(1, "acked"))
+        assert.same({ true, 1 }, { fragmentSide.connection:update(0, 1) })
+        local lease = first._reservation
+        Reservation.release = function(value)
+            if rawequal(value, lease) then error("injected_release_failure") end
+            return originalRelease(value)
+        end
+        assert.same({ false, "reliable_block_disposal_failed" }, { fragmentSide.connection:update(0, 1) })
+        assert.equals(0, fragmentSide.connection:getFragmentRetirementFloor())
+        Reservation.release = originalRelease
+        assert.same({ true, 1 }, { fragmentSide.connection:update(0, 1) })
+        assert.equals(2, fragmentSide.connection:getFragmentRetirementFloor())
+        assert.equals(1, fragmentSide.connection:enqueueFragmented(16, third, 0))
+        assert.is_truthy(third:prepare(0, 0, 1))
+        assert.is_true(third:commit(0))
+        assert.is_true(fragmentSide.references:begin(3))
+        assert.is_true(fragmentSide.references:add(1, 1, 0))
+        assert.is_true(fragmentSide.references:commit(3))
+        assert.is_true(fragmentSide.references:resolve(3, "acked"))
+        assert.is_true(fragmentSide.connection:update(0, 2))
+        assert.equals(3, fragmentSide.connection:getFragmentRetirementFloor())
     end)
 
     --- Established peers preserve ordered identity under loss, reordering and duplication.

@@ -1,4 +1,4 @@
---- Drives unfragmented messages through established packet send and receive owners.
+--- Drives established messages and optional fragmented sends through packet owners.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -35,6 +35,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field bindings SyncEstablishedConnectionBinding[] Dense selected type mappings.
 --- @field fragmentEnvelope SyncFragmentEnvelope? Exclusively borrowed selected fragment codec; defaults to disabled.
 --- @field fragmentType integer? Reserved outer fragment message type; required with fragmentEnvelope.
+--- @field fragmentWindow integer? Maximum outstanding block-ID span, 1 through 256; defaults to disabled.
 --- @field cleanupReceive boolean? Whether terminal failure also clears borrowed receive obligations; defaults to false.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
@@ -59,6 +60,9 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _fragmentEnvelope SyncFragmentEnvelope? Borrowed selected fragment codec.
 --- @field private _fragmentType integer? Reserved outer fragment type.
 --- @field private _nextBlock integer Next non-reused outgoing fragment block ID.
+--- @field private _fragmentWindow integer? Maximum tracked outgoing block-ID span.
+--- @field private _fragmentFloor integer Lowest outgoing block ID not yet fully acknowledged.
+--- @field private _fragmentCompleted table<integer, boolean>? Completed IDs in the bounded tracking window.
 --- @field private _endpoint SyncEstablishedEndpoint? Endpoint exclusively routing this connection.
 --- @field private _pendingOutcome string? Tracker outcome not yet accepted by packet references.
 --- @field private _pendingSequence integer? Packet sequence for the pending outcome.
@@ -66,6 +70,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _pendingOwner integer? Owner identity for a consumed reference awaiting acknowledgement.
 --- @field private _pendingMessage integer? Message ID for a consumed reference awaiting acknowledgement.
 --- @field private _pendingFragment integer? Fragment index for a consumed fragment acknowledgement.
+--- @field private _pendingBlock integer? Block identity retained across retryable ACK cleanup.
 --- @field private _ackDue boolean Whether received message data needs an outgoing acknowledgement.
 --- @field private _failOwner integer Next send owner to release during terminal failure.
 --- @field private _cleanupReceive boolean Whether terminal cleanup includes receive obligations.
@@ -150,7 +155,7 @@ function EstablishedConnection:new(options)
     for key in next, options do
         assert(key == "budget" or key == "sender" or key == "receiver" or key == "reader" or key == "writer"
             or key == "header" or key == "estimator" or key == "bindings" or key == "fragmentEnvelope"
-            or key == "fragmentType" or key == "cleanupReceive" or key == "logger",
+            or key == "fragmentType" or key == "fragmentWindow" or key == "cleanupReceive" or key == "logger",
             "invalid_established_connection_option")
     end
     local budget, sender, receiver, header = options.budget, options.sender, options.receiver, options.header
@@ -184,8 +189,10 @@ function EstablishedConnection:new(options)
         for index = 1, count do
             assert(options.bindings[index].typeId ~= options.fragmentType, "duplicate_established_fragment_type")
         end
+        assert(options.fragmentWindow == nil or MessageHeader._inRange(options.fragmentWindow, 1, 256),
+            "invalid_established_fragment_window")
     else
-        assert(options.fragmentType == nil, "invalid_established_fragment_profile")
+        assert(options.fragmentType == nil and options.fragmentWindow == nil, "invalid_established_fragment_profile")
     end
     local parent = options.logger
     if parent == nil then parent = budget.logger end
@@ -197,10 +204,14 @@ function EstablishedConnection:new(options)
         _reference = { { owner = 0, message = 0 } },
         _emptyReferences = {},
         _fragmentEnvelope = options.fragmentEnvelope, _fragmentType = options.fragmentType, _nextBlock = 0,
+        _fragmentWindow = options.fragmentWindow, _fragmentFloor = 0,
+        _fragmentCompleted = options.fragmentWindow and {} or nil,
         _time = 0, _ackDue = false, _failOwner = 1, _cleanupReceive = options.cleanupReceive or false,
         _failed = false, _closed = false, _busy = false,
     }, EstablishedConnection)
-    local admitted = Budget.reserve(budget, { items = 4 + 8 * count, bytes = sender._maximumBytes })
+    local admitted = Budget.reserve(budget, {
+        items = 4 + 8 * count + (options.fragmentWindow or 0), bytes = sender._maximumBytes,
+    })
     assert(admitted.ok, "established_connection_capacity_unavailable")
     owner._reservation = admitted.value
     if not pcall(EstablishedConnection._initialize, owner, options.bindings, count, parent) then
@@ -216,6 +227,9 @@ end
 --- @param parent SyncLogger Validated diagnostic parent.
 --- @return nil
 function EstablishedConnection:_initialize(bindings, count, parent)
+    if self._fragmentWindow then
+        for index = 1, self._fragmentWindow do self._fragmentCompleted[index] = false end
+    end
     for index = 1, count do
         local item = bindings[index]
         self._bindings[item.typeId] = {
@@ -288,6 +302,9 @@ function EstablishedConnection:_enqueueFragmented(entry, block, now)
         return nil, "established_fragment_codec_unavailable"
     end
     if self._nextBlock > fragmentHeader._blockMaximum then return nil, "profile_capacity" end
+    if self._fragmentWindow and self._nextBlock - self._fragmentFloor >= self._fragmentWindow then
+        return nil, "fragment_progress_window_full"
+    end
     if #block._payload > envelope._maximumBytes or block._fragmentBytes > envelope._maximumFragmentBytes
         or block._count > envelope._maximumFragments or block._count > fragmentHeader._countMaximum
         or block._count - 1 > fragmentHeader._indexMaximum then return nil, "invalid_established_fragment" end
@@ -524,13 +541,43 @@ function EstablishedConnection:_ackPending()
     if not owner then self._failed = true; return false, "established_connection_owner_invariant" end
     local accepted, reason
     if self._pendingFragment ~= nil then
+        if self._fragmentWindow and self._pendingBlock == nil then
+            local slot = self._pendingMessage % owner._capacity + 1
+            if owner._ids[slot] == self._pendingMessage and not owner._leases[slot] then
+                self._pendingBlock = owner._payloads[slot]._wireBlock
+            end
+        end
         accepted, reason = owner:acknowledgeFragment(self._pendingMessage, self._pendingFragment)
     else
         accepted, reason = owner:acknowledge(self._pendingMessage)
     end
     if not accepted then return false, reason end
-    self._pendingOwner, self._pendingMessage, self._pendingFragment = nil, nil, nil
+    if self._fragmentWindow and reason == "complete" then
+        local block = self._pendingBlock
+        if block == nil or block < self._fragmentFloor or block >= self._nextBlock then
+            self._failed = true
+            return false, "fragment_progress_invariant"
+        end
+        self._fragmentCompleted[block % self._fragmentWindow + 1] = true
+        while self._fragmentFloor < self._nextBlock do
+            local slot = self._fragmentFloor % self._fragmentWindow + 1
+            if not self._fragmentCompleted[slot] then break end
+            self._fragmentCompleted[slot] = false
+            self._fragmentFloor = self._fragmentFloor + 1
+        end
+    end
+    self._pendingOwner, self._pendingMessage, self._pendingFragment, self._pendingBlock = nil, nil, nil, nil
     return true
+end
+
+--- Reads the contiguous floor of fully acknowledged outgoing fragment blocks.
+--- @return integer? floor First uncompleted block ID, or nil on refusal.
+--- @return string? reason Closed, busy or tracking-disabled status.
+function EstablishedConnection:getFragmentRetirementFloor()
+    if self._closed or self._failed then return nil, "established_connection_closed" end
+    if self._busy then return nil, "established_connection_in_use" end
+    if not self._fragmentWindow then return nil, "fragment_progress_disabled" end
+    return self._fragmentFloor
 end
 
 --- Transfers bounded packet outcomes and references without losing retryable ACK work.
@@ -629,7 +676,7 @@ function EstablishedConnection:_fail(maximumWork)
         work = work + consumed
         if status ~= "done" or work == maximumWork then return true, "pending" end
     end
-    self._pendingOwner, self._pendingMessage, self._pendingFragment = nil, nil, nil
+    self._pendingOwner, self._pendingMessage, self._pendingFragment, self._pendingBlock = nil, nil, nil, nil
     local tracker, references = self._sender._tracker, self._sender._references
     while work < maximumWork do
         if self._pendingOutcome then
@@ -889,7 +936,7 @@ function EstablishedConnection:_retire()
     self._sender, self._receiver, self._reader, self._writer, self._header = nil, nil, nil, nil, nil
     self._fragmentEnvelope = nil
     self._estimator, self._bindings, self._owners, self._ownerIds, self._reference = nil, nil, nil, nil, nil
-    self._sequenced, self._emptyReferences = nil, nil
+    self._sequenced, self._emptyReferences, self._fragmentCompleted = nil, nil, nil
 end
 
 return EstablishedConnection

@@ -1621,7 +1621,10 @@ accounting belongs to the individual send and receive owners.
 Optionally supply a borrowed `fragmentEnvelope` using the same message header, together
 with a distinct reserved `fragmentType`, to enable explicit fragmented sends. The
 envelope and its component codecs must remain live and exclusively serialized with the
-connection.
+connection. Optionally set `fragmentWindow` to 1–256 to track a bounded span of outgoing
+block IDs. This reserves that many additional items and refuses further fragmented sends
+with `fragment_progress_window_full` until the oldest incomplete blocks are fully
+acknowledged. Tracking is disabled by default.
 Set `cleanupReceive = true` to make terminal `fail` also drive the packet receiver's
 bounded receive cleanup. The default is `false`, leaving those borrowed obligations to
 the caller as before. Transferred application leases remain the consumer's responsibility.
@@ -1630,6 +1633,7 @@ the caller as before. Transferred application leases remain the consumer's respo
 | --- | --- |
 | `enqueue(typeId, body, now, deadline)` | Validate a canonical encoded reliable/ordered body, construct its complete frame, and admit it to the correct bounded send window. Returns the contiguous message ID or `nil, reason`. |
 | `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. The body plus its encoded message header must fit the 262,144-byte complete-frame limit. Failed admission leaves the block with its caller. |
+| `getFragmentRetirementFloor()` | With `fragmentWindow` enabled, return the first outgoing block ID not yet fully acknowledged, or one past the last issued ID when all are complete. Returns `nil, reason` if tracking is disabled or the connection is unavailable. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
@@ -1648,6 +1652,14 @@ terminal cleanup. A failed ACK-payload release remains retained for retry.
 Resolved packet associations carrying fragment indices are applied to the owning
 sender's block, with retryable final retirement. The caller constructs the block; the
 coordinator frames one selected fragment per packet and retries it on loss.
+The tracked fragment floor advances only over contiguous blocks whose individual fragments
+were acknowledged and whose local retirement completed, including across independent
+message-ID owners. A failed cleanup retains the identity for retry. This is only
+**sender-side evidence**: the coordinator does not transmit the floor or retire the peer's
+tombstones. Any future progress protocol must authenticate and bind the signal to the
+correct connection and direction, handle loss and reordered values, and retry receiver
+retirement while earlier completed output remains live. Sender tracking alone does not
+prevent receiver registry exhaustion.
 
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout
@@ -1765,7 +1777,9 @@ in a rotating scan and retries failed cleanup without dropping their identities.
 creating a block or advancing time. `retireBefore(floor)` advances a monotonic block-ID floor and removes
 completed tombstones below it, refusing the entire operation if any such block is live.
 The connection must independently establish that this floor is replay-safe; the registry
-cannot infer that from packet ACKs. Blocks below it are rejected as stale, not recreated.
+cannot infer that from packet ACKs. The optional established sender's contiguous completed
+block floor can provide evidence only when securely communicated to the matching peer;
+no such transport is implemented. Blocks below it are rejected as stale, not recreated.
 Capacity exhaustion refuses new blocks instead of evicting obligations. After terminal
 connection failure, repeatedly call `fail(maximumWork)` to retire bounded retained
 identities; cleanup failures remain retryable. `dispose()` requires an empty registry.
