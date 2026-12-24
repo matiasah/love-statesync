@@ -92,6 +92,7 @@ end
 --- @return nil
 describe("EstablishedConnection", function()
     local budget, schema, binding, orderedCodec, reliableCodec, unreliableCodec, sequencedCodec
+    local fragmentSchema, fragmentBinding
     local network, leftTransport, rightTransport
     local left, right, fragmentSide, receiveSide, udpOwners, originalRelease, originalAbort
 
@@ -185,7 +186,7 @@ describe("EstablishedConnection", function()
         budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 65536 }) })
         originalRelease = Reservation.release
         originalAbort = PacketAdmission.abort
-        udpOwners, fragmentSide, receiveSide = {}, nil, nil
+        udpOwners, fragmentSide, receiveSide, fragmentSchema, fragmentBinding = {}, nil, nil, nil, nil
         schema = Schema:new({ budget = budget, maximumMessages = 4, maximumFields = 1, maximumBytes = 512 })
         schema:message("OrderedExample", "ordered", "events"):field("value", T.uint8)
         schema:message("ReliableExample", "reliable"):field("value", T.uint8)
@@ -250,6 +251,8 @@ describe("EstablishedConnection", function()
         disposeSide(right)
         if fragmentSide then disposeSide(fragmentSide) end
         if receiveSide then disposeSide(receiveSide) end
+        if fragmentBinding then fragmentBinding:dispose() end
+        if fragmentSchema then fragmentSchema:dispose() end
         for _, transport in ipairs(udpOwners) do assert.is_true(transport:close().ok) end
         assert.is_true(leftTransport:close().ok)
         assert.is_true(rightTransport:close().ok)
@@ -298,6 +301,53 @@ describe("EstablishedConnection", function()
             totalBytes = 1, fragmentBytes = 1, fragmentCount = 1, now = 0.5, deadline = 10.5,
         }) })
         assert.is_true(receiveSide.connection:update(2, 32))
+    end)
+
+    --- Established peers preserve ordered identity under loss, reordering and duplication.
+    --- @return nil
+    it("retries lost and duplicated reordered fragments exactly once across established peers", function()
+        fragmentSchema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 2, maximumBytes = 256 })
+        fragmentSchema:message("OrderedPair", "ordered", "events"):field("first", T.uint8):field("second", T.uint8)
+        assert.is_true(fragmentSchema:freeze())
+        fragmentBinding = MessageBinding:new({ schema = fragmentSchema, budget = budget, maximumTypeId = 31,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ "ready", 1 }, { fragmentBinding:step(1) })
+        orderedCodec = assert(fragmentBinding:get(16))
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        receiveSide = side(rightTransport, leftTransport:getLocalAddress(), nil, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42\43", fragmentBytes = 1,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        local first, peer = rightTransport:receive()
+        local second = assert(rightTransport:receive())
+        assert.is_not_nil(first)
+        assert.same({ true, "new", 0 }, { receiveSide.connection:receive(second, peer, 0.5) })
+        assert.same({ true, "duplicate", 0 }, { receiveSide.connection:receive(second, peer, 0.5) })
+        assert.same({ nil, nil, nil, "ordered_message_pending" }, { receiveSide.orderedReceive:pop() })
+        assert.is_true(receiveSide.connection:update(0.5, 32))
+        local partialAck, partialPeer = leftTransport:receive()
+        assert.is_true(fragmentSide.connection:receive(partialAck, partialPeer, 0.5))
+        assert.is_true(fragmentSide.connection:update(0.5, 32))
+        assert.is_true(fragmentSide.connection:update(1.1, 32))
+        local retry, retryPeer = rightTransport:receive()
+        assert.is_not_nil(retry)
+        assert.equals(2, block:getAttempts(0))
+        assert.same({ true, "new", 1 }, { receiveSide.connection:receive(retry, retryPeer, 1.1) })
+        assert.is_true(receiveSide.connection:update(1.1, 32))
+        assert.is_true(receiveSide.connection:update(1.1, 32))
+        local id, payload, lease = receiveSide.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.equals("\16\1\0\42\43", payload)
+        assert.is_true(lease:release().ok)
+        assert.same({ nil, nil, nil, "ordered_message_pending" }, { receiveSide.orderedReceive:pop() })
+        local ack, address = leftTransport:receive()
+        assert.is_true(fragmentSide.connection:receive(ack, address, 1.1))
+        assert.is_true(fragmentSide.connection:update(1.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
+        assert.is_true(fragmentSide.connection:update(4, 32))
+        assert.is_true(receiveSide.connection:update(4, 32))
     end)
 
     --- Incremental timeout scans fence the connection without discarding acknowledged fragments.
