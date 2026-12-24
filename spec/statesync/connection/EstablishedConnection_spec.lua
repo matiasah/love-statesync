@@ -25,6 +25,7 @@ local PacketSigner = require("statesync.connection.PacketSigner")
 local ConnectionReceiver = require("statesync.connection.ConnectionReceiver")
 local ConnectionSender = require("statesync.connection.ConnectionSender")
 local EstablishedConnection = require("statesync.connection.EstablishedConnection")
+local EstablishedEndpoint = require("statesync.connection.EstablishedEndpoint")
 local ReliableSender = require("statesync.connection.ReliableSender")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
@@ -87,13 +88,15 @@ end
 describe("EstablishedConnection", function()
     local budget, schema, binding, orderedCodec, reliableCodec, unreliableCodec, sequencedCodec
     local network, leftTransport, rightTransport
-    local left, right, udpOwners, originalRelease
+    local left, right, udpOwners, originalRelease, originalAbort
 
     --- Creates a fully bounded established side with two reliable ID spaces.
     --- @param transport SyncTransport Bound local endpoint.
     --- @param peer SyncAddress Remote endpoint.
+    --- @param token string? Selected routing token; defaults to "test".
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer)
+    local function side(transport, peer, token)
+        token = token or "test"
         local value = {}
         value.reader = Reader:new({ budget = budget, maximumBytes = 128 })
         value.writer = Writer:new({ budget = budget, capacity = 128 })
@@ -134,11 +137,11 @@ describe("EstablishedConnection", function()
             } })
         value.signer, value.verifier = TestSigner:new(), TestVerifier:new()
         value.sender = ConnectionSender:new({ budget = budget, signer = value.signer, transport = transport,
-            peer = peer, token = "test", writer = value.writer, header = value.packetHeader,
+            peer = peer, token = token, writer = value.writer, header = value.packetHeader,
             acknowledgements = value.acks, tracker = value.tracker, references = value.references,
             congestion = value.congestion, dataKind = 1, maximumDatagramBytes = 128 })
         value.receiver = ConnectionReceiver:new({ budget = budget, verifier = value.verifier, peer = peer,
-            token = "test", reader = value.reader, header = value.packetHeader, packets = value.packets,
+            token = token, reader = value.reader, header = value.packetHeader, packets = value.packets,
             tracker = value.tracker, dataKind = 1, maximumDatagramBytes = 128 })
         value.connection = EstablishedConnection:new({
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
@@ -159,6 +162,7 @@ describe("EstablishedConnection", function()
     before_each(function()
         budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 65536 }) })
         originalRelease = Reservation.release
+        originalAbort = PacketAdmission.abort
         udpOwners = {}
         schema = Schema:new({ budget = budget, maximumMessages = 4, maximumFields = 1, maximumBytes = 512 })
         schema:message("OrderedExample", "ordered", "events"):field("value", T.uint8)
@@ -210,6 +214,7 @@ describe("EstablishedConnection", function()
     --- @return nil
     after_each(function()
         Reservation.release = originalRelease
+        PacketAdmission.abort = originalAbort
         disposeSide(left)
         disposeSide(right)
         for _, transport in ipairs(udpOwners) do assert.is_true(transport:close().ok) end
@@ -425,6 +430,80 @@ describe("EstablishedConnection", function()
         assert.is_true(right.connection:update(2, 32))
     end)
 
+    --- Registered endpoints route authenticated established data and progress delivery.
+    --- @return nil
+    it("routes reliable messages through bounded established endpoints", function()
+        local leftEndpoint = EstablishedEndpoint:new({ budget = budget, transport = leftTransport, capacity = 1 })
+        local rightEndpoint = EstablishedEndpoint:new({ budget = budget, transport = rightTransport, capacity = 1 })
+        assert.is_true(leftEndpoint:register(left.connection))
+        assert.is_true(rightEndpoint:register(right.connection))
+        assert.has_error(function() left.connection:dispose() end, "established_connection_in_use")
+        assert.equals(0, left.connection:enqueue(16, "\8", 0, 20))
+        assert.same({ false, "established_connection_in_use" }, { leftEndpoint:unregister(left.connection) })
+        assert.is_true(leftTransport:send("\29nopejunk", rightTransport:getLocalAddress()).ok)
+        assert.same({ true, 0, 0, 1 }, { leftEndpoint:update(0, 32, 1, 32) })
+        assert.same({ true, 2, 1, 1 }, { rightEndpoint:update(0, 32, 1, 32) })
+        local id, _, lease = right.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.is_true(lease:release().ok)
+        assert.same({ true, 1, 0, 1 }, { leftEndpoint:update(0.1, 32, 1, 32) })
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.same({ true, 0, 0, 1 }, { rightEndpoint:update(2, 32, 1, 32) })
+        assert.is_true(leftEndpoint:unregister(left.connection))
+        assert.is_true(rightEndpoint:unregister(right.connection))
+        leftEndpoint:dispose()
+        rightEndpoint:dispose()
+    end)
+
+    --- Registration rejects duplicate routes and update progress rotates across slots.
+    --- @return nil
+    it("bounds and fairly advances distinct registrations", function()
+        local peer = rightTransport:getLocalAddress()
+        local other, duplicate = side(leftTransport, peer, "othr"), side(leftTransport, peer)
+        local endpoint = EstablishedEndpoint:new({ budget = budget, transport = leftTransport, capacity = 2 })
+        assert.is_true(endpoint:register(left.connection))
+        assert.same({ false, "duplicate_established_endpoint_token" }, { endpoint:register(duplicate.connection) })
+        assert.is_true(endpoint:register(other.connection))
+        assert.same({ false, "established_endpoint_full" }, { endpoint:register(duplicate.connection) })
+        assert.same({ false, "invalid_established_endpoint_work" }, { endpoint:update(1, 0, 1, 1) })
+        assert.same({ true, 0, 0, 1 }, { endpoint:update(1, 1, 1, 1) })
+        assert.equals(1, left.connection._time)
+        assert.equals(0, other.connection._time)
+        assert.same({ true, 0, 0, 1 }, { endpoint:update(2, 1, 1, 1) })
+        assert.equals(2, other.connection._time)
+        assert.same({ false, "invalid_established_endpoint_time" }, { endpoint:update(1, 1, 1, 1) })
+        assert.is_true(endpoint:unregister(left.connection))
+        assert.is_true(endpoint:unregister(other.connection))
+        endpoint:dispose()
+        disposeSide(other)
+        disposeSide(duplicate)
+    end)
+
+    --- Failed rollback is retried before later transport traffic is consumed.
+    --- @return nil
+    it("recovers pending receive rollback before routing another datagram", function()
+        local endpoint = EstablishedEndpoint:new({ budget = budget, transport = rightTransport, capacity = 1 })
+        assert.is_true(endpoint:register(right.connection))
+        assert.is_true(left.connection:send(18, "\8", 0))
+        local packet = assert(rightTransport:receive())
+        local headerBytes = 1 + 4 + left.packetHeader._bitCount / 8
+        local malformed = packet:sub(1, headerBytes) .. "\0TAG!"
+        assert.is_true(leftTransport:send(malformed, rightTransport:getLocalAddress()).ok)
+        assert.is_true(leftTransport:send(packet, rightTransport:getLocalAddress()).ok)
+        PacketAdmission.abort = function() return false, "injected_abort_failure" end
+        assert.same({ false, "packet_rollback_failed" }, { endpoint:update(0, 8, 1, 8) })
+        assert.same({ false, "packet_rollback_failed" }, { endpoint:update(0, 8, 1, 8) })
+        assert.is_nil(right.output:pop())
+        PacketAdmission.abort = originalAbort
+        assert.same({ true, 1, 0, 1 }, { endpoint:update(0, 8, 1, 8) })
+        assert.is_truthy(right.output:pop())
+        assert.is_true(left.connection:receive(leftTransport:receive()))
+        assert.is_true(left.connection:update(0.1, 8))
+        assert.is_true(endpoint:update(2, 8, 1, 8))
+        assert.is_true(endpoint:unregister(right.connection))
+        endpoint:dispose()
+    end)
+
     --- Two independent established sides exchange an ordered message over a real UDP socket pair.
     --- @return nil
     it("delivers and acknowledges an ordered message over IPv4 loopback", function()
@@ -437,23 +516,27 @@ describe("EstablishedConnection", function()
         local source = assert(from:bind("127.0.0.1", 0).value)
         local destination = assert(to:bind("127.0.0.1", 0).value)
         left, right = side(from, destination), side(to, source)
+        local leftEndpoint = EstablishedEndpoint:new({ budget = budget, transport = from, capacity = 1 })
+        local rightEndpoint = EstablishedEndpoint:new({ budget = budget, transport = to, capacity = 1 })
+        assert.is_true(leftEndpoint:register(left.connection))
+        assert.is_true(rightEndpoint:register(right.connection))
         assert.equals(0, left.connection:enqueue(16, "\77", 0, 20))
-        assert.is_true(left.connection:update(0, 32))
+        assert.is_true(leftEndpoint:update(0, 32, 1, 32))
         local ready = socket.select({ to._socket }, nil, 1)
         assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
-        local packet, address = to:receive()
-        assert.same({ true, "new", 0 }, { right.connection:receive(packet, address) })
+        assert.same({ true, 1, 0, 1 }, { rightEndpoint:update(0, 32, 1, 32) })
         local id, _, lease = right.orderedReceive:pop()
         assert.equals(0, id)
         assert.is_true(lease:release().ok)
-        assert.is_true(right.connection:update(0, 32))
         ready = socket.select({ from._socket }, nil, 1)
         assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
-        local ack, remote = from:receive()
-        assert.same({ true, "new", 1 }, { left.connection:receive(ack, remote) })
-        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ true, 1, 0, 1 }, { leftEndpoint:update(0.1, 32, 1, 32) })
         assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
-        assert.is_true(right.connection:update(2, 32))
+        assert.is_true(rightEndpoint:update(2, 32, 1, 32))
+        assert.is_true(leftEndpoint:unregister(left.connection))
+        assert.is_true(rightEndpoint:unregister(right.connection))
+        leftEndpoint:dispose()
+        rightEndpoint:dispose()
     end)
 
     --- Two independent established sides exchange every unfragmented delivery mode over UDP.

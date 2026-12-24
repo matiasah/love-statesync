@@ -120,8 +120,9 @@ fragment integration, negotiation or a complete endpoint.
 bindings with independent send/receive owners. It checks all four unfragmented modes
 in both directions over real IPv4 UDP loopback, ordered reordering and retransmission,
 sequenced stale suppression, authenticated-ACK routing with test-only non-cryptographic
-providers, validation, and incremental failure cleanup. Profiles and test keys are
-preselected; it does not test a handshake, real cryptography, fragmentation, endpoint
+providers, bounded established routing and round-robin progress, rollback recovery,
+registration lifetime, IPv4 endpoint routing, and incremental failure cleanup. Profiles
+and test keys are preselected; it does not test a handshake, real cryptography, fragmentation, endpoint
 admission, automatic liveness, or the complete schema manifest.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and

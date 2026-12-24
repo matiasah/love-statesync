@@ -41,6 +41,9 @@ The [established-message coordinator](PacketLayer.md#implemented-established-mes
 reserves `4 + 8 * bindingCount` items and one maximum-datagram scratch allowance. Its
 reliable send owners independently reserve each retained frame and its receive owners
 independently account admitted delivery payloads.
+The [established endpoint router](PacketLayer.md#implemented-established-endpoint-router)
+reserves one item plus one per configured connection slot; it borrows transport and connection
+owners, which retain their own accounting.
 The [reliable-unordered receiver](PacketLayer.md#implemented-reliable-unordered-receive-retention)
 separately bounds its deduplication horizon, staged/queued delivery slots and payload bytes.
 The [reliable block sender](PacketLayer.md#implemented-reliable-block-send-retention)

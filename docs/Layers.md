@@ -6,8 +6,9 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association,
 > round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
-> acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention
-> and bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
+> acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
+> bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
+> bounded routing of pre-established connections,
 > bounded fragment reassembly and sequenced filtering,
 > local message declarations and bindings,
 > bounded type-descriptor reconstruction, standalone message-catalog transfer,

@@ -81,6 +81,7 @@ build = {
         ["statesync.connection.PacketSigner"] = "src/statesync/connection/PacketSigner.lua",
         ["statesync.connection.ConnectionSender"] = "src/statesync/connection/ConnectionSender.lua",
         ["statesync.connection.EstablishedConnection"] = "src/statesync/connection/EstablishedConnection.lua",
+        ["statesync.connection.EstablishedEndpoint"] = "src/statesync/connection/EstablishedEndpoint.lua",
         ["statesync.connection.PacketHeader"] = "src/statesync/connection/PacketHeader.lua",
         ["statesync.connection.PacketTracker"] = "src/statesync/connection/PacketTracker.lua",
         ["statesync.connection.PacketReferences"] = "src/statesync/connection/PacketReferences.lua",

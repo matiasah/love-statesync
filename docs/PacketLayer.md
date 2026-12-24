@@ -1561,11 +1561,36 @@ the sender's retry/deadline limits; exhaustion fences the coordinator and requir
 terminal cleanup. A failed ACK-payload release remains retained for retry.
 
 This is not a complete connection endpoint: the caller still selects and authenticates
-the profile and providers, reads the transport, drives the update clock and timeout
+the profile and providers, drives the update clock and timeout
 policy, and consumes receive owners. It has static type-to-stream mappings, sends one
 unfragmented message per data packet, does not integrate block fragmentation or dynamic
 entity streams, and does not implement bootstrap, handshake, negotiation, liveness
 progress, encryption, or disconnect.
+
+#### Implemented established endpoint router
+
+`statesync.connection.EstablishedEndpoint:new({ budget = budget, transport = transport,
+capacity = capacity })` borrows a bound transport and routes datagrams to explicitly
+registered, pre-established `EstablishedConnection` owners. Capacity is 1–256; the
+endpoint reserves `capacity + 1` budget items. The caller must keep the transport and
+connections live and exclusively serialize all reads and endpoint/connection operations.
+The routing token selects a candidate only; the selected connection verifies the source
+and authentication before acting on protected packet fields. Unknown routes, bootstrap
+datagrams, malformed input, and rejected packets are dropped without replies.
+
+| Method | Implemented contract |
+| --- | --- |
+| `register(connection)` | Borrow an open connection on the same transport, rejecting duplicate tokens, existing registrations and full capacity. |
+| `update(now, maximumDatagrams, maximumConnections, connectionWork)` | Retry pending receive rollback, drain at most 1–256 datagrams, then update at most `maximumConnections` registrations in round-robin order. Each connection receives 1–32 work units; bounded slot scans are additional. Returns `true, received, dropped, advanced` or `false, reason`. |
+| `unregister(connection)` | Remove a quiescent connection only after pending receive, packet, ACK, and reliable-send obligations have drained or terminal cleanup has finished. |
+| `dispose()` | Release endpoint resources after all registrations are removed; the borrowed transport remains open. Cleanup is retryable. |
+
+`now` shares the coordinator's nondecreasing compensated active-time domain. Transport
+errors and rollback failures are explicit; a pending rollback is retried before the next
+drain. An unexpected internal exception fences further registration and updates, while
+allowing registrations to be retired. A registration prevents connection disposal until
+removed. This router does not establish or authenticate peers, negotiate profiles, implement
+admission or anti-amplification, integrate liveness, or supply a complete endpoint.
 
 #### Implemented unreliable-sequenced filtering
 

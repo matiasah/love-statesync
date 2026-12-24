@@ -50,6 +50,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _cursor integer Next owner to scan for due transmissions.
 --- @field private _reference SyncConnectionSendReference[]? Reused single-reference transaction.
 --- @field private _emptyReferences table? Reused empty reference list.
+--- @field private _endpoint SyncEstablishedEndpoint? Endpoint exclusively routing this connection.
 --- @field private _pendingOutcome string? Tracker outcome not yet accepted by packet references.
 --- @field private _pendingSequence integer? Packet sequence for the pending outcome.
 --- @field private _pendingSentAt number? Original send observation for the pending outcome.
@@ -447,7 +448,7 @@ function EstablishedConnection:fail(maximumWork)
     if self._closed then return false, "established_connection_closed" end
     if self._busy then return false, "established_connection_in_use" end
     if not MessageHeader._inRange(maximumWork, 1, 32) then return false, "invalid_established_connection_work" end
-    self._failed, self._busy = true, true
+    self._failed, self._busy, self._ackDue = true, true, false
     local called, progressed, status = pcall(EstablishedConnection._fail, self, maximumWork)
     self._busy = false
     if not called then return false, "established_connection_cleanup_failed" end
@@ -623,7 +624,7 @@ end
 --- Retires the coordination owner only after its packet and ACK obligations have drained.
 --- @return nil
 function EstablishedConnection:dispose()
-    if self._busy then error("established_connection_in_use", 2) end
+    if self._busy or self._endpoint then error("established_connection_in_use", 2) end
     if not self._reservation then return end
     if self._pendingOutcome or self._pendingOwner ~= nil then error("established_connection_in_use", 2) end
     if self._sender._sequence ~= nil or self._sender._tracker._freeCount ~= self._sender._tracker._capacity
