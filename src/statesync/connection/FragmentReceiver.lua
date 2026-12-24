@@ -20,6 +20,9 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _budget SyncBudget Borrowed payload and output accounting scope.
 --- @field private _reservation SyncReservation? Owned fixed metadata reservation.
 --- @field private _outputReservation SyncReservation? Owned complete-output reservation until transfer.
+--- @field private _replacementReservation SyncReservation? Temporary reservation for a prefixed output.
+--- @field private _replacement string? Prepared prefixed output until ownership transfers.
+--- @field private _prefixed boolean Whether staged output already includes a frame header.
 --- @field private _totalBytes integer Exact parent byte length.
 --- @field private _registry SyncFragmentRegistry? Registry that owns this receiver.
 --- @field private _parentBlock integer? Registry-assigned fragment block ID.
@@ -111,7 +114,8 @@ function FragmentReceiver:new(options)
         _count = count, _deadline = options.deadline, _time = options.now,
         _parts = {}, _leases = {}, _pendingParts = {}, _pendingLeases = {}, _pendingSlots = {}, _assembly = {},
         _admitted = 0, _pendingCount = 0, _bytes = 0, _staging = false, _rejected = false, _aborting = false,
-        _complete = false, _cleaning = false, _taken = false, _failed = false, _closed = false, _busy = false,
+        _complete = false, _prefixed = false, _cleaning = false, _taken = false, _failed = false,
+        _closed = false, _busy = false,
     }, FragmentReceiver)
     local admitted = Budget.reserve(options.budget, { items = 1 + 6 * count })
     assert(admitted.ok, "fragment_receiver_capacity_unavailable")
@@ -230,6 +234,50 @@ function FragmentReceiver:peekCompletion()
     return self._output
 end
 
+--- Concatenates a validated prefix and body without retaining caller-owned state.
+--- @param prefix string Encoded complete-message header.
+--- @param body string Assembled encoded body.
+--- @return string output Complete framed message.
+function FragmentReceiver._prefix(prefix, body)
+    return prefix .. body
+end
+
+--- Prepends a validated frame header while the final packet is still staged.
+--- Both old and replacement output reservations remain owned on a cleanup failure.
+--- @param prefix any Nonempty immutable encoded frame header.
+--- @return boolean prepared Whether the complete framed output is retained.
+--- @return string? reason Invalid, unavailable capacity, busy or retryable cleanup refusal.
+function FragmentReceiver:prefixCompletion(prefix)
+    if self._closed or self._failed or self._taken then return false, "fragment_receiver_closed" end
+    if self._busy or self._aborting then return false, "fragment_receiver_in_use" end
+    if not self._staging then return false, "fragment_packet_not_started" end
+    if self._rejected then return false, "fragment_packet_rejected" end
+    if not self._output or self._replacementReservation or self._prefixed then
+        return false, "fragment_output_not_ready"
+    end
+    if type(prefix) ~= "string" or #prefix == 0
+        or #prefix + #self._output > Limits.bootstrap():get("codecBufferBytes") then
+        self._rejected = true
+        return false, "invalid_fragment_prefix"
+    end
+    self._busy = true
+    local called, admitted = pcall(Budget.reserve, self._budget, { items = 1, bytes = #prefix + #self._output })
+    if not called then self._busy = false; self._rejected = true; error(admitted, 0) end
+    if not admitted.ok then self._busy = false; self._rejected = true; return false, "fragment_output_capacity" end
+    self._replacementReservation = admitted.value
+    local assembled, output = pcall(FragmentReceiver._prefix, prefix, self._output)
+    if not assembled then self._busy = false; self._rejected = true; return false, "fragment_assembly_failed" end
+    self._replacement = output
+    if not FragmentReceiver._release(self._outputReservation) then
+        self._busy = false
+        self._rejected = true
+        return false, "fragment_cleanup_failed"
+    end
+    self._output, self._outputReservation = self._replacement, self._replacementReservation
+    self._replacement, self._replacementReservation, self._prefixed, self._busy = nil, nil, true, false
+    return true
+end
+
 --- Publishes staged fragments only after any complete output is reserved and assembled.
 --- @return boolean committed Whether all staged fragments became retained.
 --- @return string? reason Closed, busy, rejected, incomplete output or missing transaction.
@@ -264,6 +312,11 @@ end
 --- @return boolean released Whether all staged resources were retired.
 function FragmentReceiver:_rollback()
     self._aborting = true
+    if self._replacementReservation then
+        self._replacement = nil
+        if not FragmentReceiver._release(self._replacementReservation) then return false end
+        self._replacementReservation = nil
+    end
     if self._outputReservation and not self._complete then
         self._output = nil
         if not FragmentReceiver._release(self._outputReservation) then return false end
@@ -277,7 +330,7 @@ function FragmentReceiver:_rollback()
         self._pendingParts[slot], self._pendingLeases[slot], self._pendingSlots[position] = false, false, 0
         self._pendingCount = position - 1
     end
-    self._aborting, self._staging, self._rejected = false, false, false
+    self._aborting, self._staging, self._rejected, self._prefixed = false, false, false, false
     return true
 end
 
@@ -366,7 +419,8 @@ end
 function FragmentReceiver:dispose()
     if self._busy then return false, "fragment_receiver_in_use" end
     if not self._reservation then return true end
-    if self._staging or self._pendingCount ~= 0 or self._bytes ~= 0 or self._outputReservation then
+    if self._staging or self._pendingCount ~= 0 or self._bytes ~= 0 or self._outputReservation
+        or self._replacementReservation then
         return false, "fragment_receiver_in_use"
     end
     self._closed, self._busy = true, true

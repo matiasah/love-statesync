@@ -86,6 +86,71 @@ describe("FragmentReceiver", function()
         assert.is_true(lease:release().ok)
     end)
 
+    --- Framing a validated body retains the complete frame and its reservation.
+    --- @return nil
+    it("prefixes assembled output before committing the final packet", function()
+        local scope = Budget:new({ limits = Limits:new({ items = 128, bytes = 32 }) })
+        local block = FragmentReceiver:new({ budget = scope, totalBytes = 7, fragmentBytes = 3,
+            maximumFragments = 3, now = 0, deadline = 10 })
+        assert.is_true(block:beginPacket())
+        assert.is_true(block:stage(0, "abc"))
+        assert.is_true(block:stage(1, "def"))
+        assert.is_true(block:stage(2, "g"))
+        assert.is_true(block:prepareCompletion())
+        assert.is_true(block:prefixCompletion("H:"))
+        assert.equals("H:abcdefg", block:peekCompletion())
+        assert.equals(16, scope:getUsage("bytes"))
+        assert.same({ false, "fragment_output_not_ready" }, { block:prefixCompletion("H:") })
+        assert.is_true(block:commitPacket())
+        local payload, lease = block:take()
+        assert.equals("H:abcdefg", payload)
+        assert.equals(9, scope:getUsage("bytes"))
+        assert.is_true(lease:release().ok)
+        assert.is_true(block:dispose())
+        assert.is_true(scope:dispose().ok)
+    end)
+
+    --- Failed replacement cleanup preserves both reservations for an explicit abort retry.
+    --- @return nil
+    it("retries cleanup when replacing assembled output fails", function()
+        local scope = Budget:new({ limits = Limits:new({ items = 128, bytes = 32 }) })
+        local block = FragmentReceiver:new({ budget = scope, totalBytes = 7, fragmentBytes = 3,
+            maximumFragments = 3, now = 0, deadline = 10 })
+        assert.is_true(block:beginPacket())
+        assert.is_true(block:stage(0, "abc"))
+        assert.is_true(block:stage(1, "def"))
+        assert.is_true(block:stage(2, "g"))
+        assert.is_true(block:prepareCompletion())
+        local oldLease = block._outputReservation
+        Reservation.release = function(lease)
+            if lease == oldLease then error("injected_release_failure") end
+            return release(lease)
+        end
+        assert.same({ false, "fragment_cleanup_failed" }, { block:prefixCompletion("H:") })
+        assert.equals(23, scope:getUsage("bytes"))
+        assert.same({ false, "fragment_rollback_failed" }, { block:abortPacket() })
+        assert.equals(14, scope:getUsage("bytes"))
+        Reservation.release = release
+        assert.is_true(block:abortPacket())
+        assert.equals(0, scope:getUsage("bytes"))
+        assert.is_true(block:dispose())
+        assert.is_true(scope:dispose().ok)
+    end)
+
+    --- Framing must reserve its complete replacement before it can commit.
+    --- @return nil
+    it("rejects a final packet when framed output capacity is unavailable", function()
+        assert.is_true(receiver:beginPacket())
+        assert.is_true(receiver:stage(0, "abc"))
+        assert.is_true(receiver:stage(1, "def"))
+        assert.is_true(receiver:stage(2, "g"))
+        assert.is_true(receiver:prepareCompletion())
+        assert.same({ false, "fragment_output_capacity" }, { receiver:prefixCompletion("H:") })
+        assert.same({ false, "fragment_packet_rejected" }, { receiver:commitPacket() })
+        assert.is_true(receiver:abortPacket())
+        assert.equals(0, budget:getUsage("bytes"))
+    end)
+
     --- The final packet cannot commit until output capacity is separately reserved.
     --- @return nil
     it("backpressures completion without acknowledging a partial output", function()

@@ -1760,6 +1760,7 @@ raise `maximumReservations` and provide sufficient parent-budget capacity.
 | `beginPacket()` / `stage(index, payload)` | Stage any number of fragments atomically. Duplicate bytes are recognized; inconsistent duplicates, index/length errors or capacity failure reject the transaction. |
 | `prepareCompletion()` | Once all fragments are retained or staged, reserve one output item and `totalBytes` before assembling the complete parent. The caller must also pre-admit a separate complete-message queue slot. |
 | `peekCompletion()` | Borrow assembled bytes during the pending packet so the caller can validate the complete parent before acknowledging it. The borrow ends at commit or abort. |
+| `prefixCompletion(prefix)` | After validating the body, prepend a nonempty encoded frame header before committing. The resulting frame must be at most 262,144 bytes; the caller must validate the header and release other borrows of the original output before replacement. |
 | `commitPacket()` | Publish the staged set. A packet containing the final new fragment cannot commit until complete output has been reserved and assembled. |
 | `abortPacket()` | Retire staged fragments and any uncommitted assembled output, preserving previously acknowledged fragments; cleanup failure is retryable. |
 | `take()` | After completion, release redundant fragment reservations and transfer the parent bytes and their output reservation. Cleanup failure fences further packet staging and must be retried. |
@@ -1770,6 +1771,10 @@ raise `maximumReservations` and provide sufficient parent-budget capacity.
 and 262,144 bytes; it is bounded but not incrementally sliced. The caller must budget that
 whole operation before invoking it. During assembly both fragment bytes and the complete
 output are charged, so completion can backpressure even after all fragments arrive.
+Optional frame prefixing temporarily charges both the original output and the complete
+replacement in addition to retained fragments. A failed replacement rejects the current
+packet; abort must be retried if cleanup cannot release both reservations. Prefixing
+does not validate the supplied header or integrate fragment receive into the connection.
 The connection must authenticate and validate each block description and identity, retain
 all other reliable packet contents, pre-admit the output queue, and commit all packet
 obligations before acknowledging the packet. It must keep completed-parent deduplication
