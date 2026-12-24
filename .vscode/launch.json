@@ -4,15 +4,29 @@
         {
             "type": "node-terminal",
             "request": "launch",
-            "name": "Run L3 demo",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\"",
+            "name": "Run server/client/entity demo",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Threads",
             "cwd": "${workspaceFolder}"
         },
         {
             "type": "node-terminal",
             "request": "launch",
             "name": "Smoke-test L3 demo",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -SmokeTest",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Threads -SmokeTest",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
+            "name": "Run UDP server",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Server",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
+            "name": "Run UDP client",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Client",
             "cwd": "${workspaceFolder}"
         },
         {

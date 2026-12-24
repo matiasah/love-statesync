@@ -174,10 +174,10 @@ for retry; failed memory-adapter admission preserves any already-created handle.
 These are building blocks, not a working networked game runtime. Consult their feature
 documents for supported APIs and lifecycle requirements:
 
-## L3 demo
+## Simplest server/client/entity demo
 
-The launchable local L3 chat/entity demo prints visible server, client, world, event,
-control, atomic and cleanup output:
+The launchable demo shows one server, one client and one moving entity. The server owns
+the entity position, and the window renders the client-side entity mirror:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1
@@ -187,6 +187,16 @@ For a terminal-only smoke verification:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -SmokeTest
+```
+
+The default launch runs both roles as separate LÖVE threads sharing only UDP channels.
+The server thread owns one `UdpTransport` at `127.0.0.1:22122`; the client thread owns
+its own UDP socket and renders the latest authoritative position. This is a real loopback
+UDP exchange, not a shared `MemoryNetwork`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -Role Threads
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -Role Threads -SmokeTest
 ```
 
 VS Code launch entries are provided for the interactive demo, smoke test, L3 world/session

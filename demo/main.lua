@@ -1,8 +1,7 @@
---- Runs a visible terminal chat, entity and L3 lifecycle demonstration.
+--- Runs the simplest launchable server/client/entity movement demonstration.
 
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
-local Class = require("statesync.core.Class")
 local Result = require("statesync.core.Result")
 local Schema = require("statesync.schema.Schema")
 local T = require("statesync.codec.WireTypes")
@@ -10,190 +9,146 @@ local MemoryNetwork = require("statesync.transport.MemoryNetwork")
 local MemoryTransport = require("statesync.transport.MemoryTransport")
 local Server = require("statesync.session.Server")
 local Client = require("statesync.session.Client")
-local System = require("statesync.world.System")
-local EventHub = require("statesync.event.EventHub")
-local EventListener = require("statesync.event.EventListener")
 
 local smokeTest = false
 local quitAfter = 0
+local elapsed = 0
+local lastLoggedTick = -1
+local network, budget, schema
+local serverTransport, clientTransport
+local server, client
+local session, entity
+local playerClass
+local stopped = false
 
---- Prints one visible demo step.
+--- Prints one visible movement demo step.
 --- @param label string Step label.
 --- @param detail string Step detail.
 --- @return nil
 local function printStep(label, detail)
-    print(string.format("[L3] %-18s %s", label, detail))
+    print(string.format("[Server/Client] %-12s %s", label, detail))
 end
 
---- Runs one complete local chat/world demonstration.
---- @return boolean passed Whether every demo invariant passed.
-local function runDemo()
-    local network = MemoryNetwork:new()
-    local serverTransport = MemoryTransport:new({ network = network })
-    local clientTransportA = MemoryTransport:new({ network = network })
-    local clientTransportB = MemoryTransport:new({ network = network })
-    local budget = Budget:new({ limits = Limits:new({
-        items = 4096, bytes = 65536, handlers = 128,
+--- Starts one in-memory server, client and moving entity.
+--- @return nil
+local function startDemo()
+    network = MemoryNetwork:new()
+    serverTransport = MemoryTransport:new({ network = network })
+    clientTransport = MemoryTransport:new({ network = network })
+    budget = Budget:new({ limits = Limits:new({
+        items = 2048,
+        bytes = 65536,
     }) })
-
-    local schema = Schema:new({
+    schema = Schema:new({
         budget = budget,
-        maximumMessages = 16,
-        maximumFields = 16,
-        maximumComponents = 8,
-        maximumEntityClasses = 8,
-        maximumServices = 8,
-        maximumEvents = 8,
-        maximumBytes = 8192,
-        poolSize = 8,
+        maximumMessages = 4,
+        maximumFields = 4,
+        maximumComponents = 2,
+        maximumEntityClasses = 2,
+        maximumServices = 2,
+        maximumEvents = 2,
+        maximumBytes = 4096,
+        poolSize = 2,
     })
-    local chat = schema:service("Chat")
-    local send = chat:operation("send")
-    send:runsOn("server"):param("text", T.string(1, 64))
-    local player = schema:entityClass("Player")
-        :attribute("health", T.uint16, { default = 100 })
-    player:operation("heal"):runsOn("server"):from("controller"):param("amount", T.uint16)
+    playerClass = schema:entityClass("Player")
+        :attribute("x", T.float32, { default = 0 })
+        :attribute("y", T.float32, { default = 0 })
     schema:freeze()
-    printStep("schema", "Chat.say and Player.health/heal declarations frozen")
 
-    local SeenSystem = Class.define("DemoSeenSystem", System)
-    SeenSystem.phase = "postSimulate"
-    function SeenSystem:update(world, dt)
-        self.ticks = self.ticks + 1
-        world.demoTick = dt
-    end
-    function SeenSystem:new()
-        return setmetatable({ ticks = 0 }, SeenSystem)
-    end
-
-    local server = Server:new({
+    server = Server:new({
         budget = budget,
         schema = schema,
         port = 22122,
         transport = serverTransport,
         tickRate = 30,
-        maximumPeers = 8,
-        worlds = { { name = "default", systems = { SeenSystem:new() } } },
+        maximumPeers = 1,
     })
     assert(server:start().ok)
-    printStep("transport", "server and two clients share the isolated MemoryNetwork")
-    printStep("lifecycle", "server admitted startup; no OS socket or provider is required")
+    session = assert(server:join({ name = "Player" }))
 
-    local handler = setmetatable({ messages = {} }, Class.define("ChatHandler"))
-    function handler:handle(receiver, text)
-        self.messages[#self.messages + 1] = tostring(text)
-        printStep("chat", receiver.peer and ("peer " .. receiver.peer.id .. ": " .. text) or text)
-        return Result.success(text)
-    end
-    assert(server.dispatcher:register(send, handler, "handle"))
-
-    local clientA = Client:new({ budget = budget, schema = schema,
-        transport = clientTransportA, tickRate = 60 })
-    local clientB = Client:new({ budget = budget, schema = schema,
-        transport = clientTransportB, tickRate = 60 })
-    assert(clientA:connect("client-a", 22122).ok)
-    assert(clientB:connect("client-b", 22122).ok)
-
-    local sessionA = assert(server:join({ name = "Ana" }))
-    local sessionB = assert(server:join({ name = "Mia" }))
-    assert(clientA:join({ name = "Ana" }, server.world).ok)
-    assert(clientB:join({ name = "Mia" }, server.world).ok)
-
-    printStep("server", "started on memory port 22122")
-    printStep("clients", "Ana and Mia joined")
-
-    local dispatchedA, dispatchResultA = server.dispatcher:dispatch(send, sessionA, "Hello!")
-    local dispatchedB, dispatchResultB = server.dispatcher:dispatch(send, sessionB, "Ready.")
-    assert(dispatchedA and dispatchedB)
-    printStep("dispatch", "handler isolated call 1=Hello!, call 2=Ready.")
-
-    local entity = assert(server.world:spawn(player))
-    assert(entity:set("health", 75))
-    printStep("world", "spawned Player#1 at health=100, changed it to 75")
-
-    assert(server:update(1 / 30))
-    printStep("tick", "server advanced one 30 Hz fixed step; world systems ran")
-
-    local HubListener = Class.define("DemoEventListener", EventListener)
-    function HubListener:new()
-        local listener = EventListener.new(self, {})
-        listener.received = 0
-        return listener
-    end
-    function HubListener:onEvent(_occurrence)
-        self.received = self.received + 1
-    end
-    local hub = EventHub:new({ budget = budget, maximumListeners = 8,
-        maximumQueued = 16 })
-    assert(hub:subscribe("DemoChat", HubListener:new()).ok)
-    assert(hub:publish("DemoChat", { text = "Hello!" }).ok)
-    assert(hub:update(1) == 1)
-    printStep("events", "DemoChat queued, listener snapshot dispatched, no entity required")
-
-    assert(entity:get("health") == 75)
-
-    assert(clientA:update(1 / 60))
-    assert(clientB:update(1 / 60))
-
-    assert(server.controls:grant(sessionA.peer, entity, {
-        operations = { "heal" },
-        attributes = { "health" },
-    }).ok)
-    printStep("control", "Ana received a revisioned heal/health grant for Player#1")
-
-    local doomed = false
-    local atomic = server.world:atomic({
-        execute = function(_command, scope)
-            assert(scope:set(entity, "health", 50))
-            doomed = false
-            return true
-        end,
+    client = Client:new({
+        budget = budget,
+        schema = schema,
+        transport = clientTransport,
+        tickRate = 60,
     })
-    assert(atomic.ok)
-    assert(entity:get("health") == 50)
-    printStep("atomic", "staged health=50 commit published; earlier health=75 snapshot replaced")
+    assert(client:connect("client", 22122).ok)
+    assert(client:join({ name = "Player" }, server.world).ok)
 
-    assert(hub:dispose())
-    assert(clientA:disconnect("demo complete").ok)
-    assert(clientB:disconnect("demo complete").ok)
-    assert(clientA:dispose().ok)
-    assert(clientB:dispose().ok)
-    assert(server:stop("demo complete").ok)
-    assert(serverTransport:close().ok)
-    assert(clientTransportA:close().ok)
-    assert(clientTransportB:close().ok)
-    assert(network:dispose().ok)
-    schema:dispose()
-    assert(budget:dispose().ok)
-    printStep("cleanup", "all owners retired")
-    return true
+    entity = assert(server.world:spawn(playerClass))
+    printStep("server", "started on an isolated MemoryNetwork")
+    printStep("client", "connected and joined the server world")
+    printStep("entity", "spawned Player#1")
 end
 
---- Executes smoke validation or interactive demonstration.
+--- Stops every demo owner explicitly.
+--- @return nil
+local function stopDemo()
+    if stopped then return end
+    stopped = true
+    if client then
+        client:disconnect("demo complete")
+        client:dispose()
+    end
+    if server then server:stop("demo complete") end
+    if serverTransport then serverTransport:close() end
+    if clientTransport then clientTransport:close() end
+    if network then network:dispose() end
+    if schema then schema:dispose() end
+    if budget then budget:dispose() end
+    printStep("cleanup", "server, client and entity stopped")
+end
+
+--- Advances the in-memory server and moves the authoritative entity.
+--- @param dt number Frame delta.
+--- @return nil
+local function updateDemo(dt)
+    elapsed = elapsed + dt
+    if not entity or not entity:isAlive() then return end
+
+    server:update(dt)
+    client:update(dt)
+
+    local phase = elapsed * 1.25
+    local x = 360 + math.cos(phase) * 220
+    local y = 300 + math.sin(phase) * 140
+    assert(entity:set("x", x))
+    assert(entity:set("y", y))
+
+    local tick = math.floor(elapsed * 30)
+    if tick ~= lastLoggedTick and tick % 30 == 0 then
+        lastLoggedTick = tick
+        printStep("move", string.format("Player#1 x=%.0f y=%.0f tick=%d",
+            x, y, tick))
+    end
+end
+
+--- Executes smoke validation or starts the interactive scene.
 --- @param args string[] LÖVE arguments.
 --- @return nil
 function love.load(args)
-    for _, arg in ipairs(args) do
-        if arg == "--smoke-test" then smokeTest = true end
+    for _, argument in ipairs(args) do
+        if argument == "--smoke-test" then smokeTest = true end
     end
     io.stdout:setvbuf("no")
-    print("love-statesync L3 launchable demo")
-    local passed = runDemo()
-    assert(passed)
+    print("love-statesync simplest demo")
+    startDemo()
     if smokeTest then
-        print("[L3] smoke-test: PASS")
-        quitAfter = 0
+        updateDemo(1)
+        assert(entity:get("x") ~= nil)
+        assert(entity:get("y") ~= nil)
+        printStep("smoke", "PASS")
+        stopDemo()
         love.event.quit(0)
-    else
-        print("[L3] demo complete: PASS")
-        print("[L3] close the window or press Escape to exit")
     end
 end
 
---- Keeps the visible demo window open after terminal output.
+--- Advances the single moving entity.
 --- @param dt number Frame delta.
 --- @return nil
 function love.update(dt)
+    if smokeTest then return end
+    updateDemo(dt)
     quitAfter = quitAfter + dt
 end
 
@@ -201,15 +156,29 @@ end
 --- @param key string Pressed key.
 --- @return nil
 function love.keypressed(key)
-    if key == "escape" then love.event.quit(0) end
+    if key == "escape" then
+        stopDemo()
+        love.event.quit(0)
+    end
 end
 
---- Draws a minimal result panel in the demo window.
+--- Draws the server/client status and the moving entity.
 --- @return nil
 function love.draw()
     love.graphics.clear(0.06, 0.08, 0.12)
     love.graphics.setColor(1, 1, 1)
-    love.graphics.print("love-statesync L3 demo", 40, 40)
-    love.graphics.print("Check the terminal for server, client, world and event output.", 40, 72)
-    love.graphics.print("Press Escape to exit.", 40, 104)
+    love.graphics.print("love-statesync: server + client + moving entity", 40, 36)
+    love.graphics.print("Press Escape to exit", 40, 64)
+
+    if not entity or not entity:isAlive() then return end
+    local x = entity:get("x")
+    local y = entity:get("y")
+    love.graphics.setColor(0.25, 0.65, 1)
+    love.graphics.circle("fill", x, y, 18)
+    love.graphics.setColor(1, 1, 1)
+    love.graphics.print("Player#1", x - 28, y - 42)
+    love.graphics.print(string.format("Server tick: %.0f", elapsed * 30),
+        40, 92)
+    love.graphics.print(string.format("Client joined: %s",
+        client and client:state() or "idle"), 40, 116)
 end
