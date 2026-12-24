@@ -31,6 +31,8 @@ against the same byte limit before any schema freeze is published.
 Each local operation separately reserves `2 + 4 * maximumFields` items and charges its
 semantic names, explicit stream and parameter signatures to the declaration-byte limit.
 Each local service reserves two items; its operations have separate admissions.
+Each local typed event reserves `2 + 5 * maximumFields` items and charges payload names,
+explicit stream names, signatures and encoded defaults to schema declaration bytes.
 Local message binding pre-admits one item plus five per declared message, then owns
 separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
 definitions; incomplete or failed bindings do not publish their staged plans.

@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message, component, entity, service and operation declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message, component, entity, service, operation and event declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -45,7 +45,7 @@ format is data, owned by the server.
 ### Implemented local message declarations
 
 `statesync.schema.Schema` currently supports local **message**, component attribute and
-entity-composition, service and operation definitions, not the complete entity, operation, service or event declaration model. It has no facade,
+entity-composition, service, operation and event definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,9 +70,9 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumServices`, `maximumOperations`,
+`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumServices`, `maximumEvents`, `maximumOperations`,
 `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`. Defaults are 32 messages,
-32 components, 32 entity classes, 32 services, 16 operations per owner and resolved entity, 16 fields
+32 components, 32 entity classes, 32 services, 32 events, 16 operations per owner and resolved entity, 16 fields
 or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
@@ -84,7 +84,7 @@ measurement; the frozen stream map makes its own additional budget admission.
 | --- | --- |
 | `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
 | `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
-| `freeze()` | Validate all message, component, operation and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
+| `freeze()` | Validate all message, component, operation, event and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
 | `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
 | `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
 | `message:getFormat()` | Borrow its immutable frozen positional `Format`; before freeze it returns `nil, "schema_not_frozen"`. Format diagnostic fields use ASCII `f1`, `f2`, and so on; semantic field names remain on the definition. Each binding must independently compile and own its codec. |
@@ -182,6 +182,26 @@ any other operation or message explicitly using that same named stream. A servic
 `entity` must select another stream explicitly for streamed delivery; service operations
 cannot use the entity-pool selector. Service declarations do not establish authorization,
 instantiate services, bind handlers or dispatch calls.
+
+### Implemented local typed-event declarations
+
+`schema:event(name)` interns a bounded typed event declaration; `maximumEvents` ranges
+from 0 to 256. `getEvent(name)`, `getEventAt(index)` and `getEventCount()` inspect the
+registry. Each event reserves `2 + 5 * maximumFields` items and charges payload names,
+type signatures, explicit streams and encoded defaults to declaration bytes.
+
+| Method | Implemented contract |
+| --- | --- |
+| `event:attribute(name, wireType, options?)` | Append a distinct qualified payload attribute. The only supported option is a non-nil `default`, captured as canonical immutable bytes. |
+| `event:publishedBy(side)` / `delivery(mode)` / `stream(name)` | Select required `server` or `client` publisher, delivery mode and optional named stream. Ordered/sequenced delivery defaults to the event name; nil clears an explicit stream. |
+| `event:getName()` / `getAttributeCount()` / `getAttribute(index)` / `getPolicy()` / `getFormat()` | Inspect payload and policy declarations and borrow the positional payload format after successful freeze. |
+
+Freeze requires a publisher and rejects explicit streams for unstreamed delivery. An
+event named `entity` must select another stream explicitly for streamed delivery; the
+entity-pool selector is not an event stream. Matching named streams intentionally share
+ordering. These declarations do not generate messages or implement EventHub, immutable
+occurrences, reserved occurrence-member validation, association, durable retention,
+authorization, handler dispatch or manifest binding.
 
 ### Implemented local message bindings
 

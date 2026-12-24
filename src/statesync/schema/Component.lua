@@ -81,13 +81,13 @@ function Component:attribute(name, wireType, options)
 end
 
 --- Appends a validated attribute to a schema-owned declaration.
---- @param owner SyncComponent|SyncEntityClass Declaration receiving the attribute.
+--- @param owner SyncComponent|SyncEntityClass|SyncEventType Declaration receiving the attribute.
 --- @param name string Nonempty bounded UTF-8 attribute name.
 --- @param wireType SyncWireType Qualified immutable wire declaration.
 --- @param options table? Optional default, audience and send policies; defaults to type zero, all and onChange.
 --- @param duplicateReason string Stable duplicate-attribute error.
 --- @param capacityReason string Stable attribute-capacity error.
---- @return SyncComponent|SyncEntityClass declaration This declaration for chaining.
+--- @return SyncComponent|SyncEntityClass|SyncEventType declaration This declaration for chaining.
 function Component._appendAttribute(owner, name, wireType, options, duplicateReason, capacityReason)
     local self = owner
     local schema = self._schema

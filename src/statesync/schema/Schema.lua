@@ -11,6 +11,7 @@ local MessageType = require("statesync.schema.MessageType")
 local Component = require("statesync.schema.Component")
 local EntityClass = require("statesync.schema.EntityClass")
 local Service = require("statesync.schema.Service")
+local EventType = require("statesync.schema.EventType")
 local StreamMap = require("statesync.schema.StreamMap")
 
 --- @class SyncSchemaOptions
@@ -20,6 +21,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field maximumComponents integer? Maximum component definitions, 0 through 256; defaults to 32.
 --- @field maximumEntityClasses integer? Maximum entity definitions, 0 through 256; defaults to 32.
 --- @field maximumServices integer? Maximum service definitions, 0 through 256; defaults to 32.
+--- @field maximumEvents integer? Maximum event definitions, 0 through 256; defaults to 32.
 --- @field maximumOperations integer? Maximum operations per owner and resolved entity, 0 through 64; defaults to 16.
 --- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
 --- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
@@ -35,11 +37,13 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _components table<integer, SyncComponent>? Insertion-order component definitions.
 --- @field private _entities table<integer, SyncEntityClass>? Insertion-order entity definitions.
 --- @field private _services table<integer, SyncService>? Insertion-order service definitions.
+--- @field private _events table<integer, SyncEventType>? Insertion-order event definitions.
 --- @field private _maximumMessages integer Maximum number of message declarations.
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
 --- @field private _maximumEntityClasses integer Maximum number of entity declarations.
 --- @field private _maximumServices integer Maximum number of service declarations.
+--- @field private _maximumEvents integer Maximum number of event declarations.
 --- @field private _maximumOperations integer Maximum direct or resolved operations per declaration.
 --- @field private _maximumBytes integer Reserved logical declaration/format bytes.
 --- @field private _usedBytes integer Logical name and format bytes currently declared.
@@ -49,6 +53,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _componentCount integer Number of retained component declarations.
 --- @field private _entityCount integer Number of retained entity declarations.
 --- @field private _serviceCount integer Number of retained service declarations.
+--- @field private _eventCount integer Number of retained event declarations.
 --- @field private _bindingCount integer Number of live per-owner message bindings.
 --- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
 --- @field private _frozen boolean Whether all declarations have been frozen.
@@ -84,6 +89,7 @@ function Schema:new(options)
     for key in next, options do
         assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
             or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumServices"
+            or key == "maximumEvents"
             or key == "maximumOperations"
             or key == "maximumBytes" or key == "poolSize"
             or key == "maxStreams" or key == "logger",
@@ -98,6 +104,7 @@ function Schema:new(options)
     local maximumComponents = options.maximumComponents
     local maximumEntityClasses = options.maximumEntityClasses
     local maximumServices = options.maximumServices
+    local maximumEvents = options.maximumEvents
     local maximumOperations = options.maximumOperations
     local maximumBytes = options.maximumBytes
     local poolSize, maxStreams = options.poolSize, options.maxStreams
@@ -106,6 +113,7 @@ function Schema:new(options)
     if maximumComponents == nil then maximumComponents = 32 end
     if maximumEntityClasses == nil then maximumEntityClasses = 32 end
     if maximumServices == nil then maximumServices = 32 end
+    if maximumEvents == nil then maximumEvents = 32 end
     if maximumOperations == nil then maximumOperations = 16 end
     if maximumBytes == nil then maximumBytes = 65536 end
     if poolSize == nil then poolSize = 0 end
@@ -120,6 +128,8 @@ function Schema:new(options)
         "invalid_schema_entity_capacity")
     assert(Schema._inRange(maximumServices, 0, Limits.bootstrap():get("schemaMessages")),
         "invalid_schema_service_capacity")
+    assert(Schema._inRange(maximumEvents, 0, Limits.bootstrap():get("schemaMessages")),
+        "invalid_schema_event_capacity")
     assert(Schema._inRange(maximumOperations, 0, Limits.bootstrap():get("formatFields")),
         "invalid_schema_operation_capacity")
     assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
@@ -130,13 +140,13 @@ function Schema:new(options)
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {},
+        _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {}, _events = {},
         _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
-        _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices,
+        _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices, _maximumEvents = maximumEvents,
         _maximumOperations = maximumOperations,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
-        _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _bindingCount = 0,
+        _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _eventCount = 0, _bindingCount = 0,
         _frozen = false, _closed = false, _busy = false,
     }, Schema)
     local admitted = Budget.reserve(budget, {
@@ -416,6 +426,70 @@ function Schema:getServiceCount()
     return self._serviceCount
 end
 
+--- Interns a bounded typed event declaration within this schema.
+--- @param name string Nonempty bounded UTF-8 event name.
+--- @return SyncEventType event Shared schema-local declaration.
+function Schema:event(name)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")), "invalid_schema_identifier")
+    for index = 1, self._eventCount do
+        local event = self._events[index]
+        if event._name == name then return event end
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._eventCount < self._maximumEvents, "schema_event_capacity")
+    local addedBytes = #name + 1
+    assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local event = EventType._create(self, name)
+    local admitted = Budget.reserve(self._budget, { items = 2 + 5 * self._maximumFields })
+    assert(admitted.ok, "event_capacity_unavailable")
+    event._reservation = admitted.value
+    self._eventCount = self._eventCount + 1
+    self._events[self._eventCount] = event
+    if not pcall(EventType._initialize, event) then
+        if not pcall(EventType._retire, event) then self._closed = true; error(self, 0) end
+        self._events[self._eventCount] = nil
+        self._eventCount = self._eventCount - 1
+        error("event_initialization_failed", 2)
+    end
+    self._usedBytes = self._usedBytes + addedBytes
+    return event
+end
+
+--- Resolves one event by name without creating declarations.
+--- @param name any Candidate semantic name.
+--- @return SyncEventType? event Existing declaration, absent on failure.
+--- @return string? reason Closed, invalid identifier or missing name.
+function Schema:getEvent(name)
+    if self._closed then return nil, "schema_closed" end
+    if not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._eventCount do
+        if self._events[index]._name == name then return self._events[index] end
+    end
+    return nil, "event_not_found"
+end
+
+--- Reads one event in stable schema-local declaration order.
+--- @param index any One-based declaration position.
+--- @return SyncEventType? event Existing declaration, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Schema:getEventAt(index)
+    if self._closed then return nil, "schema_closed" end
+    if not Schema._inRange(index, 1, self._eventCount) then return nil, "invalid_event_index" end
+    return self._events[index]
+end
+
+--- Reads the number of schema-local event declarations.
+--- @return integer? count Number of events, absent after retirement begins.
+--- @return string? reason schema_closed after retirement begins.
+function Schema:getEventCount()
+    if self._closed then return nil, "schema_closed" end
+    return self._eventCount
+end
+
 --- Prepares direct operation formats and collects their canonical stream names.
 --- @param owner SyncComponent|SyncEntityClass|SyncService Declaration containing direct operations.
 --- @param formats table<SyncOperation, SyncFormat> Tentative operation format map.
@@ -444,9 +518,10 @@ end
 --- @return SyncEntityResolvedAttributes[] entityAttributes Tentative resolved entity attributes.
 --- @return integer entityBytes Aggregate entity format bytes.
 --- @return table<SyncOperation, SyncFormat> operationFormats Tentative direct operation formats.
+--- @return SyncFormat[] eventFormats Tentative typed event payload formats.
 function Schema:_prepareFreeze()
     local formats, names, seen, usesEntity = {}, {}, {}, false
-    local componentFormats, operationFormats = {}, {}
+    local componentFormats, operationFormats, eventFormats = {}, {}, {}
     local entityAttributes, entityBytes = {}, 0
     for index = 1, self._componentCount do
         local component = self._components[index]
@@ -455,6 +530,11 @@ function Schema:_prepareFreeze()
     end
     for index = 1, self._serviceCount do
         if Schema._prepareOperations(self._services[index], operationFormats, names, seen) then usesEntity = true end
+    end
+    for index = 1, self._eventCount do
+        local format, stream = self._events[index]:_prepare()
+        eventFormats[index] = format
+        if stream and not seen[stream] then seen[stream], names[#names + 1] = true, stream end
     end
     for index = 1, self._entityCount do
         local entityClass = self._entities[index]
@@ -480,7 +560,7 @@ function Schema:_prepareFreeze()
         budget = self._budget, names = names, poolSize = self._poolSize,
         maxStreams = self._maxStreams, logger = self.logger,
     })
-    return formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats
+    return formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats, eventFormats
 end
 
 --- Validates and freezes all message declarations atomically.
@@ -490,7 +570,7 @@ function Schema:freeze()
     assert(not self._busy, "schema_in_use")
     if self._frozen then return true end
     self._busy = true
-    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats =
+    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats, eventFormats =
         pcall(Schema._prepareFreeze, self)
     self._busy = false
     if not prepared then error(formats, 0) end
@@ -499,6 +579,7 @@ function Schema:freeze()
     for index = 1, self._componentCount do self._components[index]._format = componentFormats[index] end
     for index = 1, self._entityCount do self._entities[index]._resolved = entityAttributes[index] end
     for operation, format in next, operationFormats do operation._format = format end
+    for index = 1, self._eventCount do self._events[index]._format = eventFormats[index] end
     self._usedBytes = self._usedBytes + entityBytes
     self._frozen = true
     return true
@@ -554,6 +635,10 @@ end
 function Schema:_retire()
     if self._pendingWriter then self._pendingWriter:dispose(); self._pendingWriter = nil end
     if self._streamMap then self._streamMap:dispose(); self._streamMap = nil end
+    if self._events then
+        for index = 1, self._eventCount do self._events[index]:_retire() end
+        self._events = nil
+    end
     if self._services then
         for index = 1, self._serviceCount do self._services[index]:_retire() end
         self._services = nil
