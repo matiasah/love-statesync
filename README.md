@@ -147,7 +147,7 @@ and offer-bound numeric selection validation,
 packet-outcome and message associations,
 round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side
-acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
+acknowledgement-window, reliable sender/block retention with shared parent IDs, transactional reliable-message receive,
 bounded four-mode unfragmented established delivery and explicit keep-alive sends with host-authenticator send/receive paths,
 bounded routing of pre-established connections with explicit receive-drain observations,
 bounded fragment identity tracking, incremental deadline checks and reassembly with pre-ACK validation access, packet-level fragment and completion-queue admission coordination, ordered and reliable-unordered fragment parent claims with reserved delivery capacity, and sequenced-filter primitives,

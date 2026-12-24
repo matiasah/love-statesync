@@ -32,6 +32,7 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _time number Last observed nondecreasing clock value.
 --- @field private _pending integer? Zero-based index of one prepared send attempt.
 --- @field private _pendingDue number? Captured retry deadline for the pending attempt.
+--- @field private _sendOwner SyncReliableSender? Sender owning this block's message identity.
 --- @field private _failed boolean Whether terminal failure fenced the block.
 --- @field private _closed boolean Whether retirement has begun.
 --- @field private _busy boolean Whether retirement is active.
@@ -224,7 +225,7 @@ end
 --- @return string? reason Closed or busy refusal.
 function ReliableBlock:fail()
     if self._closed then return false, "reliable_block_closed" end
-    if self._busy then return false, "reliable_block_in_use" end
+    if self._busy or self._sendOwner then return false, "reliable_block_in_use" end
     self._failed, self._pending, self._pendingDue = true, nil, nil
     return true
 end
@@ -233,7 +234,7 @@ end
 --- @return boolean disposed Whether retirement succeeded or was already complete.
 --- @return string? reason In-use or retryable disposal failure.
 function ReliableBlock:dispose()
-    if self._busy then return false, "reliable_block_in_use" end
+    if self._busy or self._sendOwner then return false, "reliable_block_in_use" end
     if not self._reservation then return true end
     if self._pending ~= nil or (not self._failed and self._remaining ~= 0) then
         return false, "reliable_block_in_use"
@@ -242,6 +243,34 @@ function ReliableBlock:dispose()
     local retired = pcall(ReliableBlock._retire, self)
     self._busy = false
     if not retired then return false, "reliable_block_disposal_failed" end
+    return true
+end
+
+--- Fences a block owned by its matching message-ID sender.
+--- @param owner SyncReliableSender Exclusive owning sender.
+--- @return boolean failed Whether the block was fenced.
+--- @return string? reason Ownership, closed or busy refusal.
+function ReliableBlock:_failForSender(owner)
+    if self._sendOwner ~= owner then return false, "reliable_block_not_owned" end
+    if self._closed then return false, "reliable_block_closed" end
+    if self._busy then return false, "reliable_block_in_use" end
+    self._failed, self._pending, self._pendingDue = true, nil, nil
+    return true
+end
+
+--- Retires a block without losing its sender's ownership if cleanup fails.
+--- @param owner SyncReliableSender Exclusive owning sender.
+--- @return boolean disposed Whether retirement succeeded.
+--- @return string? reason Ownership or retryable retirement refusal.
+function ReliableBlock:_disposeForSender(owner)
+    if self._sendOwner ~= owner then return false, "reliable_block_not_owned" end
+    self._sendOwner = nil
+    local called, disposed, reason = pcall(ReliableBlock.dispose, self)
+    if not called or not disposed then
+        self._sendOwner = owner
+        if not called then return false, "reliable_block_disposal_failed" end
+        return false, reason
+    end
     return true
 end
 

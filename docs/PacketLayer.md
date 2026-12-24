@@ -1303,10 +1303,12 @@ payload bytes per message. It borrows the budget and owns a diagnostic handle.
 | Method | Contract |
 | --- | --- |
 | `enqueue(payload, now, deadline)` | Reserve complete immutable unfragmented bytes and assign a contiguous ID only after successful admission. The absolute deadline must be later than `now`. A missing earlier acknowledgement holds the horizon even when later IDs are acknowledged. |
+| `enqueueBlock(block, now)` | Take ownership of an already admitted, pristine `ReliableBlock` and assign it an ID from the same sequence. The block's retry limit cannot exceed the sender's. Its payload counts against the sender's byte ceiling without a second budget charge. The caller borrows the block to schedule and acknowledge individual fragments. |
 | `prepare(id, now, timeout)` | Reserve one due send attempt and borrow its payload. The positive timeout must advance the finite clock. The caller must pre-admit a separate packet-to-message association before transport submission. |
 | `commit(id)` / `cancel(id)` | Commit only after the entire datagram is accepted, or cancel a failed local submission without consuming a retry. The caller must resolve this pending attempt promptly without yielding; acknowledgement and timeout processing are fenced while it is pending. |
 | `acknowledge(id)` | After authenticating an ACK and resolving an accepted carrying packet, retire its sent message. Duplicate acknowledgements are harmless; an unsent message cannot be acknowledged. Failed payload release retains ownership for retry. |
-| `checkTimeout(now)` | Scan at most `capacity` slots using a finite nondecreasing clock. An absolute deadline or elapsed final-attempt timeout fences the sender with `delivery_timeout`; it never silently discards a message. The connection must drive this for every live sender and fail the whole connection on that result. |
+| `completeBlock(id)` | Retire an owned parent only after all distinct fragments have been acknowledged. A failed block cleanup fences further sender work until this method is retried or terminal cleanup is driven. |
+| `checkTimeout(now)` | Scan at most `capacity` slots using a finite nondecreasing clock, including each owned block's bounded fragment check. An absolute deadline or elapsed final-attempt timeout fences the sender with `delivery_timeout`; it never silently discards a message. The connection must drive this for every live sender and fail the whole connection on that result. |
 | `getStatus()` | Inspect the oldest retained ID, next unissued ID, retained count and bytes without progressing time. |
 | `getAttempts(id)` | Inspect the number of accepted sends for a retained message; cancellation does not increment it. |
 | `fail()` / `dispose()` | Terminal failure releases retained bytes with retryable cleanup; normal disposal refuses live messages. The connection owns send handles and must report unknown delivery outcomes before retiring them. |
@@ -1315,8 +1317,11 @@ payload bytes per message. It borrows the budget and owns a diagnostic handle.
 chooses deadlines and an RTO derived from the connection's estimator, resolves pending
 attempts before processing ACKs or timers, and supplies packet associations and fair
 scheduling. It must not pass an ID to `acknowledge` merely because an unrelated packet was
-acknowledged. The separate association helper above can retain those identities; this sender
-does not itself implement associations, fragmentation, send handles,
+acknowledged. For a block, pass packet outcomes to the block's fragment methods, not
+`ReliableSender:acknowledge`; complete the parent only after every fragment is acknowledged.
+An owned block cannot be independently failed or disposed. The separate association helper
+above can retain fragment identities; this sender does not itself implement association
+processing, fragment framing or scheduling, send handles,
 authentication, an endpoint, or connection-wide failure propagation.
 
 #### Implemented ordered receive window

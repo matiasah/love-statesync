@@ -5,6 +5,7 @@ local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
+local ReliableBlock = require("statesync.connection.ReliableBlock")
 
 --- @class SyncReliableSenderOptions
 --- @field budget SyncBudget Borrowed items-and-bytes accounting scope.
@@ -23,7 +24,7 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _maximumSequence integer Greatest allowed non-reused ID.
 --- @field private _maximumRetries integer Maximum retransmissions after initial transmission.
 --- @field private _ids integer[]? Slot IDs or -1 for empty slots.
---- @field private _payloads table<integer, string|false>? Immutable retained payloads.
+--- @field private _payloads table<integer, string|SyncReliableBlock|false>? Immutable payloads or owned blocks.
 --- @field private _leases table<integer, SyncReservation|false>? Owned payload reservations.
 --- @field private _deadlines number[]? Absolute message-delivery deadlines.
 --- @field private _attempts integer[]? Transport-accepted transmission counts.
@@ -35,6 +36,7 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _time number Last observed nondecreasing time.
 --- @field private _pending integer? ID reserved for a pending local send.
 --- @field private _pendingDue number? Retry time captured for the pending attempt.
+--- @field private _finishing integer? Block ID awaiting retryable retirement.
 --- @field private _failed boolean Whether terminal failure has fenced the sender.
 --- @field private _closed boolean Whether final retirement has begun.
 --- @field private _busy boolean Whether admission or cleanup is active.
@@ -118,17 +120,64 @@ end
 --- @return string? reason Invalid time, terminal delivery timeout, busy or closed.
 function ReliableSender:checkTimeout(now)
     if self._closed or self._failed then return false, "reliable_sender_closed" end
-    if self._busy or self._pending then return false, "reliable_sender_in_use" end
+    if self._busy or self._pending or self._finishing then return false, "reliable_sender_in_use" end
     if not ReliableSender._clock(now) or now < self._time then return false, "invalid_reliable_time" end
     self._time = now
     for slot = 1, self._capacity do
-        if self._ids[slot] ~= -1 and (now >= self._deadlines[slot]
-            or (self._attempts[slot] > self._maximumRetries and now >= self._due[slot])) then
-            self._failed = true
-            return false, "delivery_timeout"
+        if self._ids[slot] ~= -1 then
+            if self._leases[slot] then
+                if now >= self._deadlines[slot]
+                    or (self._attempts[slot] > self._maximumRetries and now >= self._due[slot]) then
+                    self._failed = true
+                    return false, "delivery_timeout"
+                end
+            else
+                local block = self._payloads[slot]
+                if block._failed then self._failed = true; return false, "delivery_timeout" end
+                self._busy = true
+                local called, healthy, reason = pcall(ReliableBlock.checkTimeout, block, now)
+                self._busy = false
+                if not called then self._failed = true; return false, "reliable_block_check_failed" end
+                if not healthy then
+                    if reason == "delivery_timeout" then self._failed = true end
+                    return false, reason
+                end
+            end
         end
     end
     return true
+end
+
+--- Takes ownership of a pristine block and assigns it the next shared reliable message ID.
+--- @param block any Fresh block whose payload and fragment storage are already admitted.
+--- @param now any Finite nondecreasing admission time.
+--- @return integer? id Contiguous non-reused parent ID, absent on refusal.
+--- @return string? reason Invalid, in-use, exhausted or capacity refusal.
+function ReliableSender:enqueueBlock(block, now)
+    local healthy, reason = self:checkTimeout(now)
+    if not healthy then return nil, reason end
+    if not Class.isInstance(block, ReliableBlock) or block._closed or block._failed or block._busy
+        or block._sendOwner or block._pending ~= nil or block._remaining ~= block._count
+        or block._time > now or block._maximumRetries > self._maximumRetries then
+        return nil, "invalid_reliable_block"
+    end
+    for index = 1, block._count do
+        if block._attempts[index] ~= 0 then return nil, "invalid_reliable_block" end
+    end
+    if self._next > self._maximumSequence then return nil, "profile_capacity" end
+    if self._next - self._base >= self._capacity then return nil, "reliable_window_full" end
+    local size = #block._payload
+    if size > self._maximumBytes - self._bytes then return nil, "reliable_bytes_full" end
+    local id = self._next
+    local slot = id % self._capacity + 1
+    if self._ids[slot] ~= -1 then return nil, "reliable_sender_invariant" end
+    healthy, reason = ReliableBlock.checkTimeout(block, now)
+    if not healthy then return nil, reason end
+    self._ids[slot], self._payloads[slot], self._leases[slot] = id, block, false
+    self._deadlines[slot], self._attempts[slot], self._due[slot] = block._deadline, 0, size
+    self._next, self._count, self._bytes = id + 1, self._count + 1, self._bytes + size
+    block._sendOwner = self
+    return id
 end
 
 --- Admits immutable bytes and assigns the next ID only after payload capacity is reserved.
@@ -176,6 +225,7 @@ function ReliableSender:prepare(id, now, timeout)
     end
     local slot = id % self._capacity + 1
     if self._ids[slot] ~= id then return nil, "reliable_message_not_retained" end
+    if not self._leases[slot] then return nil, "reliable_message_is_fragmented" end
     if self._attempts[slot] > 0 and now < self._due[slot] then return nil, "reliable_retry_not_due" end
     self._pending, self._pendingDue = id, now + timeout
     return self._payloads[slot]
@@ -213,12 +263,13 @@ end
 --- @return string? status duplicate or a stable refusal reason.
 function ReliableSender:acknowledge(id)
     if self._closed or self._failed then return false, "reliable_sender_closed" end
-    if self._busy or self._pending then return false, "reliable_sender_in_use" end
+    if self._busy or self._pending or self._finishing then return false, "reliable_sender_in_use" end
     if not ReliableSender._integer(id, 0, self._maximumSequence) or id >= self._next then
         return false, "invalid_reliable_sequence"
     end
     local slot = id % self._capacity + 1
     if self._ids[slot] ~= id then return true, "duplicate" end
+    if not self._leases[slot] then return false, "reliable_message_is_fragmented" end
     if self._attempts[slot] == 0 then return false, "reliable_message_unsent" end
     self._busy = true
     local lease = self._leases[slot]
@@ -228,9 +279,45 @@ function ReliableSender:acknowledge(id)
     self._bytes, self._count = self._bytes - #self._payloads[slot], self._count - 1
     self._ids[slot], self._payloads[slot], self._leases[slot] = -1, false, false
     self._deadlines[slot], self._attempts[slot], self._due[slot] = 0, 0, 0
+    self:_advance()
+    return true
+end
+
+--- Advances the sender horizon across retired message IDs.
+--- @return nil
+function ReliableSender:_advance()
     while self._base < self._next and self._ids[self._base % self._capacity + 1] ~= self._base do
         self._base = self._base + 1
     end
+end
+
+--- Retires an owned block only after every fragment has been acknowledged.
+--- @param id any Previously assigned parent message ID.
+--- @return boolean completed Whether the parent was retired or already retired.
+--- @return string? reason Stable refusal or retryable block cleanup failure.
+function ReliableSender:completeBlock(id)
+    if self._closed or self._failed then return false, "reliable_sender_closed" end
+    if self._busy or self._pending or (self._finishing and self._finishing ~= id) then
+        return false, "reliable_sender_in_use"
+    end
+    if not ReliableSender._integer(id, 0, self._maximumSequence) or id >= self._next then
+        return false, "invalid_reliable_sequence"
+    end
+    local slot = id % self._capacity + 1
+    if self._ids[slot] ~= id then return true, "duplicate" end
+    if self._leases[slot] then return false, "reliable_message_not_fragmented" end
+    local block = self._payloads[slot]
+    if not self._finishing and (block._remaining ~= 0 or block._pending ~= nil or block._failed) then
+        return false, "reliable_block_incomplete"
+    end
+    self._busy, self._finishing = true, id
+    local disposed, reason = ReliableBlock._disposeForSender(block, self)
+    self._busy = false
+    if not disposed then return false, reason end
+    self._bytes, self._count = self._bytes - self._due[slot], self._count - 1
+    self._ids[slot], self._payloads[slot], self._leases[slot] = -1, false, false
+    self._deadlines[slot], self._attempts[slot], self._due[slot], self._finishing = 0, 0, 0, nil
+    self:_advance()
     return true
 end
 
@@ -253,6 +340,7 @@ function ReliableSender:getAttempts(id)
     if not ReliableSender._integer(id, 0, self._maximumSequence) then return nil, "invalid_reliable_sequence" end
     local slot = id % self._capacity + 1
     if self._ids[slot] ~= id then return nil, "reliable_message_not_retained" end
+    if not self._leases[slot] then return nil, "reliable_message_is_fragmented" end
     return self._attempts[slot]
 end
 
@@ -268,16 +356,28 @@ function ReliableSender:fail()
     for slot = 1, self._capacity do
         if self._ids[slot] ~= -1 then
             local lease = self._leases[slot]
-            local called, result = pcall(lease.release, lease)
-            if not called or type(result) ~= "table" or not result.ok then
-                self._busy = false
-                return false, "reliable_cleanup_failed"
+            if lease then
+                local called, result = pcall(lease.release, lease)
+                if not called or type(result) ~= "table" or not result.ok then
+                    self._busy = false
+                    return false, "reliable_cleanup_failed"
+                end
+                self._bytes = self._bytes - #self._payloads[slot]
+            else
+                local block = self._payloads[slot]
+                if not block._closed then
+                    local failed = ReliableBlock._failForSender(block, self)
+                    if not failed then self._busy = false; return false, "reliable_cleanup_failed" end
+                end
+                local disposed = ReliableBlock._disposeForSender(block, self)
+                if not disposed then self._busy = false; return false, "reliable_cleanup_failed" end
+                self._bytes = self._bytes - self._due[slot]
             end
-            self._bytes, self._count = self._bytes - #self._payloads[slot], self._count - 1
+            self._count = self._count - 1
             self._ids[slot], self._payloads[slot], self._leases[slot] = -1, false, false
         end
     end
-    self._busy = false
+    self._busy, self._finishing = false, nil
     return true
 end
 
