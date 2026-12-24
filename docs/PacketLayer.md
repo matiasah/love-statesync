@@ -1546,6 +1546,7 @@ accounting belongs to the individual send and receive owners.
 | --- | --- |
 | `enqueue(typeId, body, now, deadline)` | Validate a canonical encoded reliable/ordered body, construct its complete frame, and admit it to the correct bounded send window. Returns the contiguous message ID or `nil, reason`. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
+| `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source)` | Delegate to the authenticated established receiver. Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
 | `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
@@ -1745,8 +1746,9 @@ connection when a delivery expires.
 `keepAliveDue()` reads whether the current observation is at least one interval after the
 last accepted send. After the drain and timeout decision, `recordSent()` records an accepted
 datagram at that observation; a rejected send must not reset the timer. Neither method sends
-a packet. The caller must provide packet construction, progress fields, actual clock
-observations and work budgets. This helper does not automatically drive retransmission,
+a packet. The established-message coordinator can submit an empty packet through
+`sendKeepAlive`, but the caller must provide progress fields, actual clock observations
+and work budgets. This helper does not automatically drive retransmission,
 prove a drain barrier, or extend authority leases. Disposal releases owned resources with
 explicit retryable failure.
 

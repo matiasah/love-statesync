@@ -346,6 +346,39 @@ function EstablishedConnection:_send(entry, body, now)
     return true, id
 end
 
+--- Sends an empty authenticated packet when the caller determines a keep-alive is due.
+--- @param now any Finite nondecreasing active-time observation.
+--- @return boolean accepted Whether the complete datagram was locally accepted.
+--- @return string? reason Stable refusal; successful submission does not prove peer progress.
+function EstablishedConnection:sendKeepAlive(now)
+    if self._closed or self._failed then return false, "established_connection_closed" end
+    if self._busy then return false, "established_connection_in_use" end
+    if not ReliableSender._clock(now) or now < self._time then return false, "invalid_reliable_time" end
+    self._busy = true
+    local called, accepted, reason = pcall(EstablishedConnection._sendKeepAlive, self, now)
+    self._busy = false
+    if not called then self._failed = true; return false, "established_connection_internal_error" end
+    return accepted, reason
+end
+
+--- Submits an empty packet through the normal congestion and packet-accounting path.
+--- @param now number Monotonic active-time observation.
+--- @return boolean accepted Whether transport accepted the complete datagram.
+--- @return string? reason Stable congestion or submission refusal.
+function EstablishedConnection:_sendKeepAlive(now)
+    self._time = now
+    local credited, reason = self._sender._congestion:update(now)
+    if not credited then return false, reason end
+    local accepted
+    accepted, reason = self._sender:send("", self._emptyReferences, now)
+    if not accepted then
+        if self._sender._failed then self._failed = true end
+        return false, reason
+    end
+    self._ackDue = false
+    return true
+end
+
 --- Passes one transport-delivered datagram through the selected verified receive path.
 --- @param datagram any Complete candidate datagram.
 --- @param source any Candidate remote address.

@@ -148,7 +148,7 @@ packet-outcome and message associations,
 round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
-bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
+bounded four-mode unfragmented established delivery and explicit keep-alive sends with host-authenticator send/receive paths,
 bounded routing of pre-established connections with explicit receive-drain observations,
 bounded fragment reassembly and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible entity projections, freeze,

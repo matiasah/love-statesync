@@ -430,6 +430,39 @@ describe("EstablishedConnection", function()
         assert.is_true(right.connection:update(2, 32))
     end)
 
+    --- Empty keep-alives use packet accounting without provoking an ACK-only loop.
+    --- @return nil
+    it("sends a bounded keep-alive without creating an acknowledgement loop", function()
+        assert.same({ false, "invalid_reliable_time" }, { left.connection:sendKeepAlive(-1) })
+        assert.is_true(left.connection:sendKeepAlive(0))
+        local packet, source = rightTransport:receive()
+        assert.same({ true, "new", 0 }, { right.connection:receive(packet, source) })
+        assert.is_true(right.connection:update(0, 32))
+        assert.is_nil(leftTransport:receive())
+        assert.is_true(left.connection:update(2, 32))
+    end)
+
+    --- Definite transport backpressure does not falsely report a keep-alive as sent.
+    --- @return nil
+    it("retries keep-alive submission after a full transport queue", function()
+        local limited = MemoryNetwork:new({ maximumQueuedDatagrams = 1 })
+        local from = MemoryTransport:new({ network = limited })
+        local to = MemoryTransport:new({ network = limited })
+        assert.is_true(from:bind("from", 23001).ok)
+        local destination = assert(to:bind("to", 23002).value)
+        local isolated = side(from, destination)
+        assert.is_true(from:send("queued", destination).ok)
+        assert.same({ false, "queue_full" }, { isolated.connection:sendKeepAlive(0) })
+        assert.equals("queued", to:receive())
+        assert.is_true(isolated.connection:sendKeepAlive(0))
+        assert.is_truthy(to:receive())
+        assert.is_true(isolated.connection:update(2, 32))
+        disposeSide(isolated)
+        assert.is_true(from:close().ok)
+        assert.is_true(to:close().ok)
+        assert.is_true(limited:dispose().ok)
+    end)
+
     --- Registered endpoints route authenticated established data and progress delivery.
     --- @return nil
     it("routes reliable messages through bounded established endpoints", function()
