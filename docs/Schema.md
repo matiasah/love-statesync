@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message and component-attribute declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message, component-attribute and entity-composition declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -44,8 +44,8 @@ format is data, owned by the server.
 
 ### Implemented local message declarations
 
-`statesync.schema.Schema` currently supports independent local **message** and component
-attribute definitions, not the complete entity, operation, service or event declaration model. It has no facade,
+`statesync.schema.Schema` currently supports local **message**, component attribute and
+entity-composition definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,8 +70,8 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumComponents`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
-Defaults are 32 messages, 32 components, 16 fields or attributes per definition, 65,536 logical bytes, zero entity-pool
+`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
+Defaults are 32 messages, 32 components, 32 entity classes, 16 fields or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
 The registry reserves `1 + maximumMessages * (7 + 8 * maximumFields)` items and the
@@ -82,7 +82,7 @@ measurement; the frozen stream map makes its own additional budget admission.
 | --- | --- |
 | `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
 | `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
-| `freeze()` | Validate all message and component formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
+| `freeze()` | Validate all message, component and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
 | `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
 | `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
 | `message:getFormat()` | Borrow its immutable frozen positional `Format`; before freeze it returns `nil, "schema_not_frozen"`. Format diagnostic fields use ASCII `f1`, `f2`, and so on; semantic field names remain on the definition. Each binding must independently compile and own its codec. |
@@ -111,9 +111,33 @@ signatures to the schema's configured declaration bytes.
 | `component:getFormat()` | Borrow its positional `Format` after the entire schema freezes. It includes all local attributes, including server-only ones; it is not a client manifest. |
 
 These are local declarations only. Component operations, attribute defaults and other
-policies, entity composition, generated replication messages and manifest/binder
+policies, generated replication messages and manifest/binder
 integration remain unimplemented; unsupported options fail rather than being ignored.
 The schema owns and retires its components, and a failed reservation release is retryable.
+
+### Implemented local entity composition
+
+`schema:entityClass(name, base?)` interns a bounded schema-local entity definition.
+`entity:extend(name)` uses the same registry with the current entity as its base;
+repeating a name with a different base is rejected. Bases must already belong to the same
+schema. `maximumEntityClasses` ranges from 0 to 256.
+
+| Method | Implemented contract |
+| --- | --- |
+| `entity:with(component, ...)` | Append one or more distinct same-schema components atomically, in the supplied order. At most `min(maximumComponents, 64)` direct component references are retained. |
+| `entity:attribute(name, wireType, options?)` | Append a direct typed attribute with the same supported audience/send options as component attributes. |
+| `getEntityClass(name)` / `getEntityClassAt(index)` / `getEntityClassCount()` | Inspect declarations by name or local declaration order; positions are not wire IDs. |
+| `entity:getName()` / `getBase()` / `getAttributeCount()` / `getAttribute(index)` | Inspect the declaration and its directly declared attributes. |
+| `entity:getResolvedAttributeCount()` / `getResolvedAttribute(index)` / `getFormat()` | Inspect inherited, component and direct attributes and borrow their positional format after successful whole-schema freeze. |
+
+Freeze resolves base attributes first, followed by direct components in `with` order and
+direct attributes in declaration order. Duplicate names and more than `maximumFields`
+resolved attributes reject the whole freeze. Each entity reserves
+`2 + 14 * maximumFields + min(maximumComponents, 64)` items; every resolved format is
+also charged against the schema's declaration-byte capacity, including inherited fields.
+These are local declarations, not live entities, runtime method inheritance, operation
+bindings, generated replication messages or a manifest. Local formats include server-only
+attributes and must not be sent as a client-visible manifest.
 
 ### Implemented local message bindings
 

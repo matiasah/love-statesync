@@ -1,4 +1,4 @@
---- Owns bounded message and component declarations and freezes their formats atomically.
+--- Owns bounded message, component and entity declarations and freezes their formats atomically.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -9,13 +9,15 @@ local Format = require("statesync.codec.Format")
 local Identifier = require("statesync.schema.Identifier")
 local MessageType = require("statesync.schema.MessageType")
 local Component = require("statesync.schema.Component")
+local EntityClass = require("statesync.schema.EntityClass")
 local StreamMap = require("statesync.schema.StreamMap")
 
 --- @class SyncSchemaOptions
 --- @field budget SyncBudget Borrowed items-and-bytes accounting scope.
 --- @field maximumMessages integer? Maximum message definitions, 1 through 256; defaults to 32.
---- @field maximumFields integer? Maximum fields per message, 0 through 64; defaults to 16.
+--- @field maximumFields integer? Maximum fields or attributes per declaration, 0 through 64; defaults to 16.
 --- @field maximumComponents integer? Maximum component definitions, 0 through 256; defaults to 32.
+--- @field maximumEntityClasses integer? Maximum entity definitions, 0 through 256; defaults to 32.
 --- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
 --- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
 --- @field maxStreams integer? Total stream count including control; defaults to 4096.
@@ -27,15 +29,18 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _reservation SyncReservation? Owned fixed declaration and format admission.
 --- @field private _messages table<integer, SyncMessageType|false>? Insertion-order definition slots.
 --- @field private _components table<integer, SyncComponent>? Insertion-order component definitions.
+--- @field private _entities table<integer, SyncEntityClass>? Insertion-order entity definitions.
 --- @field private _maximumMessages integer Maximum number of message declarations.
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
+--- @field private _maximumEntityClasses integer Maximum number of entity declarations.
 --- @field private _maximumBytes integer Reserved logical declaration/format bytes.
 --- @field private _usedBytes integer Logical name and format bytes currently declared.
 --- @field private _poolSize integer Number of entity-pool stream slots.
 --- @field private _maxStreams integer Maximum streams including the control stream.
 --- @field private _count integer Number of committed message declarations.
 --- @field private _componentCount integer Number of retained component declarations.
+--- @field private _entityCount integer Number of retained entity declarations.
 --- @field private _bindingCount integer Number of live per-owner message bindings.
 --- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
 --- @field private _frozen boolean Whether all declarations have been frozen.
@@ -61,7 +66,7 @@ function Schema:_initialize(parent)
     self.logger = LoggerFactory.derive(parent, "Schema")
 end
 
---- Creates an independent message declaration registry with fixed lifetime capacity.
+--- Creates an independent declaration registry with fixed lifetime capacity.
 --- Failed constructor rollback throws the fenced owner for explicit cleanup retry.
 --- @param options SyncSchemaOptions Borrowed budget and optional limits.
 --- @return SyncSchema schema Open independent declaration registry.
@@ -70,7 +75,7 @@ function Schema:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_schema_options")
     for key in next, options do
         assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
-            or key == "maximumComponents" or key == "maximumBytes" or key == "poolSize"
+            or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumBytes" or key == "poolSize"
             or key == "maxStreams" or key == "logger",
             "invalid_schema_option")
     end
@@ -81,11 +86,13 @@ function Schema:new(options)
     local maximumMessages = options.maximumMessages
     local maximumFields = options.maximumFields
     local maximumComponents = options.maximumComponents
+    local maximumEntityClasses = options.maximumEntityClasses
     local maximumBytes = options.maximumBytes
     local poolSize, maxStreams = options.poolSize, options.maxStreams
     if maximumMessages == nil then maximumMessages = 32 end
     if maximumFields == nil then maximumFields = 16 end
     if maximumComponents == nil then maximumComponents = 32 end
+    if maximumEntityClasses == nil then maximumEntityClasses = 32 end
     if maximumBytes == nil then maximumBytes = 65536 end
     if poolSize == nil then poolSize = 0 end
     if maxStreams == nil then maxStreams = 4096 end
@@ -95,6 +102,8 @@ function Schema:new(options)
         "invalid_schema_field_capacity")
     assert(Schema._inRange(maximumComponents, 0, Limits.bootstrap():get("schemaMessages")),
         "invalid_schema_component_capacity")
+    assert(Schema._inRange(maximumEntityClasses, 0, Limits.bootstrap():get("schemaMessages")),
+        "invalid_schema_entity_capacity")
     assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
         "invalid_schema_byte_capacity")
     assert(Schema._inRange(maxStreams, 1, 16777216), "invalid_stream_capacity")
@@ -103,10 +112,12 @@ function Schema:new(options)
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _budget = budget, _messages = {}, _components = {}, _maximumMessages = maximumMessages,
+        _budget = budget, _messages = {}, _components = {}, _entities = {}, _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
+        _maximumEntityClasses = maximumEntityClasses,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
-        _count = 0, _componentCount = 0, _bindingCount = 0, _frozen = false, _closed = false, _busy = false,
+        _count = 0, _componentCount = 0, _entityCount = 0, _bindingCount = 0,
+        _frozen = false, _closed = false, _busy = false,
     }, Schema)
     local admitted = Budget.reserve(budget, {
         items = 1 + maximumMessages * (7 + 8 * maximumFields), bytes = maximumBytes,
@@ -249,15 +260,94 @@ function Schema:getComponentCount()
     return self._componentCount
 end
 
+--- Interns a bounded entity declaration with an optional earlier same-schema base.
+--- @param name string Nonempty bounded UTF-8 entity name.
+--- @param base SyncEntityClass? Earlier same-schema base; defaults to a root declaration.
+--- @return SyncEntityClass entityClass Shared schema-local declaration.
+function Schema:entityClass(name, base)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")), "invalid_schema_identifier")
+    assert(base == nil or (getmetatable(base) == EntityClass and base._schema == self),
+        "invalid_entity_base")
+    for index = 1, self._entityCount do
+        local entityClass = self._entities[index]
+        if entityClass._name == name then
+            assert(entityClass._base == base, "entity_base_mismatch")
+            return entityClass
+        end
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._entityCount < self._maximumEntityClasses, "schema_entity_capacity")
+    local addedBytes = #name + 1
+    assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local entityClass = EntityClass._create(self, name, self._entityCount + 1, base)
+    local admitted = Budget.reserve(self._budget, {
+        items = 2 + 14 * self._maximumFields + entityClass._componentLimit,
+    })
+    assert(admitted.ok, "entity_capacity_unavailable")
+    entityClass._reservation = admitted.value
+    self._entityCount = self._entityCount + 1
+    self._entities[self._entityCount] = entityClass
+    if not pcall(EntityClass._initialize, entityClass) then
+        if not pcall(EntityClass._retire, entityClass) then self._closed = true; error(self, 0) end
+        self._entities[self._entityCount] = nil
+        self._entityCount = self._entityCount - 1
+        error("entity_initialization_failed", 2)
+    end
+    self._usedBytes = self._usedBytes + addedBytes
+    return entityClass
+end
+
+--- Resolves an entity declaration by name without creating it.
+--- @param name any Candidate semantic name.
+--- @return SyncEntityClass? entityClass Existing declaration, absent on failure.
+--- @return string? reason Closed, invalid identifier or missing name.
+function Schema:getEntityClass(name)
+    if self._closed then return nil, "schema_closed" end
+    if not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._entityCount do
+        if self._entities[index]._name == name then return self._entities[index] end
+    end
+    return nil, "entity_class_not_found"
+end
+
+--- Reads an entity declaration in stable schema-local order.
+--- @param index any One-based declaration position.
+--- @return SyncEntityClass? entityClass Existing declaration, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Schema:getEntityClassAt(index)
+    if self._closed then return nil, "schema_closed" end
+    if not Schema._inRange(index, 1, self._entityCount) then return nil, "invalid_entity_class_index" end
+    return self._entities[index]
+end
+
+--- Reads the number of schema-local entity declarations.
+--- @return integer? count Number of entities, absent after retirement begins.
+--- @return string? reason schema_closed after retirement begins.
+function Schema:getEntityClassCount()
+    if self._closed then return nil, "schema_closed" end
+    return self._entityCount
+end
+
 --- Builds tentative formats and the canonical stream map without mutating declarations.
 --- @return SyncFormat[] formats Tentative immutable positional formats in declaration order.
 --- @return SyncStreamMap streams Owned canonical stream map.
 --- @return SyncFormat[] componentFormats Tentative component formats in declaration order.
+--- @return SyncEntityResolvedAttributes[] entityAttributes Tentative resolved entity attributes.
+--- @return integer entityBytes Aggregate entity format bytes.
 function Schema:_prepareFreeze()
     local formats, names, seen, usesEntity = {}, {}, {}, false
     local componentFormats = {}
+    local entityAttributes, entityBytes = {}, 0
     for index = 1, self._componentCount do
         componentFormats[index] = self._components[index]:_prepareFormat()
+    end
+    for index = 1, self._entityCount do
+        local resolved = self._entities[index]:_prepare(entityAttributes, self._maximumBytes - self._usedBytes - entityBytes)
+        entityAttributes[index], entityBytes = resolved, entityBytes + resolved.bytes
     end
     for index = 1, self._count do
         local definition = self._messages[index]
@@ -277,7 +367,7 @@ function Schema:_prepareFreeze()
         budget = self._budget, names = names, poolSize = self._poolSize,
         maxStreams = self._maxStreams, logger = self.logger,
     })
-    return formats, streams, componentFormats
+    return formats, streams, componentFormats, entityAttributes, entityBytes
 end
 
 --- Validates and freezes all message declarations atomically.
@@ -287,12 +377,14 @@ function Schema:freeze()
     assert(not self._busy, "schema_in_use")
     if self._frozen then return true end
     self._busy = true
-    local prepared, formats, streams, componentFormats = pcall(Schema._prepareFreeze, self)
+    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes = pcall(Schema._prepareFreeze, self)
     self._busy = false
     if not prepared then error(formats, 0) end
     self._streamMap = streams
     for index = 1, self._count do self._messages[index]._format = formats[index] end
     for index = 1, self._componentCount do self._components[index]._format = componentFormats[index] end
+    for index = 1, self._entityCount do self._entities[index]._resolved = entityAttributes[index] end
+    self._usedBytes = self._usedBytes + entityBytes
     self._frozen = true
     return true
 end
@@ -346,6 +438,10 @@ end
 --- @return nil
 function Schema:_retire()
     if self._streamMap then self._streamMap:dispose(); self._streamMap = nil end
+    if self._entities then
+        for index = 1, self._entityCount do self._entities[index]:_retire() end
+        self._entities = nil
+    end
     if self._components then
         for index = 1, self._componentCount do self._components[index]:_retire() end
         self._components = nil

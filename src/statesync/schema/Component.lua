@@ -43,6 +43,20 @@ end
 --- @param options table? Audience and send policies; defaults to all and onChange.
 --- @return SyncComponent component This declaration for chaining.
 function Component:attribute(name, wireType, options)
+    return Component._appendAttribute(self, name, wireType, options,
+        "duplicate_component_attribute", "component_attribute_capacity")
+end
+
+--- Appends a validated attribute to a schema-owned declaration.
+--- @param owner SyncComponent|SyncEntityClass Declaration receiving the attribute.
+--- @param name string Nonempty bounded UTF-8 attribute name.
+--- @param wireType SyncWireType Qualified immutable wire declaration.
+--- @param options table? Audience and send policies; defaults to all and onChange.
+--- @param duplicateReason string Stable duplicate-attribute error.
+--- @param capacityReason string Stable attribute-capacity error.
+--- @return SyncComponent|SyncEntityClass declaration This declaration for chaining.
+function Component._appendAttribute(owner, name, wireType, options, duplicateReason, capacityReason)
+    local self = owner
     local schema = self._schema
     assert(not schema._closed, "schema_closed")
     assert(not schema._busy, "schema_in_use")
@@ -60,8 +74,8 @@ function Component:attribute(name, wireType, options)
     assert(audience == "all" or audience == "owner" or audience == "others" or audience == "server",
         "invalid_attribute_audience")
     assert(send == "onChange" or send == "initial", "invalid_attribute_send")
-    for index = 1, self._count do assert(self._names[index] ~= name, "duplicate_component_attribute") end
-    assert(self._count < schema._maximumFields, "component_attribute_capacity")
+    for index = 1, self._count do assert(self._names[index] ~= name, duplicateReason) end
+    assert(self._count < schema._maximumFields, capacityReason)
     local index = self._count + 1
     local addedBytes = #name + #wireType:getSignature() + 2 + #("f" .. index)
     assert(addedBytes <= schema._maximumBytes - schema._usedBytes, "schema_declaration_bytes_full")

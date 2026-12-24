@@ -106,6 +106,7 @@ build = {
         ["statesync.schema.MessageType"] = "src/statesync/schema/MessageType.lua",
         ["statesync.schema.Schema"] = "src/statesync/schema/Schema.lua",
         ["statesync.schema.Component"] = "src/statesync/schema/Component.lua",
+        ["statesync.schema.EntityClass"] = "src/statesync/schema/EntityClass.lua",
         ["statesync.schema.MessageBinding"] = "src/statesync/schema/MessageBinding.lua",
         ["statesync.schema.TypeDecoder"] = "src/statesync/schema/TypeDecoder.lua",
         ["statesync.schema.MessageCatalogReader"] = "src/statesync/schema/MessageCatalogReader.lua",
