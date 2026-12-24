@@ -265,6 +265,8 @@ function OrderedWindow:fulfillFragment(id, block, receiver)
     if self._ids[slot] ~= id or self._blocks[slot] ~= block then return false, "ordered_fragment_not_claimed" end
     if not Class.isInstance(receiver, FragmentReceiver) or receiver._closed or receiver._failed
         or receiver._busy or receiver._staging or receiver._cleaning or receiver._taken or not receiver._complete
+        or not receiver._registry or receiver._parentBlock ~= block or receiver._parentId ~= id
+        or receiver._parentMode ~= "ordered"
         or receiver._totalBytes ~= self._sizes[slot] then return false, "invalid_ordered_fragment_receiver" end
     if self._payloads[slot] then
         if self._payloads[slot] == receiver then return true, "duplicate" end

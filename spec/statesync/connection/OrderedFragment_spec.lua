@@ -155,4 +155,20 @@ describe("ordered fragmented parent admission", function()
         assert.is_true(registry:complete(block))
         assert.is_true(lease:release().ok)
     end)
+
+    --- A completed block with the same length cannot impersonate another parent.
+    --- @return nil
+    it("rejects a completed receiver belonging to another fragment identity", function()
+        local other = assert(registry:open({ block = 8, parentType = 16, mode = "ordered", stream = 0,
+            id = 1, totalBytes = 4, fragmentBytes = 2, fragmentCount = 2, now = 0, deadline = 10 }))
+        assert.is_true(admission:begin(0))
+        assert.is_true(admission:stageFragmentParent(window, 0, 9, 4))
+        assert.is_true(admission:commit())
+        assert.is_true(other:beginPacket())
+        assert.is_true(other:stage(0, "ab"))
+        assert.is_true(other:stage(1, "cd"))
+        assert.is_true(other:prepareCompletion())
+        assert.is_true(other:commitPacket())
+        assert.same({ false, "invalid_ordered_fragment_receiver" }, { window:fulfillFragment(0, 9, other) })
+    end)
 end)

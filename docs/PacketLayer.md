@@ -1344,7 +1344,7 @@ its sender, and supply complete immutable payload strings before admitting frame
 | `beginPacket()` | Open one packet transaction; no consumer can pop during staging. |
 | `stage(id, payload)` | Retain a frame, or report a duplicate; IDs outside the fixed horizon, conflicting retained duplicates, invalid input and insufficient capacity reject the transaction until it is aborted. |
 | `stageFragment(id, block, totalBytes)` | Claim the same ordered ID for a fragmented parent and its logical capacity without reserving payload memory; conflicting unfragmented or block identities reject the transaction. |
-| `fulfillFragment(id, block, receiver)` | Attach a committed, validated, completed receiver to its existing claim; the receiver is exclusively borrowed until delivery or failure. |
+| `fulfillFragment(id, block, receiver)` | Attach a committed, validated, registry-owned completed receiver with the matching block, ordered mode and parent ID; the receiver is exclusively borrowed until delivery or failure. |
 | `commitPacket()` | Publish the complete staged set only after every packet frame has been validated and admitted. |
 | `abortPacket()` | Roll back a rejected packet. Failed reservation release fences staging and must be retried before use. |
 | `pop()` | Transfer the next in-order ID, payload and payload reservation to an already-admitted consumer. For a fragmented parent, the fifth result is its block ID; retire that block after transfer. A missing or incomplete parent does not advance the stream. |
@@ -1379,7 +1379,7 @@ reserves one additional item and its actual byte length, up to 262,144 aggregate
 | --- | --- |
 | `beginPacket()` / `stage(id, payload)` | Open a transaction and retain a complete immutable frame, or recognize an already accepted ID. A bad frame, conflicting staged duplicate or exhausted horizon, delivery queue, bytes or budget rejects the transaction until aborted. |
 | `stageFragment(id, block, totalBytes)` | Claim an incomplete parent ID, its logical capacity and a future delivery slot without charging unreceived payload bytes. |
-| `fulfillFragment(id, block, receiver)` | Queue a validated completed receiver in its reserved delivery slot. It remains registry-owned and exclusively borrowed until transfer or failure. |
+| `fulfillFragment(id, block, receiver)` | Queue a validated registry-owned completed receiver with the matching block, reliable mode and parent ID in its reserved delivery slot. It remains exclusively borrowed until transfer or failure. |
 | `commitPacket()` | Publish the whole staged set and advance the deduplication floor across contiguous accepted IDs. Acceptance does not wait for missing IDs; delivery follows packet/frame admission order rather than ID order. |
 | `abortPacket()` | Roll back staged payloads without changing accepted IDs. Failed releases retain ownership and fence the transaction for retry. |
 | `pop()` | Transfer a queued ID, payload and reservation to an already-admitted consumer. A reassembled parent returns its block ID as the fifth result; retire that block after transfer. |

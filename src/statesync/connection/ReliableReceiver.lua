@@ -347,6 +347,8 @@ function ReliableReceiver:fulfillFragment(id, block, receiver)
     end
     if not Class.isInstance(receiver, FragmentReceiver) or receiver._closed or receiver._failed
         or receiver._busy or receiver._staging or receiver._cleaning or receiver._taken or not receiver._complete
+        or not receiver._registry or receiver._parentBlock ~= block or receiver._parentId ~= id
+        or receiver._parentMode ~= "reliable"
         or receiver._totalBytes ~= self._fragmentSizes[slot] then return false, "invalid_reliable_fragment_receiver" end
     for index = 1, self._capacity do
         if self._queuePayloads[index] == receiver then return false, "reliable_fragment_receiver_in_use" end

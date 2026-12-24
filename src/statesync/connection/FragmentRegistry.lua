@@ -201,6 +201,8 @@ function FragmentRegistry:open(description)
         description.mode, description.stream, description.id
     free.totalBytes, free.fragmentBytes, free.fragmentCount = description.totalBytes, description.fragmentBytes,
         description.fragmentCount
+    receiver._registry, receiver._parentBlock, receiver._parentId, receiver._parentMode =
+        self, description.block, description.id, description.mode
     free.receiver, free.done = receiver, false
     self._count, self._time, self._busy = self._count + 1, description.now, false
     return receiver, "new"

@@ -21,6 +21,10 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _reservation SyncReservation? Owned fixed metadata reservation.
 --- @field private _outputReservation SyncReservation? Owned complete-output reservation until transfer.
 --- @field private _totalBytes integer Exact parent byte length.
+--- @field private _registry SyncFragmentRegistry? Registry that owns this receiver.
+--- @field private _parentBlock integer? Registry-assigned fragment block ID.
+--- @field private _parentId integer? Registry-assigned parent message ID.
+--- @field private _parentMode "reliable"|"ordered"|nil Registry-assigned parent delivery mode.
 --- @field private _fragmentBytes integer Maximum bytes per fixed-offset fragment.
 --- @field private _count integer Exact expected fragment count.
 --- @field private _deadline number Absolute incomplete-block deadline.
@@ -382,6 +386,7 @@ function FragmentReceiver:_retire()
         assert(self._reservation:release().ok, "fragment_receiver_reservation_release_failed")
         self._reservation = nil
     end
+    self._registry, self._parentBlock, self._parentId, self._parentMode = nil, nil, nil, nil
 end
 
 return FragmentReceiver

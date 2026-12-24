@@ -190,4 +190,20 @@ describe("reliable fragmented parent admission", function()
         assert.is_true(legacy:dispose())
         assert.is_true(small:dispose().ok)
     end)
+
+    --- A completed receiver must carry the identity assigned to the claimed parent.
+    --- @return nil
+    it("rejects a completed receiver belonging to another fragment identity", function()
+        local other = assert(registry:open({ block = 8, parentType = 16, mode = "reliable",
+            id = 1, totalBytes = 4, fragmentBytes = 2, fragmentCount = 2, now = 0, deadline = 10 }))
+        assert.is_true(admission:begin(0))
+        assert.is_true(admission:stageFragmentParent(receiver, 0, 9, 4))
+        assert.is_true(admission:commit())
+        assert.is_true(other:beginPacket())
+        assert.is_true(other:stage(0, "ab"))
+        assert.is_true(other:stage(1, "cd"))
+        assert.is_true(other:prepareCompletion())
+        assert.is_true(other:commitPacket())
+        assert.same({ false, "invalid_reliable_fragment_receiver" }, { receiver:fulfillFragment(0, 9, other) })
+    end)
 end)
