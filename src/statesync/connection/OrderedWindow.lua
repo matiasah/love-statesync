@@ -55,8 +55,10 @@ function OrderedWindow:_initialize(parent)
     for index = 1, self._capacity do
         self._ids[index], self._payloads[index], self._leases[index] = -1, false, false
         self._pendingIds[index], self._pendingPayloads[index], self._pendingLeases[index] = -1, false, false
-        self._blocks[index], self._sizes[index] = false, 0
-        self._pendingBlocks[index], self._pendingSizes[index] = false, 0
+        if self._blocks then
+            self._blocks[index], self._sizes[index] = false, 0
+            self._pendingBlocks[index], self._pendingSizes[index] = false, 0
+        end
         self._pendingSlots[index] = 0
     end
     self.logger = LoggerFactory.derive(parent, "OrderedWindow")
@@ -99,12 +101,14 @@ function OrderedWindow:new(options)
         _budget = options.budget, _capacity = capacity, _maximumBytes = bytes, _maximumSequence = maximum,
         _maximumFragmentParentBytes = fragmentMaximum,
         _ids = {}, _payloads = {}, _leases = {}, _pendingIds = {}, _pendingPayloads = {},
-        _pendingLeases = {}, _blocks = {}, _sizes = {}, _pendingBlocks = {}, _pendingSizes = {},
+        _pendingLeases = {}, _blocks = fragmentMaximum > 0 and {} or nil,
+        _sizes = fragmentMaximum > 0 and {} or nil, _pendingBlocks = fragmentMaximum > 0 and {} or nil,
+        _pendingSizes = fragmentMaximum > 0 and {} or nil,
         _pendingSlots = {}, _pendingCount = 0, _count = 0, _bytes = 0, _fragmentBytes = 0,
         _next = 0, _staging = false, _rejected = false, _aborting = false,
         _failed = false, _closed = false, _busy = false,
     }, OrderedWindow)
-    local admitted = Budget.reserve(options.budget, { items = capacity * 11 + 1 })
+    local admitted = Budget.reserve(options.budget, { items = capacity * (fragmentMaximum > 0 and 11 or 7) + 1 })
     assert(admitted.ok, "ordered_window_capacity_unavailable")
     owner._reservation = admitted.value
     local initialized = pcall(OrderedWindow._initialize, owner, parent)
@@ -252,6 +256,7 @@ end
 function OrderedWindow:fulfillFragment(id, block, receiver)
     if self._closed or self._failed then return false, "ordered_window_closed" end
     if self._busy or self._staging then return false, "ordered_window_in_use" end
+    if not self._blocks then return false, "ordered_fragmentation_disabled" end
     if not FragmentReceiver._integer(id, 0, self._maximumSequence)
         or not FragmentReceiver._integer(block, 0, Limits.bootstrap():get("sequenceValue")) then
         return false, "invalid_ordered_fragment"
@@ -284,9 +289,11 @@ function OrderedWindow:commitPacket()
         local slot = self._pendingSlots[index]
         self._ids[slot], self._payloads[slot], self._leases[slot] =
             self._pendingIds[slot], self._pendingPayloads[slot], self._pendingLeases[slot]
-        self._blocks[slot], self._sizes[slot] = self._pendingBlocks[slot], self._pendingSizes[slot]
+        if self._blocks then
+            self._blocks[slot], self._sizes[slot] = self._pendingBlocks[slot], self._pendingSizes[slot]
+            self._pendingBlocks[slot], self._pendingSizes[slot] = false, 0
+        end
         self._pendingIds[slot], self._pendingPayloads[slot], self._pendingLeases[slot] = -1, false, false
-        self._pendingBlocks[slot], self._pendingSizes[slot] = false, 0
         self._pendingSlots[index] = 0
     end
     self._count = self._count + self._pendingCount
@@ -310,7 +317,7 @@ function OrderedWindow:_rollback()
             self._fragmentBytes = self._fragmentBytes - self._pendingSizes[slot]
         end
         self._pendingIds[slot], self._pendingPayloads[slot], self._pendingLeases[slot] = -1, false, false
-        self._pendingBlocks[slot], self._pendingSizes[slot] = false, 0
+        if self._pendingBlocks then self._pendingBlocks[slot], self._pendingSizes[slot] = false, 0 end
         self._pendingSlots[index], self._pendingCount = 0, index - 1
     end
     self._aborting, self._staging, self._rejected = false, false, false
@@ -343,7 +350,7 @@ function OrderedWindow:pop()
     if self._next > self._maximumSequence then return nil, nil, nil, "ordered_sequence_exhausted" end
     local slot = self._next % self._capacity + 1
     if self._ids[slot] ~= self._next then return nil, nil, nil, "ordered_message_pending" end
-    local block = self._blocks[slot]
+    local block = self._blocks and self._blocks[slot] or false
     if block ~= false then
         local receiver = self._payloads[slot]
         if not receiver then return nil, nil, nil, "ordered_message_pending" end
@@ -355,7 +362,7 @@ function OrderedWindow:pop()
         local id = self._next
         self._fragmentBytes = self._fragmentBytes - self._sizes[slot]
         self._ids[slot], self._payloads[slot], self._leases[slot] = -1, false, false
-        self._blocks[slot], self._sizes[slot] = false, 0
+        if self._blocks then self._blocks[slot], self._sizes[slot] = false, 0 end
         self._next, self._count = id + 1, self._count - 1
         return id, payload, lease, nil, block
     end
@@ -388,7 +395,7 @@ function OrderedWindow:fail()
             end
             self._count = self._count - 1
             self._ids[slot], self._payloads[slot], self._leases[slot] = -1, false, false
-            self._blocks[slot], self._sizes[slot] = false, 0
+            if self._blocks then self._blocks[slot], self._sizes[slot] = false, 0 end
         end
     end
     self._busy = false

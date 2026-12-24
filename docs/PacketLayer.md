@@ -1332,7 +1332,8 @@ owns a bounded window beginning at message ID zero. The fragment limit is option
 defaults to zero (disabled); otherwise it cannot exceed `maximumBytes` and also bounds
 unfragmented message sizes so an earlier unfragmented message cannot be blocked by later
 traffic. It reserves
-`11 * count + 1` metadata `items` for at most 256 slots and
+`7 * count + 1` metadata `items` for at most 256 slots, or `11 * count + 1` with
+fragmentation enabled, and
 borrows an `items`/`bytes` budget. Each staged payload reserves one additional item and
 its actual byte length; aggregate retained bytes are limited by `maximumBytes`, at most
 262,144. The caller must bound and validate the complete packet, authenticate and authorize

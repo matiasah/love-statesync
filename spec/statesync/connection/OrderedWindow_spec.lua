@@ -169,6 +169,21 @@ describe("OrderedWindow", function()
         end, "invalid_ordered_window_budget")
     end)
 
+    --- Fragment metadata is not charged to legacy unfragmented windows.
+    --- @return nil
+    it("preserves the original budget when fragmentation is disabled", function()
+        local small = Budget:new({ limits = Limits:new({ items = 9, bytes = 1 }) })
+        local legacy = OrderedWindow:new({ budget = small, capacity = 1, maximumBytes = 1, maximumSequence = 1 })
+        assert.equals(8, small:getUsage("items"))
+        assert.is_true(legacy:beginPacket())
+        assert.is_true(legacy:stage(0, "x"))
+        assert.is_true(legacy:commitPacket())
+        local _, _, lease = legacy:pop()
+        assert.is_true(lease:release().ok)
+        assert.is_true(legacy:dispose())
+        assert.is_true(small:dispose().ok)
+    end)
+
     --- Terminal failure discards retained messages only after the owner has failed the connection.
     --- @return nil
     it("fences terminal failure and retries cleanup of gapped messages", function()
