@@ -15,6 +15,7 @@ local Schema = require("statesync.schema.Schema")
 --- @field maximumTypeId integer Greatest selected message-type ID, including reserved IDs.
 --- @field maximumUnreliableBytes integer Maximum permitted unreliable/sequenced body bytes.
 --- @field maximumReliableBytes integer Maximum permitted reliable/ordered body bytes.
+--- @field includeServiceEvents boolean? Include service operations and typed events; defaults to false.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncMessageBindingEntry
@@ -23,6 +24,8 @@ local Schema = require("statesync.schema.Schema")
 --- @field stream string? Named stream or entity-pool selector.
 --- @field streamId integer? Canonical ID for a named stream, absent for entity selector.
 --- @field codec SyncCompiledCodec Owned per-binding compiled format.
+--- @field origin "message"|"service_operation"|"event" Declaration kind.
+--- @field owner string? Service name for a generated service operation.
 
 --- @class SyncMessageBinding
 --- @field protected logger SyncLogger? Owned diagnostic handle until cleanup.
@@ -33,7 +36,8 @@ local Schema = require("statesync.schema.Schema")
 --- @field private _compiler SyncFormatCompiler? Owned incremental format compiler.
 --- @field private _pendingCodec SyncCompiledCodec? Compiled codec awaiting publication or cleanup.
 --- @field private _entries table<integer, SyncMessageBindingEntry|false>? Preallocated binding slots.
---- @field private _count integer Frozen schema message count.
+--- @field private _count integer Number of messages included in this binding.
+--- @field private _includeServiceEvents boolean Whether service operations and events are included.
 --- @field private _compiled integer Number of staged compiled entries.
 --- @field private _maximumUnreliableBytes integer Selected unreliable body limit.
 --- @field private _maximumReliableBytes integer Selected reliable body limit.
@@ -69,7 +73,8 @@ function MessageBinding:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_message_binding_options")
     for key in next, options do
         assert(key == "schema" or key == "budget" or key == "maximumTypeId"
-            or key == "maximumUnreliableBytes" or key == "maximumReliableBytes" or key == "logger",
+            or key == "maximumUnreliableBytes" or key == "maximumReliableBytes"
+            or key == "includeServiceEvents" or key == "logger",
             "invalid_message_binding_option")
     end
     local schema, budget = options.schema, options.budget
@@ -82,17 +87,25 @@ function MessageBinding:new(options)
         "invalid_unreliable_body_maximum")
     assert(Schema._inRange(options.maximumReliableBytes, 0, Limits.bootstrap():get("codecBufferBytes")),
         "invalid_reliable_body_maximum")
+    assert(options.includeServiceEvents == nil or type(options.includeServiceEvents) == "boolean",
+        "invalid_generated_message_option")
     local count = schema._count
+    if options.includeServiceEvents then
+        count = count + schema._eventCount
+        for index = 1, schema._serviceCount do count = count + schema._services[index]._operationCount end
+        assert(count <= Limits.bootstrap():get("schemaMessages"), "generated_message_capacity_exceeded")
+    end
     assert(count <= options.maximumTypeId - 15, "message_type_capacity_exceeded")
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
         _schema = schema, _schemaRetained = false, _budget = budget, _entries = {}, _count = count,
-        _compiled = 0, _maximumUnreliableBytes = options.maximumUnreliableBytes,
+        _compiled = 0, _includeServiceEvents = options.includeServiceEvents == true,
+        _maximumUnreliableBytes = options.maximumUnreliableBytes,
         _maximumReliableBytes = options.maximumReliableBytes, _ready = false, _closed = false, _busy = false,
     }, MessageBinding)
-    local admitted = Budget.reserve(budget, { items = 1 + 5 * count })
+    local admitted = Budget.reserve(budget, { items = 1 + 7 * count })
     assert(admitted.ok, "message_binding_capacity_unavailable")
     owner._reservation = admitted.value
     local initialized = pcall(MessageBinding._initialize, owner, parent)
@@ -101,6 +114,37 @@ function MessageBinding:new(options)
         error("message_binding_initialization_failed", 2)
     end
     return owner
+end
+
+--- Resolves one frozen explicit or generated declaration in stable binding order.
+--- @param index integer One-based message position.
+--- @return string origin Declaration kind.
+--- @return SyncMessageType|SyncOperation|SyncEventType definition Frozen declaration.
+--- @return string? owner Semantic service name for a service operation.
+--- @return SyncDeliveryMode mode Frozen delivery mode.
+--- @return string? stream Named selector, entity selector or nil.
+--- @return SyncFormat format Borrowed positional payload format.
+function MessageBinding:_definitionAt(index)
+    if index <= self._schema._count then
+        local definition = assert(self._schema:getMessageAt(index))
+        local mode, stream = definition:getDelivery()
+        return "message", definition, nil, mode, stream, assert(definition:getFormat())
+    end
+    assert(self._includeServiceEvents, "generated_message_index_invariant")
+    index = index - self._schema._count
+    for serviceIndex = 1, self._schema._serviceCount do
+        local service = self._schema._services[serviceIndex]
+        if index <= service._operationCount then
+            local operation = service._operations[index]
+            local _, _, _, mode, stream = operation:getPolicy()
+            return "service_operation", operation, service:getName(), mode, stream,
+                assert(operation:getFormat())
+        end
+        index = index - service._operationCount
+    end
+    local event = assert(self._schema._events[index], "generated_message_index_invariant")
+    local _, mode, stream = event:getPolicy()
+    return "event", event, nil, mode, stream, assert(event:getFormat())
 end
 
 --- Compiles at most the requested number of definitions without publishing partial bindings.
@@ -135,9 +179,7 @@ function MessageBinding:_compile(maximumWork)
     local processed = 0
     while self._compiled < self._count and processed < maximumWork do
         local index = self._compiled + 1
-        local definition = assert(self._schema:getMessageAt(index))
-        local mode, stream = definition:getDelivery()
-        local format = assert(definition:getFormat())
+        local origin, definition, owner, mode, stream, format = self:_definitionAt(index)
         local _, maximum = format:getSizeBounds()
         local maximumBody = (mode == "unreliable" or mode == "sequenced")
             and self._maximumUnreliableBytes or self._maximumReliableBytes
@@ -148,7 +190,8 @@ function MessageBinding:_compile(maximumWork)
         if not result.ok then return processed, result.error end
         self._pendingCodec = result.value
         self._entries[index] = {
-            name = definition:getName(), mode = mode, stream = stream, streamId = streamId,
+            name = definition:getName(), owner = owner, origin = origin, mode = mode,
+            stream = stream, streamId = streamId,
             codec = self._pendingCodec,
         }
         self._pendingCodec = nil
@@ -169,9 +212,61 @@ function MessageBinding:getId(name)
         return nil, "invalid_schema_identifier"
     end
     for index = 1, self._count do
-        if self._entries[index].name == name then return 15 + index end
+        if self._entries[index].origin == "message" and self._entries[index].name == name then return 15 + index end
     end
     return nil, "message_not_found"
+end
+
+--- Resolves one generated service operation by its exact owner and operation names.
+--- @param service any Candidate service name.
+--- @param name any Candidate operation name.
+--- @return integer? id Message-type ID, absent on failure.
+--- @return string? reason Pending, failed, closed, invalid name or unknown operation.
+function MessageBinding:getServiceOperationId(service, name)
+    if self._closed then return nil, "message_binding_closed" end
+    if self._failure then return nil, self._failure end
+    if not self._ready then return nil, "message_binding_pending" end
+    if not Identifier.valid(service, Limits.bootstrap():get("schemaIdentifierBytes"))
+        or not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._count do
+        local entry = self._entries[index]
+        if entry.origin == "service_operation" and entry.owner == service and entry.name == name then
+            return 15 + index
+        end
+    end
+    return nil, "service_operation_not_found"
+end
+
+--- Resolves one generated typed event by its exact semantic name.
+--- @param name any Candidate event name.
+--- @return integer? id Message-type ID, absent on failure.
+--- @return string? reason Pending, failed, closed, invalid name or unknown event.
+function MessageBinding:getEventId(name)
+    if self._closed then return nil, "message_binding_closed" end
+    if self._failure then return nil, self._failure end
+    if not self._ready then return nil, "message_binding_pending" end
+    if not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._count do
+        local entry = self._entries[index]
+        if entry.origin == "event" and entry.name == name then return 15 + index end
+    end
+    return nil, "event_message_not_found"
+end
+
+--- Reads the declaration origin for a completely bound message ID.
+--- @param id any Selected wire message ID.
+--- @return string? origin Declaration kind, absent on failure.
+--- @return string? owner Service name, or a stable failure reason.
+--- @return string? name Semantic message, operation or event name.
+function MessageBinding:getOrigin(id)
+    local codec, reason = self:get(id)
+    if not codec then return nil, reason end
+    local entry = self._entries[id - 15]
+    return entry.origin, entry.owner, entry.name
 end
 
 --- Borrows a ready per-binding codec and its immutable routing declaration by wire ID.

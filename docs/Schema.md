@@ -193,7 +193,8 @@ Freeze validates every declared operation, includes its named streams in the can
 stream map, requires an entity-pool slot for the default entity stream, and rejects
 duplicate resolved operations, attribute/operation collisions and the reserved entity
 members `id`, `class`, `world`, `owner`, and `transform`. This captures declarations
-only: it does not generate messages, check handlers, enforce access/rates, dispatch
+only: the optional local binding below compiles service-operation payload messages, but
+entity operations are not generated. It does not check handlers, enforce access/rates, dispatch
 calls, serialize operations into a manifest, or implement other operation options.
 Passing `nil` to `from`, `audience`, `rateLimit`, or `stream` clears that selection or
 restores its documented default, allowing a failed freeze to be corrected.
@@ -226,7 +227,7 @@ type signatures, explicit streams and encoded defaults to declaration bytes.
 Freeze requires a publisher and rejects explicit streams for unstreamed delivery. An
 event named `entity` must select another stream explicitly for streamed delivery; the
 entity-pool selector is not an event stream. Matching named streams intentionally share
-ordering. These declarations do not generate messages or implement EventHub, immutable
+ordering. The optional local binding below compiles event payload messages; this does not implement EventHub, immutable
 occurrences, reserved occurrence-member validation, association, durable retention,
 authorization, handler dispatch or manifest binding.
 
@@ -236,7 +237,7 @@ authorization, handler dispatch or manifest binding.
 maximumTypeId = maximumId, maximumUnreliableBytes = datagramBodyLimit,
 maximumReliableBytes = blockBodyLimit })` creates one **pending** local binding.
 It retains the frozen schema and owns a compiler and independent codecs. The supplied
-type maximum must cover reserved IDs 0–15 plus all declarations. Body limits are
+type maximum must cover reserved IDs 0–15 plus all included messages. Body limits are
 selected profile limits; the caller must account for the actual headers, protection
 overhead, datagram and fragmentation constraints before providing them.
 
@@ -254,6 +255,21 @@ slot for `"entity"`; unstreamed messages return `message_unstreamed`. Retire the
 with `dispose()` before disposing its schema, and do not retain its borrowed codecs
 after disposal. A failed cleanup fences the binding while retaining owned resources for
 an explicit retry.
+
+Set `includeServiceEvents = true` to additionally compile one message payload per direct
+service operation and typed event. IDs remain dense: explicit messages first, followed by
+services in declaration order and their operations in declaration order, then events in
+declaration order. The combined count is limited to 256 and the supplied `maximumTypeId`.
+`getServiceOperationId(serviceName, operationName)` and `getEventId(eventName)` resolve
+these separate namespaces. `getOrigin(id)` returns the origin (`message`,
+`service_operation`, or `event`), optional service name and semantic name. `get(id)`
+returns the operation or event name, which can coincide with another origin's name.
+
+These are positional parameter or payload codecs only. Their IDs and metadata are not
+included in the standalone message catalog; do not pair this opt-in binding with a
+message-only remote catalog binding. This option does not generate entity operations,
+replication or session-state messages and does not provide authorization, dispatch,
+events, a complete manifest or remote compatibility. The default remains message-only.
 
 This is a binding from the **same local frozen declarations**, not a manifest-based
 client binder or a negotiated connection. Matching local IDs alone do not prove schema,

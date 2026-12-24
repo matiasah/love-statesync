@@ -10,7 +10,7 @@
 > bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
 > bounded routing of pre-established connections,
 > bounded fragment reassembly and sequenced filtering,
-> local message declarations and bindings, named types, component attributes with defaults, entity composition and client-visible projections, services, operations and events,
+> local message declarations and bindings, opt-in service-operation and event payload bindings, named types, component attributes with defaults, entity composition and client-visible projections, services, operations and events,
 > bounded type-descriptor reconstruction, standalone message-catalog transfer,
 > provider-backed hash verification and remote binding
 > and canonical named-stream mapping primitives exist.

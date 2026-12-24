@@ -152,7 +152,7 @@ bounded four-mode unfragmented established delivery with host-authenticator send
 bounded routing of pre-established connections,
 bounded fragment reassembly and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible entity projections, freeze,
-per-owner message bindings, bounded type-descriptor reconstruction
+per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
 and canonical named-stream mapping including standalone catalog transfer,
 disabled and bounded local duration tracing, bounded local metrics and history, and structured logging

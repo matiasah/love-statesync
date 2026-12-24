@@ -3,7 +3,8 @@
 > **Status: local lifecycle core and local typed-event declarations implemented.**
 > `core.EventListener` and `core.EventEmitter` provide the explicitly described local API
 > below; [Schema](Schema.md#implemented-local-typed-event-declarations) documents typed
-> declarations. EventHub, schema-bound occurrences and network/durable delivery remain plans.
+> declarations and opt-in local payload binding. EventHub, schema-bound occurrences and
+> network/durable delivery remain plans.
 > Event names in examples are game/demo definitions, not bundled types.
 
 An event announces that something happened. Unlike an entity it has no live net id, owner,

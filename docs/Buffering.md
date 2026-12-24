@@ -39,9 +39,10 @@ consume the schema's configured declaration-byte capacity.
 Each explicitly declared schema stream separately reserves two items and charges its
 name plus one byte against declaration capacity. The frozen stream map has separate
 name and byte admission.
-Local message binding pre-admits one item plus five per declared message, then owns
+Local message binding pre-admits one item plus seven per included message, then owns
 separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
-definitions; incomplete or failed bindings do not publish their staged plans.
+definitions; incomplete or failed bindings do not publish their staged plans. Opt-in
+service-operation and event payloads count towards the same bound and ID limit.
 The [reliable sender retention](PacketLayer.md#implemented-reliable-sender-retention)
 reserves fixed window metadata and actual admitted payload bytes; acknowledgements retire
 individual messages but cannot advance past a missing earlier ID.

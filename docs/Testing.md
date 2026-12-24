@@ -154,6 +154,9 @@ named-type registry manifest encoding.
 `spec/statesync/schema/MessageBinding_spec.lua` checks bounded incremental binding,
 declaration-order IDs, independent codecs, profile refusal, atomic publication and
 cleanup retry. It does not test binding from remote manifests.
+`spec/statesync/schema/GeneratedMessageBinding_spec.lua` checks opt-in service-operation
+and event payload IDs, independent codecs, name collisions, body/profile refusal and the
+aggregate message ceiling. It does not test remote generated bindings or handler dispatch.
 `spec/statesync/schema/TypeDecoder_spec.lua` checks canonical reconstruction of all
 built-in descriptor kinds, independently bound schema interoperability, all truncated
 prefixes of a nested type, primitive-byte mutations, depth/node/capacity refusal and
