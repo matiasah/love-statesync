@@ -111,6 +111,11 @@ exact-byte test verifier to check route and peer gates, whole-datagram verificat
 malformed headers and bodies, impossible ACKs, backpressure, rollback retry, provider and
 cleanup failures, and memory-transport delivery. It does not qualify a production provider,
 implement a handshake, or exercise an endpoint or encrypted payloads.
+`spec/statesync/connection/ConnectionSender_spec.lua` uses deliberately non-cryptographic
+test signers and verifiers to exercise sender-to-receiver memory-transport delivery and
+IPv4 loopback submission, peer acknowledgements and references, queue backpressure,
+uncertain submission, signing failure and retryable transaction cleanup. It does not implement retransmission scheduling,
+fragment integration, negotiation or a complete endpoint.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
 cleanup retry. It does not test a schema compiler or manifest.

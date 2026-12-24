@@ -5,7 +5,7 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and a host-verifier unfragmented receive path implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and host-authenticator packet send/receive paths implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
 > datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
 > delivery do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
@@ -1480,6 +1480,48 @@ cleanup; already-published frames cannot be rolled back. `dispose()` releases on
 receiver's resources and verifier borrow; borrowed owners stay open and cleanup can be
 retried. It does not read a transport, negotiate profiles, establish keys, handle
 fragments, implement encryption or supply an endpoint.
+
+#### Implemented established-packet sender
+
+`statesync.connection.ConnectionSender` builds and submits a single already-encoded
+packet body on a borrowed bound transport, after the caller has selected a protected
+plaintext profile. Supply an items/bytes `budget`, `signer`, `transport`, destination
+`peer`, binary `token`, `writer`, connected `header`, receive `acknowledgements`,
+sent-packet `tracker`, packet `references`, `congestion`, selected `dataKind`,
+`maximumDatagramBytes` (at most 1200), and optional `logger`. The writer and signer
+are exclusively borrowed; access to all other owners must be serialized. The tracker
+and references must be new and empty, the header and ACK window must agree, packet
+limits must fit, and the complete datagram limit must fit writer, transport and
+congestion burst capacity. The sender reserves one item plus `2 * maximumDatagramBytes
++ #token` scratch bytes; the writer and other owners account separately.
+
+The host implements `statesync.connection.PacketSigner` as a class-owned role with
+`getTagBytes()` and `sign(datagramWithoutTag)`. It must authenticate the complete
+envelope, token, connected header and payload without retaining the input or blocking,
+returning a fixed-size binary tag or `nil` for provider failure. The selected signer
+and verifier must agree on keys, epoch, tag and authentication rules. Packet sequences
+are consumed before signing and never reused after a failed attempt. The host supplies
+a qualified provider and key establishment; the library provides neither cryptography
+nor encryption.
+
+`send(body, references, now)` takes the complete encoded message-body bytes and a dense
+array of `{ owner = idSpace, message = id, fragment = index? }` references. It reserves
+the packet tracker and each reference before building and signing, then reserves complete
+congestion credit before submitting. `true, sequence` means local transport accepted the
+datagram, not remote delivery. For a definite `would_block` or `queue_full` refusal,
+it cancels the reservations, refunds credit and returns `false, reason`; the packet
+sequence is still retired. Other transport failures are conservatively treated as
+submission-uncertain: the sender commits tracking and credit, fences itself, and returns
+`false, "connection_send_uncertain", sequence`. The owner must fail the connection and
+resolve all retained work as unknown rather than assuming the datagram was not delivered.
+Signer failure also fences the sender. If transaction cleanup fails, call `recover()`
+until it succeeds before `dispose()`; a fenced sender cannot resume sending.
+
+The caller must validate and frame message bodies, ensure references describe exactly the
+carried reliable messages, prepare and commit/cancel their own reliable send attempts,
+process packet outcomes and references, refill congestion credit, and drive any retries.
+This sender does not perform those jobs, negotiate, handle fragmented parent lifecycles,
+establish keys, encrypt, or provide an endpoint.
 
 #### Implemented unreliable-sequenced filtering
 
