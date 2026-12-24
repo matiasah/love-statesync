@@ -1308,6 +1308,7 @@ payload bytes per message. It borrows the budget and owns a diagnostic handle.
 | `commit(id)` / `cancel(id)` | Commit only after the entire datagram is accepted, or cancel a failed local submission without consuming a retry. The caller must resolve this pending attempt promptly without yielding; acknowledgement and timeout processing are fenced while it is pending. |
 | `acknowledge(id)` | After authenticating an ACK and resolving an accepted carrying packet, retire its sent message. Duplicate acknowledgements are harmless; an unsent message cannot be acknowledged. Failed payload release retains ownership for retry. |
 | `completeBlock(id)` | Retire an owned parent only after all distinct fragments have been acknowledged. A failed block cleanup fences further sender work until this method is retried or terminal cleanup is driven. |
+| `acknowledgeFragment(id, fragment)` | Apply a verified carrying-packet ACK to the selected fragment. After the last fragment, retire the parent; failed retirement remains retryable through the same call. |
 | `checkTimeout(now)` | Scan at most `capacity` slots using a finite nondecreasing clock, including each owned block's bounded fragment check. An absolute deadline or elapsed final-attempt timeout fences the sender with `delivery_timeout`; it never silently discards a message. The connection must drive this for every live sender and fail the whole connection on that result. |
 | `getStatus()` | Inspect the oldest retained ID, next unissued ID, retained count and bytes without progressing time. |
 | `getAttempts(id)` | Inspect the number of accepted sends for a retained message; cancellation does not increment it. |
@@ -1317,8 +1318,8 @@ payload bytes per message. It borrows the budget and owns a diagnostic handle.
 chooses deadlines and an RTO derived from the connection's estimator, resolves pending
 attempts before processing ACKs or timers, and supplies packet associations and fair
 scheduling. It must not pass an ID to `acknowledge` merely because an unrelated packet was
-acknowledged. For a block, pass packet outcomes to the block's fragment methods, not
-`ReliableSender:acknowledge`; complete the parent only after every fragment is acknowledged.
+acknowledged. For a block, pass authenticated carrying-packet outcomes to
+`ReliableSender:acknowledgeFragment`, not `ReliableSender:acknowledge`.
 An owned block cannot be independently failed or disposed. The separate association helper
 above can retain fragment identities; this sender does not itself implement association
 processing, fragment framing or scheduling, send handles,
@@ -1600,6 +1601,9 @@ while independently establishing peer progress. An accepted packet ACK means bou
 receive retention, not application processing. Lost packet attempts are retried under
 the sender's retry/deadline limits; exhaustion fences the coordinator and requires
 terminal cleanup. A failed ACK-payload release remains retained for retry.
+Resolved packet associations carrying fragment indices are applied to the owning
+sender's block, with retryable final retirement; the coordinator does not yet create,
+schedule, frame or receive those fragments.
 
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout

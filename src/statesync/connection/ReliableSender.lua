@@ -321,6 +321,38 @@ function ReliableSender:completeBlock(id)
     return true
 end
 
+--- Applies one authenticated packet's fragment acknowledgement to its owned parent.
+--- @param id any Previously assigned parent message ID.
+--- @param fragment any Zero-based fragment index.
+--- @return boolean acknowledged Whether the fragment or completed parent was accepted.
+--- @return string? status complete, duplicate or a stable refusal.
+function ReliableSender:acknowledgeFragment(id, fragment)
+    if self._closed or self._failed then return false, "reliable_sender_closed" end
+    if self._busy or self._pending or (self._finishing and self._finishing ~= id) then
+        return false, "reliable_sender_in_use"
+    end
+    if not ReliableSender._integer(id, 0, self._maximumSequence) or id >= self._next then
+        return false, "invalid_reliable_sequence"
+    end
+    if not ReliableSender._integer(fragment, 0, 4294967295) then return false, "invalid_fragment_index" end
+    local slot = id % self._capacity + 1
+    if self._ids[slot] ~= id then return true, "duplicate" end
+    if self._leases[slot] then return false, "reliable_message_not_fragmented" end
+    local block = self._payloads[slot]
+    if fragment >= block._count then return false, "invalid_fragment_index" end
+    if self._finishing then
+        local retired, reason = self:completeBlock(id)
+        if not retired then return false, reason end
+        return true, "complete"
+    end
+    local accepted, status = ReliableBlock.acknowledge(block, fragment)
+    if not accepted then return false, status end
+    if block._remaining ~= 0 then return true, status end
+    local retired, reason = self:completeBlock(id)
+    if not retired then return false, reason end
+    return true, "complete"
+end
+
 --- Inspects retained occupancy and the current non-wrapping ID horizon.
 --- @return integer? base Lowest retained ID, or nil after retirement begins.
 --- @return integer|string nextId Next ID or closed reason.

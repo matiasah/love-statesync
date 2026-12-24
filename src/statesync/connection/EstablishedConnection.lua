@@ -56,6 +56,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _pendingSentAt number? Original send observation for the pending outcome.
 --- @field private _pendingOwner integer? Owner identity for a consumed reference awaiting acknowledgement.
 --- @field private _pendingMessage integer? Message ID for a consumed reference awaiting acknowledgement.
+--- @field private _pendingFragment integer? Fragment index for a consumed fragment acknowledgement.
 --- @field private _ackDue boolean Whether received message data needs an outgoing acknowledgement.
 --- @field private _failOwner integer Next send owner to release during terminal failure.
 --- @field private _time number Last accepted nondecreasing active-time observation.
@@ -416,9 +417,14 @@ function EstablishedConnection:_ackPending()
     if self._pendingOwner == nil then return true end
     local owner = self:_findOwner(self._pendingOwner)
     if not owner then self._failed = true; return false, "established_connection_owner_invariant" end
-    local accepted, reason = owner:acknowledge(self._pendingMessage)
+    local accepted, reason
+    if self._pendingFragment ~= nil then
+        accepted, reason = owner:acknowledgeFragment(self._pendingMessage, self._pendingFragment)
+    else
+        accepted, reason = owner:acknowledge(self._pendingMessage)
+    end
     if not accepted then return false, reason end
-    self._pendingOwner, self._pendingMessage = nil, nil
+    self._pendingOwner, self._pendingMessage, self._pendingFragment = nil, nil, nil
     return true
 end
 
@@ -448,11 +454,13 @@ function EstablishedConnection:_outcomes(now, maximumWork)
         else
             local outcome, _, owner, message, fragment, reason = references:poll()
             if outcome then
-                if fragment ~= nil or not self:_findOwner(owner) then
+                if not self:_findOwner(owner) then
                     self._failed = true
                     return false, "established_connection_reference_invariant"
                 end
-                if outcome == "acked" then self._pendingOwner, self._pendingMessage = owner, message end
+                if outcome == "acked" then
+                    self._pendingOwner, self._pendingMessage, self._pendingFragment = owner, message, fragment
+                end
                 work = work + 1
             elseif reason ~= "packet_references_empty" then
                 self._failed = true
@@ -510,7 +518,7 @@ function EstablishedConnection:_fail(maximumWork)
         self._failOwner, work = self._failOwner + 1, work + 1
     end
     if self._failOwner <= self._ownerCount or work == maximumWork then return true, "pending" end
-    self._pendingOwner, self._pendingMessage = nil, nil
+    self._pendingOwner, self._pendingMessage, self._pendingFragment = nil, nil, nil
     local tracker, references = self._sender._tracker, self._sender._references
     while work < maximumWork do
         if self._pendingOutcome then

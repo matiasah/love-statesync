@@ -116,4 +116,23 @@ describe("reliable sender fragment ownership", function()
         Reservation.release = release
         assert.is_true(sender:fail())
     end)
+
+    --- Fragment ACKs retire the shared parent only after all distinct fragments arrive.
+    --- @return nil
+    it("applies fragment acknowledgements and retries the final retirement", function()
+        local block = newBlock()
+        assert.equals(0, sender:enqueueBlock(block, 0))
+        for index = 0, 1 do
+            assert.is_truthy(block:prepare(index, 0, 1))
+            assert.is_true(block:commit(index))
+        end
+        assert.is_true(sender:acknowledgeFragment(0, 1))
+        assert.same({ true, "duplicate" }, { sender:acknowledgeFragment(0, 1) })
+        assert.same({ false, "invalid_fragment_index" }, { sender:acknowledgeFragment(0, 2) })
+        Reservation.release = function() error("injected_release_failure") end
+        assert.same({ false, "reliable_block_disposal_failed" }, { sender:acknowledgeFragment(0, 0) })
+        Reservation.release = release
+        assert.same({ true, "complete" }, { sender:acknowledgeFragment(0, 0) })
+        assert.same({ true, "duplicate" }, { sender:acknowledgeFragment(0, 0) })
+    end)
 end)

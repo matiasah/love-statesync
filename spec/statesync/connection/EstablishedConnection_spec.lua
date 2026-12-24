@@ -27,6 +27,7 @@ local ConnectionSender = require("statesync.connection.ConnectionSender")
 local EstablishedConnection = require("statesync.connection.EstablishedConnection")
 local EstablishedEndpoint = require("statesync.connection.EstablishedEndpoint")
 local ReliableSender = require("statesync.connection.ReliableSender")
+local ReliableBlock = require("statesync.connection.ReliableBlock")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
 local SequencedWindow = require("statesync.connection.SequencedWindow")
@@ -237,6 +238,34 @@ describe("EstablishedConnection", function()
         assert.same({ true, "new", 0 }, { target.connection:receive(datagram, address) })
         return datagram
     end
+
+    --- Resolved packet references retire fragmented parents only after all ACKs.
+    --- @return nil
+    it("retries fragment acknowledgement retirement through packet associations", function()
+        local block = ReliableBlock:new({ budget = budget, payload = "abcd", fragmentBytes = 2,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        local id = assert(left.orderedSend:enqueueBlock(block, 0))
+        for index = 0, 1 do
+            assert.is_truthy(block:prepare(index, 0, 1))
+            assert.is_true(block:commit(index))
+            assert.is_true(left.references:begin(index))
+            assert.is_true(left.references:add(1, id, index))
+            assert.is_true(left.references:commit(index))
+            assert.is_true(left.references:resolve(index, "acked"))
+        end
+        assert.same({ true, 1 }, { left.connection:update(0, 1) })
+        assert.same({ true, 1 }, { left.connection:update(0, 1) })
+        assert.same({ true, 1 }, { left.connection:update(0, 1) })
+        local lease = block._reservation
+        Reservation.release = function(value)
+            if rawequal(value, lease) then error("injected_release_failure") end
+            return originalRelease(value)
+        end
+        assert.same({ false, "reliable_block_disposal_failed" }, { left.connection:update(0, 1) })
+        Reservation.release = originalRelease
+        assert.same({ true, 1 }, { left.connection:update(0, 1) })
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+    end)
 
     --- ACKs are generated automatically and retire the correct retained message.
     --- @return nil
