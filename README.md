@@ -153,7 +153,7 @@ bounded routing of pre-established connections with explicit receive-drain obser
 bounded fragment identity tracking and completion lookup, incremental deadline checks and reassembly with pre-ACK validation and optional bounded frame prefixing, packet-level fragment and completion-queue admission coordination, opt-in ordered and reliable-unordered fragment parent claims with identity-checked completion and reserved delivery capacity, and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible component and entity projections, freeze,
 per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction
-and standalone message-catalog transfer including optional service/event payload origins and staged remote binding with optional provider-backed hash verification,
+and standalone message-catalog transfer including optional service/event payload origins and staged remote binding with optional digest verification and required-payload compatibility checks,
 and canonical named-stream mapping including standalone catalog transfer,
 disabled and bounded local duration tracing, bounded local metrics and history, and structured logging
 capture, bounded immediate fan-out with failure fencing, formatters, an asynchronous

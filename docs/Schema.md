@@ -431,6 +431,20 @@ accepts two mutually exclusive trust paths:
 Neither path authenticates the expected digest or establishes peer identity. This remains
 a message-payload catalog, not a complete manifest.
 
+An optional `requiredSchema` supplies frozen local payload expectations. Every explicit
+message, service-operation payload and event payload in it is required. Before publishing
+any codec, the binder incrementally matches each semantic identity (including its service
+owner), delivery mode, stream selector, ordered field names and wire-type signatures.
+The remote catalog may contain additional payloads and may order them differently. A missing
+identity fails with `required_payload_missing`; a mismatched wire contract fails with
+`required_payload_incompatible`. Both failures fence all lookups. The binding retains the
+expectation schema until disposal, including after failure.
+
+This opt-in check compares payload wire contracts only. It does not check operation
+direction, event publisher, access policies, handlers, component or entity definitions,
+or the other compatibility requirements of the planned full manifest binder. Omitted
+`requiredSchema` performs no compatibility check.
+
 | Kind | Lifetime | Contents |
 | --- | --- | --- |
 | **Definition** (`Schema`, `Component`, `EntityClass`, `SessionStateClass`, `Attribute`, `Operation`, `Service`, `EventType`) | Authored by the game. Frozen when a server starts or a client connects. Shared and immutable afterwards. | Names, types, options, handler methods; event classes define payloads, not class handlers |

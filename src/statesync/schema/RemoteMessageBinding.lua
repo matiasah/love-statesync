@@ -18,6 +18,7 @@ local CatalogHashVerifier = require("statesync.schema.CatalogHashVerifier")
 --- @field expectedDigest string? Independently authenticated raw SHA-256 digest; defaults to caller-verified input.
 --- @field digestProvider SyncDigestProvider? Exclusive host SHA-256 provider, required with expectedDigest.
 --- @field chunkBytes integer? Maximum digest update bytes, 1 through 4096; defaults to 1024.
+--- @field requiredSchema SyncSchema? Frozen local payload expectations; defaults to no compatibility check.
 
 --- @class SyncRemoteMessageBinding
 --- @field protected logger SyncLogger? Owned diagnostic handle.
@@ -26,10 +27,17 @@ local CatalogHashVerifier = require("statesync.schema.CatalogHashVerifier")
 --- @field private _reader SyncMessageCatalogReader? Owned staged catalog.
 --- @field private _verifier SyncCatalogHashVerifier? Owned optional staged digest verification.
 --- @field private _binding SyncMessageBinding? Owned staged or published binding.
+--- @field private _requiredSchema SyncSchema? Retained local payload expectations.
+--- @field private _requiredRetained boolean Whether the local schema dependency was acquired.
+--- @field private _requiredCount integer Number of required payload declarations.
+--- @field private _requiredIndex integer Next local payload expectation.
+--- @field private _searchIndex integer Next remote payload candidate.
+--- @field private _matchedIndex integer? Matching remote payload while checking its fields.
+--- @field private _fieldIndex integer Next expected field in the matching payload.
 --- @field private _maximumTypeId integer Selected maximum message-type ID.
 --- @field private _maximumUnreliableBytes integer Selected unreliable body limit.
 --- @field private _maximumReliableBytes integer Selected reliable body limit.
---- @field private _phase "verifying"|"hash_cleanup"|"decoding"|"starting"|"binding"|"ready"|"failed"|"closed" Lifecycle state.
+--- @field private _phase "verifying"|"hash_cleanup"|"decoding"|"starting"|"binding"|"checking"|"ready"|"failed"|"closed" Lifecycle state.
 --- @field private _failure string? Stable failure before publication.
 --- @field private _busy boolean Whether progress or retirement is active.
 --- @diagnostic disable-next-line: assign-type-mismatch
@@ -41,6 +49,10 @@ local RemoteMessageBinding = Class.define("SyncRemoteMessageBinding")
 --- @return nil
 function RemoteMessageBinding:_initialize(options, parent)
     self.logger = LoggerFactory.derive(parent, "RemoteMessageBinding")
+    if self._requiredSchema then
+        self._requiredSchema:_acquireBinding()
+        self._requiredRetained = true
+    end
     local created, reader = pcall(MessageCatalogReader.new, MessageCatalogReader, {
         bytes = options.bytes, budget = self._budget, maximumMessages = options.maximumMessages,
         maximumFields = options.maximumFields, maximumBytes = options.maximumBytes,
@@ -76,7 +88,8 @@ function RemoteMessageBinding:new(options)
         assert(key == "bytes" or key == "budget" or key == "maximumMessages" or key == "maximumFields"
             or key == "maximumBytes" or key == "maximumNodes" or key == "maxStreams" or key == "logger"
             or key == "maximumTypeId" or key == "maximumUnreliableBytes" or key == "maximumReliableBytes"
-            or key == "expectedDigest" or key == "digestProvider" or key == "chunkBytes",
+            or key == "expectedDigest" or key == "digestProvider" or key == "chunkBytes"
+            or key == "requiredSchema",
             "invalid_remote_message_binding_option")
     end
     local budget = options.budget
@@ -90,6 +103,11 @@ function RemoteMessageBinding:new(options)
         "invalid_reliable_body_maximum")
     assert((options.expectedDigest == nil) == (options.digestProvider == nil)
         and (options.chunkBytes == nil or options.expectedDigest ~= nil), "invalid_remote_catalog_hash_options")
+    local required = options.requiredSchema
+    assert(required == nil or (Class.isInstance(required, Schema) and required._frozen and not required._closed),
+        "invalid_remote_required_schema")
+    local requiredCount = required and required:_bindingCountFor(true) or 0
+    assert(requiredCount <= Limits.bootstrap():get("schemaMessages"), "required_payload_capacity_exceeded")
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
@@ -97,6 +115,8 @@ function RemoteMessageBinding:new(options)
         _budget = budget, _maximumTypeId = options.maximumTypeId,
         _maximumUnreliableBytes = options.maximumUnreliableBytes,
         _maximumReliableBytes = options.maximumReliableBytes, _phase = "decoding", _busy = false,
+        _requiredSchema = required, _requiredRetained = false, _requiredCount = requiredCount,
+        _requiredIndex = 1, _searchIndex = 1, _fieldIndex = 1,
     }, RemoteMessageBinding)
     local admitted = Budget.reserve(budget, { items = 1 })
     assert(admitted.ok, "remote_message_binding_capacity_unavailable")
@@ -109,10 +129,68 @@ function RemoteMessageBinding:new(options)
     return owner
 end
 
+--- Reads the field count of one local expectation.
+--- @param origin "message"|"service_operation"|"event" Payload declaration kind.
+--- @param definition SyncMessageType|SyncOperation|SyncEventType Local declaration.
+--- @return integer count Number of fields.
+function RemoteMessageBinding._fieldCount(origin, definition)
+    if origin == "message" then return definition:getFieldCount() end
+    if origin == "event" then return definition:getAttributeCount() end
+    return definition:getParameterCount()
+end
+
+--- Reads one local expectation's semantic field and qualified type.
+--- @param origin "message"|"service_operation"|"event" Payload declaration kind.
+--- @param definition SyncMessageType|SyncOperation|SyncEventType Local declaration.
+--- @param index integer One-based field position.
+--- @return string name Semantic field name.
+--- @return SyncWireType wireType Qualified field type.
+function RemoteMessageBinding._field(origin, definition, index)
+    if origin == "message" then return definition:getField(index) end
+    if origin == "event" then return definition:getAttribute(index) end
+    return definition:getParameter(index)
+end
+
+--- Checks one candidate identity or one field before publishing any remote codec.
+--- @return string? failure Stable missing or incompatible payload reason.
+function RemoteMessageBinding:_checkRequired()
+    if self._requiredIndex > self._requiredCount then self._phase = "ready"; return end
+    local origin, expected, owner, mode, stream =
+        self._requiredSchema:_bindingDefinitionAt(self._requiredIndex, true)
+    if not self._matchedIndex then
+        if self._searchIndex > self._reader._count then return "required_payload_missing" end
+        local candidate, candidateOwner, name = self._reader:getOrigin(self._searchIndex + 15)
+        if candidate ~= origin or candidateOwner ~= owner or name ~= expected:getName() then
+            self._searchIndex = self._searchIndex + 1
+            return
+        end
+        local actual = self._reader._schema:getMessageAt(self._searchIndex)
+        local actualMode, actualStream = actual:getDelivery()
+        if mode ~= actualMode or stream ~= actualStream
+            or RemoteMessageBinding._fieldCount(origin, expected) ~= actual:getFieldCount() then
+            return "required_payload_incompatible"
+        end
+        self._matchedIndex, self._fieldIndex = self._searchIndex, 1
+        return
+    end
+    local count = RemoteMessageBinding._fieldCount(origin, expected)
+    if self._fieldIndex > count then
+        self._requiredIndex, self._searchIndex, self._matchedIndex = self._requiredIndex + 1, 1, nil
+        return
+    end
+    local expectedName, expectedType = RemoteMessageBinding._field(origin, expected, self._fieldIndex)
+    local actualName, actualType = self._reader._schema:getMessageAt(self._matchedIndex):getField(self._fieldIndex)
+    if expectedName ~= actualName or expectedType:getSignature() ~= actualType:getSignature() then
+        return "required_payload_incompatible"
+    end
+    self._fieldIndex = self._fieldIndex + 1
+end
+
 --- Advances one reconstruction, binding construction, or codec compilation transition.
 --- @return string? failure Stable verifier, reader, profile or compiler failure.
 --- @return boolean? retryable Whether cleanup can be retried without fencing the binding.
 function RemoteMessageBinding:_advance()
+    if self._phase == "checking" then return self:_checkRequired() end
     if self._phase == "verifying" then
         local state, reason = self._verifier:step(1)
         if not state then return reason end
@@ -150,7 +228,7 @@ function RemoteMessageBinding:_advance()
     end
     local state, reason = self._binding:step(1)
     if not state then return reason end
-    if state == "ready" then self._phase = "ready" end
+    if state == "ready" then self._phase = self._requiredSchema and "checking" or "ready" end
 end
 
 --- Advances bounded work while keeping staged schema and codecs private until complete.
@@ -290,6 +368,8 @@ function RemoteMessageBinding:_retire()
     if self._binding then self._binding:dispose(); self._binding = nil end
     if self._reader then self._reader:dispose(); self._reader = nil end
     if self._verifier then self._verifier:dispose(); self._verifier = nil end
+    if self._requiredRetained then self._requiredSchema:_releaseBinding(); self._requiredRetained = false end
+    self._requiredSchema = nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "remote_message_binding_reservation_release_failed")
