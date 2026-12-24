@@ -48,6 +48,8 @@ reserves fixed window metadata and actual admitted payload bytes; acknowledgemen
 individual messages but cannot advance past a missing earlier ID.
 The [packet association owner](PacketLayer.md#implemented-packet-to-message-associations)
 pre-admits bounded reference slots and keeps resolved records until their outcomes are polled.
+Packet admission reserves `1 + 6 * maximumOwners` items for participant and
+completed-fragment queue bookkeeping; each completion queue separately reserves its slots.
 The [unfragmented packet-body receiver](PacketLayer.md#implemented-unfragmented-packet-body-receiver)
 reserves fixed mapping/staging slots and a 1200-byte temporary-frame allowance; its
 borrowed output queue and reliable receive owners account retained frames separately.

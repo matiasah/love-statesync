@@ -4,6 +4,7 @@ local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
+local RingBuffer = require("statesync.core.RingBuffer")
 local AckWindow = require("statesync.connection.AckWindow")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
@@ -21,6 +22,12 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field private _reservation SyncReservation? Owned fixed metadata reservation.
 --- @field private _acknowledgements SyncAckWindow? Borrowed acknowledgement window.
 --- @field private _owners table<integer, SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|SyncFragmentReceiver|false>? Owners.
+--- @field private _queues table<integer, SyncRingBuffer|false>? Pending completed-fragment queues.
+--- @field private _queueOwners table<integer, SyncFragmentReceiver|false>? Queued fragment owners.
+--- @field private _queueTails integer[]? Queue checkpoints before each pending append.
+--- @field private _queueCounts integer[]? Queue counts before each pending append.
+--- @field private _queueBytes integer[]? Queue byte counts before each pending append.
+--- @field private _queueCount integer Number of pending completion queue appends.
 --- @field private _capacity integer Maximum participants in one packet.
 --- @field private _count integer Number of open participant transactions.
 --- @field private _sequence integer? Packet sequence being staged.
@@ -54,10 +61,11 @@ function PacketAdmission:new(options)
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _acknowledgements = acknowledgements, _owners = {}, _capacity = capacity, _count = 0,
+        _acknowledgements = acknowledgements, _owners = {}, _queues = {}, _queueOwners = {},
+        _queueTails = {}, _queueCounts = {}, _queueBytes = {}, _queueCount = 0, _capacity = capacity, _count = 0,
         _rejected = false, _aborting = false, _failed = false, _closed = false, _busy = false,
     }, PacketAdmission)
-    local admitted = Budget.reserve(budget, { items = capacity + 1 })
+    local admitted = Budget.reserve(budget, { items = 1 + 6 * capacity })
     assert(admitted.ok, "packet_admission_capacity_unavailable")
     owner._reservation = admitted.value
     local initialized = pcall(PacketAdmission._initialize, owner, parent)
@@ -72,7 +80,10 @@ end
 --- @param parent SyncLogger Validated diagnostic parent.
 --- @return nil
 function PacketAdmission:_initialize(parent)
-    for index = 1, self._capacity do self._owners[index] = false end
+    for index = 1, self._capacity do
+        self._owners[index], self._queues[index], self._queueOwners[index] = false, false, false
+        self._queueTails[index], self._queueCounts[index], self._queueBytes[index] = 0, 0, 0
+    end
     self.logger = LoggerFactory.derive(parent, "PacketAdmission")
 end
 
@@ -102,7 +113,7 @@ end
 
 --- Stages one reliable, ordered, sequenced or fragmented identity in its matching receive owner.
 --- Each owner is exclusively borrowed until commit or successful abort.
---- Sequenced payloads and completed-fragment output queues must be separately admitted before commit.
+--- Sequenced payloads must be separately admitted before commit.
 --- @param owner SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|SyncFragmentReceiver Target receive owner.
 --- @param id any Delivery sequence or zero-based fragment index for that owner.
 --- @param payload any Complete immutable message or fragment bytes, or nil for sequenced identities.
@@ -113,6 +124,7 @@ function PacketAdmission:stage(owner, id, payload)
     if self._busy or self._aborting then return false, "packet_admission_in_use" end
     if self._sequence == nil then return false, "packet_admission_not_started" end
     if self._rejected then return false, "packet_admission_rejected" end
+    if not self:_queuesValid() then self._failed = true; return false, "packet_admission_queue_changed" end
     local class = PacketAdmission._class(owner)
     if not class or (class == SequencedWindow and payload ~= nil) then
         self._rejected = true
@@ -137,8 +149,82 @@ function PacketAdmission:stage(owner, id, payload)
     return accepted, status
 end
 
+--- Reserves an output queue slot and assembles one staged completing fragment block.
+--- The queue is exclusively borrowed until commit or successful abort.
+--- @param owner any Fragment participant with every fragment staged or retained.
+--- @param queue any Open bounded queue for completed fragment receivers.
+--- @return boolean prepared Whether the output and its queue slot are admitted.
+--- @return string? reason Stable refusal; retry or abort the packet.
+function PacketAdmission:prepareFragment(owner, queue)
+    if self._closed or self._failed then return false, "packet_admission_closed" end
+    if self._busy or self._aborting then return false, "packet_admission_in_use" end
+    if self._sequence == nil then return false, "packet_admission_not_started" end
+    if self._rejected then return false, "packet_admission_rejected" end
+    if not self:_queuesValid() then self._failed = true; return false, "packet_admission_queue_changed" end
+    if not Class.isInstance(owner, FragmentReceiver) or not Class.isInstance(queue, RingBuffer)
+        or queue._closing or queue._disposed then return false, "invalid_fragment_completion_queue" end
+    local found = false
+    for index = 1, self._count do
+        if self._owners[index] == owner then found = true; break end
+    end
+    if not found or owner._complete or owner._admitted + owner._pendingCount ~= owner._count then
+        return false, "fragment_block_incomplete"
+    end
+    for index = 1, self._queueCount do
+        if self._queueOwners[index] == owner then return false, "fragment_output_already_queued" end
+    end
+    if queue._count == queue._capacity then return false, "fragment_output_queue_full" end
+    self._busy = true
+    local called, prepared, reason = pcall(FragmentReceiver.prepareCompletion, owner)
+    if not called then self._busy, self._rejected = false, true; error(prepared, 0) end
+    if not prepared then
+        self._busy = false
+        if owner._rejected then self._rejected = true end
+        return false, reason
+    end
+    if not self:_queuesValid() then
+        self._busy, self._failed = false, true
+        return false, "packet_admission_queue_changed"
+    end
+    local tail, count, bytes = RingBuffer._appendCheckpoint(queue)
+    local added, result = pcall(RingBuffer.push, queue, owner, 0)
+    if not added or type(result) ~= "table" or result.ok ~= true then
+        RingBuffer._rollbackAppends(queue, tail, count, bytes, 1)
+        self._busy = false
+        if not added then self._rejected = true; error(result, 0) end
+        if type(result) ~= "table" or type(result.error) ~= "string" then
+            self._rejected = true
+            return false, "fragment_output_queue_failed"
+        end
+        return false, result.error
+    end
+    local index = self._queueCount + 1
+    self._queues[index], self._queueOwners[index] = queue, owner
+    self._queueTails[index], self._queueCounts[index], self._queueBytes[index] = tail, count, bytes
+    self._queueCount, self._busy = index, false
+    return true
+end
+
+--- Checks all still-borrowed queue appends in reverse append order.
+--- @return boolean valid Whether every pending append remains exclusively owned.
+function PacketAdmission:_queuesValid()
+    for index = self._queueCount, 1, -1 do
+        local queue, tail = self._queues[index], self._queueTails[index]
+        if queue._closing or queue._disposed or not queue._storage
+            or queue._storage.values[tail] ~= self._queueOwners[index] then return false end
+        local later = 0
+        for other = index + 1, self._queueCount do
+            if self._queues[other] == queue then later = later + 1 end
+        end
+        if queue._count ~= self._queueCounts[index] + 1 + later
+            or queue._tail ~= (tail + later) % queue._capacity + 1
+            or queue._bytes ~= self._queueBytes[index] then return false end
+    end
+    return true
+end
+
 --- Publishes staged owners and records the packet only when all obligations are admitted.
---- The caller must validate all other frames and separately admit fragmented parents first.
+--- The caller must validate all other frames and separately admit sequenced output first.
 --- @return boolean committed Whether all staged obligations and the acknowledgement were published.
 --- @return string? reason Stable refusal; invariant failure requires terminal connection failure.
 function PacketAdmission:commit()
@@ -148,6 +234,7 @@ function PacketAdmission:commit()
     if self._rejected then return false, "packet_admission_rejected" end
     local accepted, status = self._acknowledgements:classify(self._sequence)
     if not accepted or status ~= "new" then self._failed = true; return false, "packet_admission_window_changed" end
+    if not self:_queuesValid() then self._failed = true; return false, "packet_admission_queue_changed" end
     for index = 1, self._count do
         local owner = self._owners[index]
         if owner._closed or owner._failed or owner._busy or owner._aborting or owner._rejected or not owner._staging then
@@ -157,6 +244,14 @@ function PacketAdmission:commit()
         if PacketAdmission._class(owner) == FragmentReceiver
             and owner._admitted + owner._pendingCount == owner._count and not owner._output then
             return false, "fragment_output_not_ready"
+        end
+        if PacketAdmission._class(owner) == FragmentReceiver and not owner._complete
+            and owner._admitted + owner._pendingCount == owner._count then
+            local queued = false
+            for position = 1, self._queueCount do
+                if self._queueOwners[position] == owner then queued = true; break end
+            end
+            if not queued then return false, "fragment_output_queue_not_ready" end
         end
     end
     self._busy = true
@@ -173,6 +268,10 @@ function PacketAdmission:commit()
     accepted, status = self._acknowledgements:record(self._sequence)
     self._busy = false
     if not accepted or status ~= "new" then self._failed = true; return false, "packet_admission_invariant" end
+    for index = 1, self._queueCount do
+        self._queues[index], self._queueOwners[index] = false, false
+    end
+    self._queueCount = 0
     self._sequence = nil
     return true
 end
@@ -186,6 +285,14 @@ function PacketAdmission:abort()
     if self._busy then return false, "packet_admission_in_use" end
     if self._sequence == nil then return false, "packet_admission_not_started" end
     self._busy, self._aborting = true, true
+    if not self:_queuesValid() then self._busy, self._failed = false, true; return false, "packet_admission_queue_changed" end
+    while self._queueCount > 0 do
+        local index = self._queueCount
+        RingBuffer._rollbackAppends(self._queues[index], self._queueTails[index], self._queueCounts[index],
+            self._queueBytes[index], 1)
+        self._queues[index], self._queueOwners[index] = false, false
+        self._queueCount = index - 1
+    end
     while self._count > 0 do
         local owner = self._owners[self._count]
         local class = PacketAdmission._class(owner)
@@ -213,7 +320,8 @@ end
 --- Releases fixed storage, diagnostics and accounting without closing borrowed owners.
 --- @return nil
 function PacketAdmission:_retire()
-    self._owners, self._acknowledgements = nil, nil
+    self._owners, self._queues, self._queueOwners = nil, nil, nil
+    self._queueTails, self._queueCounts, self._queueBytes, self._acknowledgements = nil, nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "packet_admission_reservation_release_failed")

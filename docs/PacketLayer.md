@@ -1376,7 +1376,7 @@ not implement reassembly, authentication, packet ACKs or an endpoint.
 
 `statesync.connection.PacketAdmission:new({ budget = budget,
 acknowledgements = ackWindow, maximumOwners = count })` coordinates the existing
-reliable-unordered, ordered, sequenced and individual fragment receive owners for one packet. It reserves `count + 1`
+reliable-unordered, ordered, sequenced and individual fragment receive owners for one packet. It reserves `1 + 6 * count`
 metadata items, with 1–256 owners per packet. It borrows the ACK window and each
 participating receiver exclusively until the transaction ends.
 
@@ -1385,10 +1385,13 @@ transaction. After authenticating the packet, the caller validates its complete 
 and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame;
 for a sequenced frame, pass `nil` for payload and separately admit new output.
 For a fragment, pass its zero-based index and bytes to its `FragmentReceiver`. Before
-committing a packet completing a block, separately reserve its delivery queue position
-and call that receiver's `prepareCompletion()`. If output has not been assembled,
-`commit()` returns `fragment_output_not_ready` without publishing any participant or ACK;
-the caller can prepare it or abort the transaction.
+committing a packet completing a block, call `prepareFragment(receiver, queue)` with a
+bounded `RingBuffer`. It assembles the output and reserves a queue slot holding the
+receiver. The queue is exclusively borrowed until commit or abort; consumers must not
+inspect or modify it during that transaction. A full queue rejects preparation without
+acknowledging the packet. `commit()` refuses a final fragment without assembled output
+and a reserved queue slot, and `abort()` removes staged queue slots as well as fragments.
+After commit, pop the receiver, call `take()`, and release the returned payload lease.
 Repeated use of an owner consumes only one participant slot. Any refusal fences the
 packet until `abort()` rolls back every staged owner; failed rollback must be retried.
 After all other packet obligations have also been admitted, `commit()` publishes the
@@ -1398,8 +1401,8 @@ invariant failure during publication, requires terminal connection failure;
 failed and cleaned up separately. `dispose()` requires no pending transaction.
 
 This coordinator does **not** authenticate packets, parse frames, retain sequenced
-payloads, allocate or deduplicate blocks, pre-admit the completed fragment's delivery
-queue position, or provide an endpoint. Its fragment participant only coordinates an
+payloads, allocate or deduplicate blocks, validate the parent message or provide an
+endpoint. Its fragment participant only coordinates an
 already selected block and its separately assembled output.
 The eventual connection must ensure those other obligations succeed before calling
 `commit()`; using it alone does not make fragment ACKs safe.

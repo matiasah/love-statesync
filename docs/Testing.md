@@ -99,8 +99,9 @@ authentication, handshake or a connection runtime.
 `spec/statesync/connection/PacketAdmission_spec.lua` sends a coalesced reliable and
 ordered packet over an in-memory datagram pair, verifies all-or-none admission when
 one owner is full, retries the packet, and checks participant limits and rollback
-cleanup. The fixture supplies framing manually and does not test authentication,
-fragment obligations or a connection runtime.
+cleanup. It also checks fragment output queue capacity, shared-queue rollback and
+exclusive-borrow violations. The fixture supplies framing manually and does not test
+authentication, fragment routing or a connection runtime.
 `spec/statesync/connection/PacketReceiver_spec.lua` uses compiled schema codecs and
 memory datagrams plus bidirectional real IPv4 UDP loopback to check coalesced four-mode
 body parsing, duplicate and stale filtering, queue backpressure, malformed-frame
