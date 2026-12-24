@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message, component, entity, service, operation and event declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message, named-type, component, entity, service, operation and event declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -45,7 +45,7 @@ format is data, owned by the server.
 ### Implemented local message declarations
 
 `statesync.schema.Schema` currently supports local **message**, component attribute and
-entity-composition, service, operation and event definitions, not the complete entity, operation, service or event declaration model. It has no facade,
+named-type, entity-composition, service, operation and event definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,9 +70,9 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumServices`, `maximumEvents`, `maximumOperations`,
+`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumServices`, `maximumEvents`, `maximumTypes`, `maximumOperations`,
 `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`. Defaults are 32 messages,
-32 components, 32 entity classes, 32 services, 32 events, 16 operations per owner and resolved entity, 16 fields
+32 components, 32 entity classes, 32 services, 32 events, 32 named types, 16 operations per owner and resolved entity, 16 fields
 or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
@@ -97,6 +97,20 @@ succeeded. If map construction and its rollback both fail, the error is the fenc
 `StreamMap`; the caller must dispose it before retrying. Do not retain borrowed formats
 after disposing the schema. Identifiers use exact UTF-8 byte identity; no normalization
 or locale folding is performed.
+
+### Implemented local named types
+
+`schema:namedType(name, inner)` interns a qualified immutable `WireType.named` value;
+equivalent underlying signatures repeat the existing declaration, while a different
+signature under the same name is rejected. Named types currently use the codec's ASCII
+identifier grammar rather than the wider schema identifier grammar. `maximumTypes`
+ranges from 0 to 256 and defaults to 32. Each entry admits four items and charges its
+name and canonical named signature to declaration bytes.
+
+`getNamedType(name)`, `getNamedTypeAt(index)` and `getNamedTypeCount()` inspect the
+registry. Existing names remain retrievable after freeze. The returned type is borrowed
+from the schema; do not retain it after the schema is disposed. These declarations are
+not yet a complete custom-type manifest or a remote binding.
 
 ### Implemented local component attributes
 

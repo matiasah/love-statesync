@@ -146,6 +146,9 @@ test service bindings, handler authorization or network dispatch.
 `spec/statesync/schema/EventType_spec.lua` checks typed event payloads, defaults,
 publisher and stream validation, unsupported-option refusal and retryable cleanup. It
 does not test typed event dispatch, occurrence immutability or manifest encoding.
+`spec/statesync/schema/NamedType_spec.lua` checks schema-local named type interning,
+signature mismatch, finite capacity, freeze and retryable retirement. It does not test
+named-type registry manifest encoding.
 `spec/statesync/schema/MessageBinding_spec.lua` checks bounded incremental binding,
 declaration-order IDs, independent codecs, profile refusal, atomic publication and
 cleanup retry. It does not test binding from remote manifests.

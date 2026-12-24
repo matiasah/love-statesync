@@ -6,6 +6,7 @@ local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 local Format = require("statesync.codec.Format")
+local WireType = require("statesync.codec.WireType")
 local Identifier = require("statesync.schema.Identifier")
 local MessageType = require("statesync.schema.MessageType")
 local Component = require("statesync.schema.Component")
@@ -22,6 +23,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field maximumEntityClasses integer? Maximum entity definitions, 0 through 256; defaults to 32.
 --- @field maximumServices integer? Maximum service definitions, 0 through 256; defaults to 32.
 --- @field maximumEvents integer? Maximum event definitions, 0 through 256; defaults to 32.
+--- @field maximumTypes integer? Maximum named type definitions, 0 through 256; defaults to 32.
 --- @field maximumOperations integer? Maximum operations per owner and resolved entity, 0 through 64; defaults to 16.
 --- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
 --- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
@@ -38,12 +40,14 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _entities table<integer, SyncEntityClass>? Insertion-order entity definitions.
 --- @field private _services table<integer, SyncService>? Insertion-order service definitions.
 --- @field private _events table<integer, SyncEventType>? Insertion-order event definitions.
+--- @field private _types table<integer, table>? Insertion-order named type records.
 --- @field private _maximumMessages integer Maximum number of message declarations.
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
 --- @field private _maximumEntityClasses integer Maximum number of entity declarations.
 --- @field private _maximumServices integer Maximum number of service declarations.
 --- @field private _maximumEvents integer Maximum number of event declarations.
+--- @field private _maximumTypes integer Maximum number of named type declarations.
 --- @field private _maximumOperations integer Maximum direct or resolved operations per declaration.
 --- @field private _maximumBytes integer Reserved logical declaration/format bytes.
 --- @field private _usedBytes integer Logical name and format bytes currently declared.
@@ -54,6 +58,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _entityCount integer Number of retained entity declarations.
 --- @field private _serviceCount integer Number of retained service declarations.
 --- @field private _eventCount integer Number of retained event declarations.
+--- @field private _typeCount integer Number of retained named type declarations.
 --- @field private _bindingCount integer Number of live per-owner message bindings.
 --- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
 --- @field private _frozen boolean Whether all declarations have been frozen.
@@ -89,7 +94,7 @@ function Schema:new(options)
     for key in next, options do
         assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
             or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumServices"
-            or key == "maximumEvents"
+            or key == "maximumEvents" or key == "maximumTypes"
             or key == "maximumOperations"
             or key == "maximumBytes" or key == "poolSize"
             or key == "maxStreams" or key == "logger",
@@ -105,6 +110,7 @@ function Schema:new(options)
     local maximumEntityClasses = options.maximumEntityClasses
     local maximumServices = options.maximumServices
     local maximumEvents = options.maximumEvents
+    local maximumTypes = options.maximumTypes
     local maximumOperations = options.maximumOperations
     local maximumBytes = options.maximumBytes
     local poolSize, maxStreams = options.poolSize, options.maxStreams
@@ -114,6 +120,7 @@ function Schema:new(options)
     if maximumEntityClasses == nil then maximumEntityClasses = 32 end
     if maximumServices == nil then maximumServices = 32 end
     if maximumEvents == nil then maximumEvents = 32 end
+    if maximumTypes == nil then maximumTypes = 32 end
     if maximumOperations == nil then maximumOperations = 16 end
     if maximumBytes == nil then maximumBytes = 65536 end
     if poolSize == nil then poolSize = 0 end
@@ -130,6 +137,8 @@ function Schema:new(options)
         "invalid_schema_service_capacity")
     assert(Schema._inRange(maximumEvents, 0, Limits.bootstrap():get("schemaMessages")),
         "invalid_schema_event_capacity")
+    assert(Schema._inRange(maximumTypes, 0, Limits.bootstrap():get("codecNamedTypes")),
+        "invalid_schema_type_capacity")
     assert(Schema._inRange(maximumOperations, 0, Limits.bootstrap():get("formatFields")),
         "invalid_schema_operation_capacity")
     assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
@@ -140,13 +149,15 @@ function Schema:new(options)
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {}, _events = {},
+        _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {}, _events = {}, _types = {},
         _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
-        _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices, _maximumEvents = maximumEvents,
+        _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices,
+        _maximumEvents = maximumEvents, _maximumTypes = maximumTypes,
         _maximumOperations = maximumOperations,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
-        _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _eventCount = 0, _bindingCount = 0,
+        _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _eventCount = 0,
+        _typeCount = 0, _bindingCount = 0,
         _frozen = false, _closed = false, _busy = false,
     }, Schema)
     local admitted = Budget.reserve(budget, {
@@ -490,6 +501,90 @@ function Schema:getEventCount()
     return self._eventCount
 end
 
+--- Interns a qualified named wire type within this schema.
+--- @param name string ASCII type identifier of at most 64 bytes.
+--- @param inner SyncWireType Qualified immutable underlying wire type.
+--- @return SyncNamedWireType named Immutable schema-local named type.
+function Schema:namedType(name, inner)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(type(name) == "string" and #name <= 64
+        and name:match("^[A-Za-z_][A-Za-z0-9_]*$"), "invalid_named_type_name")
+    assert(WireType.isQualified(inner), "unqualified_named_type")
+    local signature = inner:getSignature()
+    for index = 1, self._typeCount do
+        local entry = self._types[index]
+        if entry.name == name then
+            assert(entry.innerSignature == signature, "named_type_configuration_mismatch")
+            return entry.named
+        end
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._typeCount < self._maximumTypes, "schema_type_capacity")
+    local addedBytes = #name + 6 + #name + #signature
+    assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local admitted = Budget.reserve(self._budget, { items = 4 })
+    assert(admitted.ok, "named_type_capacity_unavailable")
+    local entry = { name = name, innerSignature = signature, reservation = admitted.value }
+    self._typeCount = self._typeCount + 1
+    self._types[self._typeCount] = entry
+    local created, named = pcall(WireType.named, name, inner)
+    if not created then
+        if not pcall(Schema._retireType, entry) then self._closed = true; error(self, 0) end
+        self._types[self._typeCount] = nil
+        self._typeCount = self._typeCount - 1
+        error(named, 0)
+    end
+    entry.named = named
+    self._usedBytes = self._usedBytes + addedBytes
+    return named
+end
+
+--- Releases one retained named type record and its reservation.
+--- @param entry table Owned named type record.
+--- @return nil
+function Schema._retireType(entry)
+    entry.name, entry.innerSignature, entry.named = nil, nil, nil
+    if entry.reservation then
+        assert(entry.reservation:release().ok, "named_type_reservation_release_failed")
+        entry.reservation = nil
+    end
+end
+
+--- Resolves one named type by its exact ASCII name.
+--- @param name any Candidate name.
+--- @return SyncNamedWireType? named Existing named type, absent on failure.
+--- @return string? reason Closed, invalid name or unknown type.
+function Schema:getNamedType(name)
+    if self._closed then return nil, "schema_closed" end
+    if type(name) ~= "string" or #name > 64 or not name:match("^[A-Za-z_][A-Za-z0-9_]*$") then
+        return nil, "invalid_named_type_name"
+    end
+    for index = 1, self._typeCount do
+        local entry = self._types[index]
+        if entry.name == name then return entry.named end
+    end
+    return nil, "named_type_not_found"
+end
+
+--- Reads one named type in stable schema-local declaration order.
+--- @param index any One-based declaration position.
+--- @return SyncNamedWireType? named Existing named type, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Schema:getNamedTypeAt(index)
+    if self._closed then return nil, "schema_closed" end
+    if not Schema._inRange(index, 1, self._typeCount) then return nil, "invalid_named_type_index" end
+    return self._types[index].named
+end
+
+--- Reads the number of schema-local named type declarations.
+--- @return integer? count Number of named types, absent after retirement begins.
+--- @return string? reason schema_closed after retirement begins.
+function Schema:getNamedTypeCount()
+    if self._closed then return nil, "schema_closed" end
+    return self._typeCount
+end
+
 --- Prepares direct operation formats and collects their canonical stream names.
 --- @param owner SyncComponent|SyncEntityClass|SyncService Declaration containing direct operations.
 --- @param formats table<SyncOperation, SyncFormat> Tentative operation format map.
@@ -650,6 +745,10 @@ function Schema:_retire()
     if self._components then
         for index = 1, self._componentCount do self._components[index]:_retire() end
         self._components = nil
+    end
+    if self._types then
+        for index = 1, self._typeCount do Schema._retireType(self._types[index]) end
+        self._types = nil
     end
     if self._messages then
         for index = 1, self._count do self._messages[index]:_retire() end

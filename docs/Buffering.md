@@ -33,6 +33,8 @@ semantic names, explicit stream and parameter signatures to the declaration-byte
 Each local service reserves two items; its operations have separate admissions.
 Each local typed event reserves `2 + 5 * maximumFields` items and charges payload names,
 explicit stream names, signatures and encoded defaults to schema declaration bytes.
+Each schema-local named type reserves four items; its name and canonical named signature
+consume the schema's configured declaration-byte capacity.
 Local message binding pre-admits one item plus five per declared message, then owns
 separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
 definitions; incomplete or failed bindings do not publish their staged plans.
