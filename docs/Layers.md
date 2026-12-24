@@ -7,7 +7,7 @@
 > packet-outcome and message-association,
 > round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
 > acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
-> bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
+> bounded four-mode established delivery and optional fragment admission with caller-dispatched completions,
 > bounded routing of pre-established connections,
 > bounded fragment reassembly and sequenced filtering,
 > local message declarations and bindings, opt-in service-operation and event payload bindings, named types, component attributes with defaults, entity composition and client-visible projections, services, operations and events,

@@ -5,7 +5,7 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers, a preselected four-mode unfragmented established-message path and opt-in outgoing fragment scheduling implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers, a preselected four-mode established-message path and opt-in fragment send and receive admission implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
 > datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
 > delivery do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
@@ -1438,7 +1438,7 @@ already selected block and its separately assembled output.
 The eventual connection must ensure those other obligations succeed before calling
 `commit()`; using it alone does not make fragment ACKs safe.
 
-#### Implemented unfragmented packet-body receiver
+#### Implemented packet-body receiver
 
 `statesync.connection.PacketReceiver` connects profiled message headers, compiled
 body codecs, `PacketAdmission`, and a bounded `RingBuffer` for packet bodies with
@@ -1453,7 +1453,8 @@ to exactly one corresponding owner, and an owner cannot represent two streams.
 Bindings are copied and remain tied to their borrowed codecs and receive owners.
 The receiver reserves `1 + 5 * bindingCount + maximumFrames` items and 1200 bytes
 for staged frames and temporary copies; each reliable owner and the output queue
-separately admit retained payload.
+separately admit retained payload. The optional fragment profile reserves 19 more
+items.
 
 After authenticating the whole datagram, checking its routing, packet kind and peer,
 the caller passes a `ByteReader` positioned at a bounded packet-body slice and the
@@ -1478,11 +1479,36 @@ Internal or borrowed-owner invariant failures fence the receiver and require ter
 connection cleanup. The header, coordinator, codecs and receive owners must remain
 and output queue must remain live and exclusively borrowed while a receive is active.
 
+To enable fragment admission, supply `fragments = { envelope = envelope, typeId = typeId,
+registry = registry, output = completionQueue, reader = bodyReader, writer = headerWriter,
+timeout = timeout }`. The reserved `typeId` must not be a bound message type.
+The profile exclusively borrows a `FragmentEnvelope`, `FragmentRegistry`, distinct
+completion `RingBuffer`, a body-validation `ByteReader` large enough for the registry's
+maximum body, and a frame-header `ByteWriter`. The admission coordinator needs at least
+two owner slots. The envelope's limits must fit the registry. `timeout` is a positive
+active-time interval. The corresponding ordered/reliable receive owners must enable
+fragment parent claims. A fragment packet contains exactly one outer fragment frame;
+mixing it with other frames is rejected.
+
+`receive(reader, sequence, now)` defaults `now` to the last observed active time.
+The caller must supply nondecreasing compensated active time, authenticate the packet
+first, and schedule registry timeout checks. The receiver checks the envelope, bound
+type and stream, stages the parent claim and fragment together, validates the assembled
+body against its codec, and reserves completion queue space before the final ACK. The
+queued receiver contains a complete encoded message frame, matching unfragmented
+delivery; the frame including its header is limited to 262,144 bytes. Consumers must
+drain the completion queue, resolve its identity with the registry, call the matching
+owner's `fulfillFragment`, and after delivery call `complete(block)`. They must also
+establish a replay-safe floor before retiring tombstones, schedule timeouts and drive
+terminal receive cleanup. Until these steps are automated, this is not a complete
+fragment lifecycle. An empty newly opened block is rolled back on rejection; cleanup
+failure requires `abort()` retry. Do not retain the validation reader's old input.
+
 This receiver does not authenticate, route, parse packet headers, apply peer ACKs,
-handle fragmented frames, allocate streams, retransmit, or create an endpoint. Its
+allocate streams, retransmit, automatically dispatch completions, or create an endpoint. Its
 static mapping allows only one stream per type, so entity-pooled types require a
 future dynamic stream resolver rather than this receiver.
-Unknown/control types are rejected unless explicitly bound; do not pass it a fragmented packet.
+Unknown/control types are rejected unless explicitly bound or reserved by the fragment profile.
 
 #### Implemented established-packet receiver
 
@@ -1495,7 +1521,8 @@ separately accounts the entire datagram. Supply `budget`, `peer` (`Address`), `t
 The reader, header and body receiver are exclusively borrowed; tracker access must be
 serialized with sending. The receive ACK window must match the header bitmap width and
 the packet-number limits must fit the selected header. This path accepts only the selected
-data kind and the ACK-valid flag; fragmented or other control packets are unsupported.
+data kind and the ACK-valid flag. Fragment admission is available only through the
+body receiver's explicit profile; other control packets are unsupported.
 
 The host implements `statesync.connection.PacketVerifier` as a class-owned role with
 `getTagBytes()` and `verify(datagram)`. The fixed nonzero tag size must fit the selected
@@ -1508,7 +1535,7 @@ provider, key establishment and negotiated protection. The library supplies no
 cryptography or production verifier. This receiver parses the verified payload as plaintext;
 it does not decrypt encrypted packets.
 
-`receive(datagram, source)` first checks bounded size, exact peer address and routing token,
+`receive(datagram, source, now)` first checks bounded size, exact peer address and routing token,
 then verifies the complete datagram. Only after verification does it parse the header,
 preflight the peer ACK and admit the complete body. It applies the peer ACK only after body
 admission succeeds, returning `true, "new"|"duplicate", newlyAcknowledgedCount`.
@@ -1519,8 +1546,8 @@ the receiver. If rollback fails, `receive` returns
 An internal failure after body publication fences the receiver for terminal connection
 cleanup; already-published frames cannot be rolled back. `dispose()` releases only this
 receiver's resources and verifier borrow; borrowed owners stay open and cleanup can be
-retried. It does not read a transport, negotiate profiles, establish keys, handle
-fragments, implement encryption or supply an endpoint.
+retried. It does not read a transport, negotiate profiles, establish keys, manage
+fragment completion lifecycles, implement encryption or supply an endpoint.
 
 #### Implemented established-packet sender
 
@@ -1567,7 +1594,7 @@ establish keys, encrypt, or provide an endpoint.
 #### Implemented established-message coordinator
 
 `statesync.connection.EstablishedConnection` composes already-selected
-`ConnectionSender` and `ConnectionReceiver` owners into an unfragmented message path.
+`ConnectionSender` and `ConnectionReceiver` owners into an established message path.
 They must share the same packet tracker, receive ACK window, peer and routing token;
 the tracker, packet references and reliable message send windows must initially be empty.
 Supply those owners as `sender` and `receiver`, a bounded body-validation `reader`,
@@ -1593,7 +1620,7 @@ connection.
 | `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. Failed admission leaves the block with its caller. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
-| `receive(datagram, source)` | Delegate to the authenticated established receiver. Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
+| `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
 | `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
 | `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and clean receive owners. |
@@ -1613,8 +1640,8 @@ coordinator frames one selected fragment per packet and retries it on loss.
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout
 policy, and consumes receive owners. It has static type-to-stream mappings, sends one
-message or fragment per data packet, does not automatically fragment messages, receive
-fragment packets or provide dynamic
+message or fragment per data packet, does not automatically fragment messages, dispatch
+completed fragments or provide dynamic
 entity streams, and does not implement bootstrap, handshake, negotiation, liveness
 progress, encryption, or disconnect.
 
@@ -1721,7 +1748,8 @@ retained and no transaction or completed output remains. After the completion qu
 consumer pops a receiver, `getIdentity(receiver)` resolves its block, parent type, mode,
 stream and message ID without allocating an identity object. After that
 consumer calls `take()`, `complete(block)` retires that receiver and retains its identity
-as a tombstone. `retireBefore(floor)` advances a monotonic block-ID floor and removes
+as a tombstone. `inspect(description)` checks a matching or conflicting retained identity
+without creating a block or advancing time. `retireBefore(floor)` advances a monotonic block-ID floor and removes
 completed tombstones below it, refusing the entire operation if any such block is live.
 The connection must independently establish that this floor is replay-safe; the registry
 cannot infer that from packet ACKs. Blocks below it are rejected as stale, not recreated.
@@ -1759,7 +1787,7 @@ raise `maximumReservations` and provide sufficient parent-budget capacity.
 | --- | --- |
 | `beginPacket()` / `stage(index, payload)` | Stage any number of fragments atomically. Duplicate bytes are recognized; inconsistent duplicates, index/length errors or capacity failure reject the transaction. |
 | `prepareCompletion()` | Once all fragments are retained or staged, reserve one output item and `totalBytes` before assembling the complete parent. The caller must also pre-admit a separate complete-message queue slot. |
-| `peekCompletion()` | Borrow assembled bytes during the pending packet so the caller can validate the complete parent before acknowledging it. The borrow ends at commit or abort. |
+| `peekCompletion()` | Borrow assembled bytes during the pending packet so the caller can validate the complete parent before acknowledging it. The borrow ends at prefix replacement, commit or abort. |
 | `prefixCompletion(prefix)` | After validating the body, prepend a nonempty encoded frame header before committing. The resulting frame must be at most 262,144 bytes; the caller must validate the header and release other borrows of the original output before replacement. |
 | `commitPacket()` | Publish the staged set. A packet containing the final new fragment cannot commit until complete output has been reserved and assembled. |
 | `abortPacket()` | Retire staged fragments and any uncommitted assembled output, preserving previously acknowledged fragments; cleanup failure is retryable. |
@@ -1774,7 +1802,7 @@ output are charged, so completion can backpressure even after all fragments arri
 Optional frame prefixing temporarily charges both the original output and the complete
 replacement in addition to retained fragments. A failed replacement rejects the current
 packet; abort must be retried if cleanup cannot release both reservations. Prefixing
-does not validate the supplied header or integrate fragment receive into the connection.
+does not validate the supplied header or manage fragment dispatch and lifecycle.
 The connection must authenticate and validate each block description and identity, retain
 all other reliable packet contents, pre-admit the output queue, and commit all packet
 obligations before acknowledging the packet. It must keep completed-parent deduplication

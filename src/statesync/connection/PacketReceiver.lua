@@ -7,12 +7,27 @@ local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 local RingBuffer = require("statesync.core.RingBuffer")
 local Reader = require("statesync.codec.ByteReader")
+local Writer = require("statesync.codec.ByteWriter")
 local CompiledCodec = require("statesync.codec.CompiledCodec")
 local MessageHeader = require("statesync.connection.MessageHeader")
 local PacketAdmission = require("statesync.connection.PacketAdmission")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
 local SequencedWindow = require("statesync.connection.SequencedWindow")
+local FragmentEnvelope = require("statesync.connection.FragmentEnvelope")
+local FragmentRegistry = require("statesync.connection.FragmentRegistry")
+local FragmentReceiver = require("statesync.connection.FragmentReceiver")
+
+--- @class SyncPacketFragments
+--- @field envelope SyncFragmentEnvelope Exclusively borrowed fragment-envelope codec.
+--- @field typeId integer Reserved outer fragment message type.
+--- @field registry SyncFragmentRegistry Exclusively borrowed reassembly registry.
+--- @field output SyncRingBuffer Exclusively borrowed completed-block queue.
+--- @field reader SyncByteReader Exclusively borrowed body-validation reader.
+--- @field writer SyncByteWriter Exclusively borrowed complete-frame header writer.
+--- @field timeout number Positive active-time assembly deadline interval.
+--- @class SyncPacketFragmentProfile: SyncPacketFragments
+--- @field description SyncFragmentDescription Internally owned reusable identity scratch.
 
 --- @class SyncPacketBinding
 --- @field typeId integer Selected message type ID.
@@ -29,6 +44,7 @@ local SequencedWindow = require("statesync.connection.SequencedWindow")
 --- @field bindings SyncPacketBinding[] Complete nonempty selected type mappings.
 --- @field maximumFrames integer Maximum frames in one packet, 1 through 256.
 --- @field maximumFrameBytes integer Maximum complete encoded frame bytes, 1 through 1200.
+--- @field fragments SyncPacketFragments? Explicit fragment receive profile, disabled by default.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncPacketReceiver
@@ -47,6 +63,9 @@ local SequencedWindow = require("statesync.connection.SequencedWindow")
 --- @field private _queueAttempts integer Number of output slots potentially touched.
 --- @field private _maximumFrames integer Maximum frames parsed per packet.
 --- @field private _maximumFrameBytes integer Maximum complete encoded frame length.
+--- @field private _fragments SyncPacketFragmentProfile? Copied fragment profile and borrowed owners.
+--- @field private _newFragmentBlock integer? Newly opened block requiring rollback cleanup.
+--- @field private _time number Last accepted fragment active-time observation.
 --- @field private _pending boolean Whether packet rollback requires completion.
 --- @field private _failed boolean Whether an internal failure fenced further admission.
 --- @field private _closed boolean Whether final cleanup has begun.
@@ -115,7 +134,7 @@ function PacketReceiver:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_packet_receiver_options")
     for key in next, options do
         assert(key == "budget" or key == "header" or key == "admission" or key == "output" or key == "bindings"
-            or key == "maximumFrames" or key == "maximumFrameBytes" or key == "logger",
+            or key == "maximumFrames" or key == "maximumFrameBytes" or key == "fragments" or key == "logger",
             "invalid_packet_receiver_option")
     end
     local budget, header, admission, output = options.budget, options.header, options.admission, options.output
@@ -130,17 +149,55 @@ function PacketReceiver:new(options)
     assert(MessageHeader._inRange(options.maximumFrameBytes, 1, Limits.bootstrap():get("bootstrapDatagramBytes")),
         "invalid_packet_frame_bytes")
     local count = PacketReceiver._validateBindings(options.bindings, header)
+    local fragments = options.fragments
+    if fragments ~= nil then
+        assert(type(fragments) == "table" and getmetatable(fragments) == nil, "invalid_packet_fragments")
+        for key in next, fragments do
+            assert(key == "envelope" or key == "typeId" or key == "registry" or key == "output"
+                or key == "reader" or key == "writer" or key == "timeout", "invalid_packet_fragments")
+        end
+        assert(Class.isInstance(fragments.envelope, FragmentEnvelope) and not fragments.envelope._closed
+            and not fragments.envelope._reader and fragments.envelope._messages == header
+            and fragments.envelope._fragments and not fragments.envelope._fragments._closed
+            and MessageHeader._inRange(fragments.typeId, 0, header._typeMaximum),
+            "invalid_packet_fragments")
+        assert(Class.isInstance(fragments.registry, FragmentRegistry) and not fragments.registry._closed
+            and not fragments.registry._failed and Class.isInstance(fragments.output, RingBuffer)
+            and not fragments.output._closing and fragments.output ~= output and admission._capacity >= 2
+            and fragments.envelope._maximumBytes <= fragments.registry._maximumBytes
+            and fragments.envelope._maximumFragments <= fragments.registry._maximumFragments
+            and fragments.envelope._maximumFragmentBytes <= fragments.registry._maximumFragmentBytes
+            and fragments.envelope._fragments._blockMaximum <= fragments.registry._maximumBlockId,
+            "invalid_packet_fragments")
+        assert(Class.isInstance(fragments.reader, Reader) and not fragments.reader._disposed
+            and fragments.reader._maximumBytes >= fragments.registry._maximumBytes
+            and Class.isInstance(fragments.writer, Writer) and not fragments.writer._disposed,
+            "invalid_packet_fragments")
+        assert(FragmentReceiver._clock(fragments.timeout) and fragments.timeout > 0, "invalid_packet_fragments")
+        for index = 1, count do
+            assert(options.bindings[index].typeId ~= fragments.typeId, "duplicate_packet_fragment_type")
+        end
+    end
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
         _header = header, _admission = admission, _output = output, _bindings = {}, _frames = {},
         _stagedCount = 0, _stagedBytes = 0, _queueAttempts = 0, _maximumFrames = options.maximumFrames,
-        _maximumFrameBytes = options.maximumFrameBytes, _pending = false, _failed = false,
+        _maximumFrameBytes = options.maximumFrameBytes, _time = 0, _pending = false, _failed = false,
         _closed = false, _busy = false,
     }, PacketReceiver)
+    if fragments then
+        owner._fragments = { envelope = fragments.envelope, typeId = fragments.typeId,
+            registry = fragments.registry, output = fragments.output, reader = fragments.reader,
+            writer = fragments.writer, timeout = fragments.timeout, description = {
+                block = 0, parentType = 0, mode = "reliable", id = 0, totalBytes = 1, fragmentBytes = 1,
+                fragmentCount = 1, now = 0, deadline = 1,
+            } }
+    end
     local admitted = Budget.reserve(budget, {
-        items = 1 + count * 5 + options.maximumFrames, bytes = Limits.bootstrap():get("bootstrapDatagramBytes"),
+        items = 1 + count * 5 + options.maximumFrames + (fragments and 19 or 0),
+        bytes = Limits.bootstrap():get("bootstrapDatagramBytes"),
     })
     assert(admitted.ok, "packet_capacity_unavailable")
     owner._reservation = admitted.value
@@ -203,11 +260,101 @@ function PacketReceiver:_stageOutput(payload)
     return true
 end
 
+--- Validates one assembled body against its bound codec and exact input length.
+--- @param codec SyncCompiledCodec Selected parent codec.
+--- @param reader SyncByteReader Reader already reset to the complete body.
+--- @return boolean valid Whether the body has the expected canonical encoding.
+--- @return string? reason Stable codec or trailing-input refusal.
+function PacketReceiver._validateFragmentBody(codec, reader)
+    if not codec:skip(reader) then return false, reader:getError() or "packet_body_invalid" end
+    local result = reader:finish()
+    if not result.ok then return false, result.error end
+    return true
+end
+
+--- Validates and stages one exclusive fragment frame and its parent claim.
+--- @param reader SyncByteReader Authenticated packet body positioned after the outer type.
+--- @param now number Current compensated active time.
+--- @return boolean accepted Whether the complete packet was committed.
+--- @return string? reason Stable parse, validation or admission refusal.
+function PacketReceiver:_parseFragment(reader, now)
+    local profile, admission = self._fragments, self._admission
+    local parsed, parentType = profile.envelope:begin(reader)
+    if not parsed then return false, parentType end
+    local entry = self._bindings[parentType]
+    if not entry or (entry.mode ~= "ordered" and entry.mode ~= "reliable") then
+        profile.envelope:abort()
+        return false, "packet_invalid_fragment_parent"
+    end
+    local ok, block, index, count, _, stream, id, total, size, offset, length =
+        profile.envelope:finish(entry.mode)
+    if not ok then return false, block end
+    if stream ~= entry.stream then return false, "packet_wrong_stream" end
+    local finished = reader:finish()
+    if not finished.ok then return false, finished.error end
+    if now + profile.timeout > Limits.bootstrap():get("clockSeconds") then
+        return false, "invalid_fragment_deadline"
+    end
+    local claimed, status = admission:stageFragmentParent(entry.receiver, id, block, total)
+    if not claimed then return false, status end
+    local description = profile.description
+    description.block, description.parentType, description.mode, description.stream, description.id =
+        block, parentType, entry.mode, stream, id
+    description.totalBytes, description.fragmentBytes, description.fragmentCount, description.now, description.deadline =
+        total, size, count, now, now + profile.timeout
+    if status == "duplicate" then
+        local owner, slot = entry.receiver, id % entry.receiver._capacity + 1
+        if (entry.mode == "ordered" and (id < owner._next or owner._payloads[slot]))
+            or (entry.mode == "reliable" and owner._fragmentIds[slot] ~= id) then
+            local inspected, existing = profile.registry:inspect(description)
+            if inspected ~= "existing" and inspected ~= "completed" and inspected ~= "missing"
+                and inspected ~= "fragment_parent_pending_retirement" then return false, inspected end
+            if existing and existing._parts[index + 1]
+                and existing._parts[index + 1] ~= reader._input:sub(offset, offset + length - 1) then
+                return false, "conflicting_fragment"
+            end
+            return admission:commit()
+        end
+    end
+    local fragment, opened = profile.registry:open(description)
+    if not fragment then return false, opened end
+    if opened == "new" then self._newFragmentBlock = block end
+    if (opened == "new") ~= (status == "new") then return false, "packet_fragment_claim_invariant" end
+    local staged, reason = admission:stage(fragment, index, reader._input:sub(offset, offset + length - 1))
+    if not staged then return false, reason end
+    if not fragment._complete and fragment._admitted + fragment._pendingCount == fragment._count then
+        local prepared
+        prepared, reason = admission:prepareFragment(fragment, profile.output)
+        if not prepared then return false, reason end
+        local reset
+        reset, reason = profile.reader:reset((fragment:peekCompletion()))
+        if not reset then return false, reason end
+        local called, valid
+        called, valid, reason = pcall(PacketReceiver._validateFragmentBody, entry.codec, profile.reader)
+        local cleared, clearReason = profile.reader:reset("")
+        if not cleared then return false, clearReason end
+        if not called then error(valid, 0) end
+        if not valid then return false, reason end
+        reset, reason = profile.writer:reset()
+        if not reset then return false, reason end
+        local written
+        written, reason = self._header:write(profile.writer, entry.mode, parentType, stream, id)
+        if not written then return false, reason end
+        local prefix
+        prefix, reason = profile.writer:finish()
+        if not prefix then return false, reason end
+        prepared, reason = fragment:prefixCompletion(prefix)
+        if not prepared then return false, reason end
+    end
+    return admission:commit()
+end
+
 --- Parses and stages every complete frame in an already authenticated packet body.
 --- @param reader SyncByteReader Exclusively borrowed bounded body reader.
+--- @param now number Current compensated active time.
 --- @return boolean accepted Whether all frames and the packet acknowledgement were admitted.
 --- @return string? reason Stable malformed, profile or admission refusal.
-function PacketReceiver:_parse(reader)
+function PacketReceiver:_parse(reader, now)
     local count = 0
     while reader:getPosition() <= reader._limit do
         count = count + 1
@@ -215,6 +362,10 @@ function PacketReceiver:_parse(reader)
         local start = reader:getPosition()
         local accepted, typeId = self._header:readType(reader)
         if not accepted then return false, typeId end
+        if self._fragments and typeId == self._fragments.typeId then
+            if count ~= 1 then return false, "packet_fragment_mixed" end
+            return self:_parseFragment(reader, now)
+        end
         local entry = self._bindings[typeId]
         if not entry then return false, "packet_unknown_type" end
         local deliveryOk, stream, id = self._header:readDelivery(reader, entry.mode)
@@ -257,13 +408,22 @@ end
 --- The caller must independently verify protection, routing, packet kind and peer authorization.
 --- @param reader SyncByteReader Exclusively borrowed body slice; its entire input remains caller-accounted.
 --- @param sequence any Packet sequence already validated against the selected packet profile.
+--- @param now number? Compensated active time; defaults to the previous observation.
 --- @return boolean accepted Whether the packet was admitted or already accepted.
 --- @return string status new, duplicate, or a stable refusal.
 --- @return string? original Original refusal when rollback must be retried.
-function PacketReceiver:receive(reader, sequence)
+function PacketReceiver:receive(reader, sequence, now)
     if self._closed or self._failed then return false, "packet_receiver_closed" end
     if self._busy or self._pending then return false, "packet_receiver_in_use" end
     assert(Class.isInstance(reader, Reader), "invalid_packet_reader")
+    if self._fragments then
+        if reader == self._fragments.reader then return false, "packet_fragment_reader_in_use" end
+        if now == nil then now = self._time end
+        if not FragmentReceiver._clock(now) or now < self._time then return false, "invalid_fragment_time" end
+        self._time = now
+    else
+        now = 0
+    end
     if not reader:ok() then return false, reader:getError() end
     if self._header._closed then return false, "packet_header_closed" end
     if reader:getBitOffset() ~= 0 then reader:reject(); return false, reader:getError() end
@@ -274,23 +434,43 @@ function PacketReceiver:receive(reader, sequence)
     local accepted, status = self._admission:begin(sequence)
     if not accepted or status == "duplicate" then return accepted, status end
     self._pending, self._busy = true, true
-    local called, success, reason = pcall(PacketReceiver._parse, self, reader)
+    local called, success, reason = pcall(PacketReceiver._parse, self, reader, now)
     self._busy = false
     if called and success then
         self._pending = false
+        self._newFragmentBlock = nil
         self._queueTail, self._queueCount, self._queueBytes, self._queueAttempts = nil, nil, nil, 0
         self:_clearFrames()
         return true, "new"
     end
     if not called then self._failed, reason = true, "packet_internal_error"
-    elseif self._admission._failed then self._failed = true end
+    elseif self._admission._failed or (self._fragments and self._fragments.registry._failed) then
+        self._failed = true
+    end
     if reader:ok() then reader:reject() end
     self:_rollbackOutput()
     self:_clearFrames()
-    local aborted = self._admission:abort()
+    local aborted = self:_abortPending()
     if not aborted then return false, "packet_rollback_failed", reason end
     self._pending = false
     return false, reason
+end
+
+--- Rolls back admission before retiring any identity opened by this packet.
+--- @return boolean aborted Whether all uncommitted packet state was retired.
+function PacketReceiver:_abortPending()
+    if self._admission._sequence ~= nil then
+        local aborted = self._admission:abort()
+        if not aborted then return false end
+    end
+    if self._newFragmentBlock ~= nil then
+        if not self._admission._failed then
+            local discarded = self._fragments.registry:discardEmpty(self._newFragmentBlock)
+            if not discarded then return false end
+        end
+        self._newFragmentBlock = nil
+    end
+    return true
 end
 
 --- Retries rollback after a receive returned packet_rollback_failed.
@@ -300,7 +480,7 @@ function PacketReceiver:abort()
     if self._closed then return false, "packet_receiver_closed" end
     if self._busy then return false, "packet_receiver_in_use" end
     if not self._pending then return false, "packet_not_pending" end
-    local aborted = self._admission:abort()
+    local aborted = self:_abortPending()
     if not aborted then return false, "packet_rollback_failed" end
     self._pending = false
     return true
@@ -320,7 +500,8 @@ end
 --- Releases copied mappings, diagnostics and scratch accounting without closing borrowed owners.
 --- @return nil
 function PacketReceiver:_retire()
-    self._header, self._admission, self._output, self._bindings, self._frames = nil, nil, nil, nil, nil
+    self._header, self._admission, self._output, self._bindings, self._frames, self._fragments =
+        nil, nil, nil, nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "packet_reservation_release_failed")

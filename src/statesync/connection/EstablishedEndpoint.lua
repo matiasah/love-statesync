@@ -152,7 +152,7 @@ function EstablishedEndpoint:_dispatch(datagram, source)
     for index = 1, self._capacity do
         local connection = self._connections[index]
         if connection and EstablishedEndpoint._matches(datagram, offset, length, connection._receiver._token) then
-            local accepted, status = connection:receive(datagram, source)
+            local accepted, status = connection:receive(datagram, source, self._time)
             if accepted then return true end
             if status == "packet_rollback_failed" then
                 local aborted, reason = connection:abortReceive()

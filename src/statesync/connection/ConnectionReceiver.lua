@@ -117,10 +117,11 @@ end
 --- Verifies routing and authentication before touching a connected header or acknowledgement.
 --- @param datagram any Candidate complete immutable datagram.
 --- @param source any Candidate immutable remote address.
+--- @param now number? Compensated active time for optional fragment admission.
 --- @return boolean accepted Whether the packet was admitted or already accepted.
 --- @return string status new, duplicate, or a stable refusal.
 --- @return integer|string|nil detail Newly acknowledged packet count, or original rollback refusal.
-function ConnectionReceiver:_receive(datagram, source)
+function ConnectionReceiver:_receive(datagram, source, now)
     if type(datagram) ~= "string" or #datagram > self._maximumBytes then return false, "invalid_connected_datagram" end
     if not Address.isAddress(source) or source.key ~= self._peer.key then return false, "connection_peer_mismatch" end
     local kind, tokenOffset, tokenLength, payloadOffset = Envelope.inspect(datagram)
@@ -145,7 +146,7 @@ function ConnectionReceiver:_receive(datagram, source)
     end
     local valid, failure = self._tracker:validateAcknowledgement(self._header)
     if not valid then return false, failure end
-    local accepted, status, original = self._packets:receive(self._reader, sequence)
+    local accepted, status, original = self._packets:receive(self._reader, sequence, now)
     if not accepted then
         if self._packets._failed then self._failed = true end
         return false, status, original
@@ -155,17 +156,18 @@ function ConnectionReceiver:_receive(datagram, source)
     return true, status, count
 end
 
---- Processes one established data datagram without reading from a transport or advancing time.
+--- Processes one established data datagram without reading from a transport.
 --- @param datagram any Candidate complete immutable datagram.
 --- @param source any Candidate immutable remote address.
+--- @param now number? Compensated active time; defaults to the packet receiver's last observation.
 --- @return boolean accepted Whether the packet was admitted or already accepted.
 --- @return string status new, duplicate, or a stable refusal.
 --- @return integer|string|nil detail Newly acknowledged packet count, or original rollback refusal.
-function ConnectionReceiver:receive(datagram, source)
+function ConnectionReceiver:receive(datagram, source, now)
     if self._closed or self._failed then return false, "connection_receiver_closed" end
     if self._busy or self._packets._pending then return false, "connection_receiver_in_use" end
     self._busy = true
-    local called, accepted, status, detail = pcall(ConnectionReceiver._receive, self, datagram, source)
+    local called, accepted, status, detail = pcall(ConnectionReceiver._receive, self, datagram, source, now)
     self._busy = false
     if not called then self._failed = true; return false, "connection_receiver_internal_error" end
     return accepted, status, detail

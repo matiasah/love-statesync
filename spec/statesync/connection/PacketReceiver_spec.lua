@@ -21,12 +21,17 @@ local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
 local SequencedWindow = require("statesync.connection.SequencedWindow")
 local PacketReceiver = require("statesync.connection.PacketReceiver")
+local FragmentHeader = require("statesync.connection.FragmentHeader")
+local FragmentEnvelope = require("statesync.connection.FragmentEnvelope")
+local FragmentRegistry = require("statesync.connection.FragmentRegistry")
 
 --- Registers integrated message-body and admission cases.
 --- @return nil
 describe("PacketReceiver", function()
     local budget, schema, binding, reader, writer, header, acks, admission, reliable, ordered, receiver, output, sequenced
     local firstCodec, secondCodec, thirdCodec, fourthCodec, declarations, release, udpOwners
+    local fragmentHeader, fragmentEnvelope, fragmentRegistry, fragmentOutput, fragmentReader, fragmentWriter
+    local fragmentSchema, fragmentBinding
 
     --- Creates selected codecs and bounded receive owners.
     --- @return nil
@@ -66,6 +71,9 @@ describe("PacketReceiver", function()
         receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
             bindings = declarations, maximumFrames = 4, maximumFrameBytes = 16 })
         release = Reservation.release
+        fragmentHeader, fragmentEnvelope, fragmentRegistry, fragmentOutput, fragmentReader, fragmentWriter =
+            nil, nil, nil, nil, nil, nil
+        fragmentSchema, fragmentBinding = nil, nil
     end)
 
     --- Releases all owned resources after each case.
@@ -78,6 +86,18 @@ describe("PacketReceiver", function()
         assert.is_true(ordered:fail())
         assert.is_true(reliable:dispose())
         assert.is_true(ordered:dispose())
+        if fragmentOutput then
+            while fragmentOutput:pop() do end
+            assert.is_true(fragmentRegistry:fail(4))
+            fragmentRegistry:dispose()
+            assert.is_true(fragmentOutput:dispose().ok)
+            fragmentEnvelope:dispose()
+            fragmentHeader:dispose()
+            fragmentReader:dispose()
+            fragmentWriter:dispose()
+            fragmentBinding:dispose()
+            fragmentSchema:dispose()
+        end
         admission:dispose()
         assert.is_true(sequenced:dispose())
         while output:pop() do end
@@ -90,6 +110,135 @@ describe("PacketReceiver", function()
         schema:dispose()
         assert.equals(0, budget:getActiveReservations())
         assert.is_true(budget:dispose().ok)
+    end)
+
+    --- Replaces the ordinary fixture with a fragmented reliable two-byte body.
+    --- @return nil
+    local function enableFragments()
+        receiver:dispose()
+        assert.is_true(reliable:dispose())
+        reliable = ReliableReceiver:new({ budget = budget, capacity = 2, maximumBytes = 32,
+            maximumSequence = 255, enableFragmentation = true })
+        fragmentSchema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 2, maximumBytes = 256 })
+        fragmentSchema:message("Fragmented", "reliable"):field("first", T.uint8):field("second", T.uint8)
+        assert.is_true(fragmentSchema:freeze())
+        fragmentBinding = MessageBinding:new({ schema = fragmentSchema, budget = budget, maximumTypeId = 31,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ "ready", 1 }, { fragmentBinding:step(1) })
+        declarations[1].codec, declarations[1].receiver = assert(fragmentBinding:get(16)), reliable
+        fragmentHeader = FragmentHeader:new({ budget = budget, blockBits = 8, blockMaximum = 255,
+            indexBits = 4, indexMaximum = 15, countBits = 4, countMaximum = 15 })
+        fragmentEnvelope = FragmentEnvelope:new({ budget = budget, fragments = fragmentHeader, messages = header,
+            maximumBytes = 32, maximumFragments = 8, maximumFragmentBytes = 8 })
+        fragmentRegistry = FragmentRegistry:new({ budget = budget, capacity = 4, maximumBytes = 32,
+            maximumFragmentBytes = 8, maximumFragments = 8, maximumBlockId = 255 })
+        fragmentOutput = RingBuffer:new({ budget = budget, capacity = 1, maximumBytes = 0 })
+        fragmentReader = Reader:new({ budget = budget, maximumBytes = 32 })
+        fragmentWriter = Writer:new({ budget = budget, capacity = 16 })
+        receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
+            bindings = declarations, maximumFrames = 4, maximumFrameBytes = 16,
+            fragments = { envelope = fragmentEnvelope, typeId = 0, registry = fragmentRegistry,
+                output = fragmentOutput, reader = fragmentReader, writer = fragmentWriter, timeout = 10 } })
+    end
+
+    --- Builds one fragment of a reliable message body.
+    --- @param index integer Zero-based fragment index.
+    --- @param payload string Complete encoded body.
+    --- @return string bytes Packet body with one fragment frame.
+    local function fragmentBody(index, payload)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 0, nil, nil))
+        assert.is_true(fragmentEnvelope:write(writer, 0, index, 16, "reliable", nil, 0, payload, 1))
+        return writer:finish()
+    end
+
+    --- Reordered fragments become the same framed bytes as unfragmented delivery.
+    --- @return nil
+    it("validates and admits reordered fragmented parents before acknowledgement", function()
+        enableFragments()
+        assert.is_true(reader:reset(fragmentBody(1, "\97\98")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0, 1) })
+        assert.is_nil(fragmentOutput:pop())
+        assert.is_true(reader:reset(fragmentBody(0, "\97\98")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 1, 2) })
+        local block = assert(fragmentOutput:pop())
+        assert.is_true(reliable:fulfillFragment(0, 0, block))
+        assert.is_true(reader:reset(fragmentBody(0, "\99\98")))
+        assert.same({ false, "conflicting_fragment" }, { receiver:receive(reader, 2, 3) })
+        assert.same({ true, 1 }, { acks:getAck() })
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 0, nil, nil))
+        assert.is_true(fragmentEnvelope:write(writer, 1, 0, 16, "reliable", nil, 0, "\97\98", 1))
+        assert.is_true(reader:reset(writer:finish()))
+        assert.same({ false, "conflicting_fragment_parent" }, { receiver:receive(reader, 2, 3) })
+        local id, payload, lease, _, blockId = reliable:pop()
+        assert.equals(0, id)
+        assert.equals(0, blockId)
+        assert.equals("\16\0\97\98", payload)
+        assert.is_true(lease:release().ok)
+        assert.is_true(fragmentRegistry:complete(0))
+        assert.is_true(reader:reset(fragmentBody(0, "\97\98")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 2, 4) })
+        assert.is_nil(fragmentOutput:pop())
+    end)
+
+    --- A full completion queue rolls back a new block and permits an exact retry.
+    --- @return nil
+    it("does not acknowledge or leak a new block when completion output is full", function()
+        enableFragments()
+        assert.is_true(fragmentOutput:push(99, 0).ok)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 0, nil, nil))
+        assert.is_true(fragmentEnvelope:write(writer, 0, 0, 16, "reliable", nil, 0, "\97\98", 2))
+        local packet = writer:finish()
+        assert.is_true(reader:reset(packet))
+        assert.same({ false, "fragment_output_queue_full" }, { receiver:receive(reader, 0, 1) })
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.equals(0, fragmentRegistry._count)
+        assert.equals(99, fragmentOutput:pop())
+        assert.is_true(reader:reset(packet))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0, 1) })
+        assert.is_not_nil(fragmentOutput:pop())
+    end)
+
+    --- A failure retiring an empty block remains pending after packet rollback succeeds.
+    --- @return nil
+    it("retries newly opened block cleanup after packet rollback", function()
+        enableFragments()
+        assert.is_true(fragmentOutput:push(99, 0).ok)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 0, nil, nil))
+        assert.is_true(fragmentEnvelope:write(writer, 0, 0, 16, "reliable", nil, 0, "\97\98", 2))
+        assert.is_true(reader:reset(writer:finish()))
+        local discard = FragmentRegistry.discardEmpty
+        FragmentRegistry.discardEmpty = function() return false, "injected_cleanup_failure" end
+        local accepted, reason, original = receiver:receive(reader, 0, 1)
+        FragmentRegistry.discardEmpty = discard
+        assert.same({ false, "packet_rollback_failed", "fragment_output_queue_full" },
+            { accepted, reason, original })
+        assert.equals(1, fragmentRegistry._count)
+        assert.same({ false, 0 }, { acks:getAck() })
+        assert.is_true(receiver:abort())
+        assert.equals(0, fragmentRegistry._count)
+        assert.equals(99, fragmentOutput:pop())
+    end)
+
+    --- An invalid complete body cannot publish or acknowledge its final fragment.
+    --- @return nil
+    it("rolls back a final fragment when the assembled body is invalid", function()
+        enableFragments()
+        assert.is_true(reader:reset(fragmentBody(0, "\97\98\99")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0, 1) })
+        assert.is_true(reader:reset(fragmentBody(1, "\97\98\99")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 1, 2) })
+        assert.is_true(reader:reset(fragmentBody(2, "\97\98\99")))
+        assert.same({ false, "trailing_input" }, { receiver:receive(reader, 2, 3) })
+        assert.same({ true, 1 }, { acks:getAck() })
+        assert.is_nil(fragmentOutput:pop())
+        local block, status = fragmentRegistry:open({ block = 0, parentType = 16, mode = "reliable", id = 0,
+            totalBytes = 3, fragmentBytes = 1, fragmentCount = 3, now = 3, deadline = 13 })
+        assert.equals("existing", status)
+        assert.same({ 2, 3, 2, 0, false }, { block:getStatus() })
     end)
 
     --- Encodes a reliable message followed by an ordered boolean message.

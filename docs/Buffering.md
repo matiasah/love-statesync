@@ -53,9 +53,10 @@ completed-fragment queue bookkeeping; each completion queue separately reserves 
 The fragment identity registry reserves `1 + 10 * capacity` items; its block receivers
 charge their own metadata and actual staged, retained and completed bytes to the borrowed
 budget. Use a dedicated child budget when an independent aggregate limit is needed.
-The [unfragmented packet-body receiver](PacketLayer.md#implemented-unfragmented-packet-body-receiver)
-reserves fixed mapping/staging slots and a 1200-byte temporary-frame allowance; its
-borrowed output queue and reliable receive owners account retained frames separately.
+The [packet-body receiver](PacketLayer.md#implemented-packet-body-receiver)
+reserves fixed mapping/staging slots, 19 additional items when fragment admission is
+enabled, and a 1200-byte temporary-frame allowance; its borrowed output queue and reliable
+receive owners account retained frames separately.
 The [established-packet receiver](PacketLayer.md#implemented-established-packet-receiver)
 reserves one item and the token length plus 16 scratch bytes; its borrowed bounded reader
 accounts the entire datagram separately.

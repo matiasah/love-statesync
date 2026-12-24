@@ -472,14 +472,18 @@ end
 --- Passes one transport-delivered datagram through the selected verified receive path.
 --- @param datagram any Complete candidate datagram.
 --- @param source any Candidate remote address.
+--- @param now number? Compensated active time; defaults to the connection's last observation.
 --- @return boolean accepted Whether the packet was admitted or already accepted.
 --- @return string status New, duplicate or stable refusal.
 --- @return integer|string|nil detail Newly acknowledged packet count or rollback refusal.
-function EstablishedConnection:receive(datagram, source)
+function EstablishedConnection:receive(datagram, source, now)
     if self._closed or self._failed then return false, "established_connection_closed" end
     if self._busy then return false, "established_connection_in_use" end
+    if now == nil then now = self._time end
+    if not ReliableSender._clock(now) or now < self._time then return false, "invalid_reliable_time" end
+    self._time = now
     self._busy = true
-    local called, accepted, status, detail = pcall(self._receiver.receive, self._receiver, datagram, source)
+    local called, accepted, status, detail = pcall(self._receiver.receive, self._receiver, datagram, source, now)
     self._busy = false
     if not called then self._failed = true; return false, "established_connection_internal_error" end
     if self._receiver._failed then self._failed = true end

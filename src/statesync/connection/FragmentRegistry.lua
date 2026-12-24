@@ -154,6 +154,48 @@ function FragmentRegistry._clear(record)
         nil, nil, nil, nil, false
 end
 
+--- Finds a retained identity and a free slot without changing registry state.
+--- @param description SyncFragmentDescription Validated candidate identity.
+--- @return SyncFragmentRegistryRecord? record Matching identity, if retained.
+--- @return SyncFragmentRegistryRecord? free Available slot, if one exists.
+--- @return string? reason Conflicting block or parent identity.
+function FragmentRegistry:_find(description)
+    local free
+    for index = 1, self._capacity do
+        local record = self._records[index]
+        if record.block == description.block then
+            if not FragmentRegistry._matches(record, description) then return nil, nil, "conflicting_fragment_block" end
+            return record, free
+        elseif record.block ~= nil then
+            if record.mode == description.mode and record.stream == description.stream and record.id == description.id then
+                return nil, nil, "conflicting_fragment_parent"
+            end
+        elseif not free then
+            free = record
+        end
+    end
+    return nil, free
+end
+
+--- Inspects a validated identity without allocating a new block or advancing time.
+--- @param description any Candidate wire identity and active-time deadline.
+--- @return string status existing, completed, missing, pending retirement, or a stable refusal.
+--- @return SyncFragmentReceiver? receiver Borrowed receiver for an existing live block.
+function FragmentRegistry:inspect(description)
+    if self._closed or self._failed then return "fragment_registry_closed" end
+    if self._busy then return "fragment_registry_in_use" end
+    if not self:_valid(description) then return "invalid_fragment_description" end
+    if description.now < self._time then return "invalid_fragment_time" end
+    if description.block < self._floor then return "fragment_block_stale" end
+    local record, _, reason = self:_find(description)
+    if reason then return reason end
+    if not record then return "missing" end
+    if record.done then return "completed" end
+    if record.receiver._taken then return "fragment_parent_pending_retirement" end
+    if record.receiver._failed or record.receiver._closed then return "fragment_receiver_closed" end
+    return "existing", record.receiver
+end
+
 --- Resolves or creates one block after bounded identity and aggregate-budget admission.
 --- A returned receiver is borrowed and must be serialized with this registry.
 --- @param description any Validated wire identity and initial active-time deadline.
@@ -165,23 +207,14 @@ function FragmentRegistry:open(description)
     if not self:_valid(description) then return nil, "invalid_fragment_description" end
     if description.now < self._time then return nil, "invalid_fragment_time" end
     if description.block < self._floor then return nil, "fragment_block_stale" end
-    local free
-    for index = 1, self._capacity do
-        local record = self._records[index]
-        if record.block == description.block then
-            if not FragmentRegistry._matches(record, description) then return nil, "conflicting_fragment_block" end
-            if record.done then return nil, "fragment_parent_completed" end
-            if record.receiver._taken then return nil, "fragment_parent_pending_retirement" end
-            if record.receiver._failed or record.receiver._closed then return nil, "fragment_receiver_closed" end
-            self._time = description.now
-            return record.receiver, "existing"
-        elseif record.block ~= nil then
-            if record.mode == description.mode and record.stream == description.stream and record.id == description.id then
-                return nil, "conflicting_fragment_parent"
-            end
-        elseif not free then
-            free = record
-        end
+    local record, free, reason = self:_find(description)
+    if reason then return nil, reason end
+    if record then
+        if record.done then return nil, "fragment_parent_completed" end
+        if record.receiver._taken then return nil, "fragment_parent_pending_retirement" end
+        if record.receiver._failed or record.receiver._closed then return nil, "fragment_receiver_closed" end
+        self._time = description.now
+        return record.receiver, "existing"
     end
     if not free then return nil, "fragment_registry_full" end
     self._busy = true
