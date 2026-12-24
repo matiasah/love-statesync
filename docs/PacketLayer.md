@@ -1581,7 +1581,7 @@ datagrams, malformed input, and rejected packets are dropped without replies.
 | Method | Implemented contract |
 | --- | --- |
 | `register(connection)` | Borrow an open connection on the same transport, rejecting duplicate tokens, existing registrations and full capacity. |
-| `update(now, maximumDatagrams, maximumConnections, connectionWork)` | Retry pending receive rollback, drain at most 1–256 datagrams, then update at most `maximumConnections` registrations in round-robin order. Each connection receives 1–32 work units; bounded slot scans are additional. Returns `true, received, dropped, advanced` or `false, reason`. |
+| `update(now, maximumDatagrams, maximumConnections, connectionWork)` | Retry pending receive rollback, drain at most 1–256 datagrams, then update at most `maximumConnections` registrations in round-robin order. Each connection receives 1–32 work units; bounded slot scans are additional. Returns `true, received, dropped, advanced, drained` or `false, reason`. |
 | `unregister(connection)` | Remove a quiescent connection only after pending receive, packet, ACK, and reliable-send obligations have drained or terminal cleanup has finished. |
 | `dispose()` | Release endpoint resources after all registrations are removed; the borrowed transport remains open. Cleanup is retryable. |
 
@@ -1589,7 +1589,10 @@ datagrams, malformed input, and rejected packets are dropped without replies.
 errors and rollback failures are explicit; a pending rollback is retried before the next
 drain. An unexpected internal exception fences further registration and updates, while
 allowing registrations to be retired. A registration prevents connection disposal until
-removed. This router does not establish or authenticate peers, negotiate profiles, implement
+removed. `drained` is true only when a transport poll reports no datagram; exhausting
+the poll budget returns false, even if the last polled datagram emptied the queue.
+It is a point-in-time transport observation, not proof of per-peer packet progress or
+an automatic liveness decision. This router does not establish or authenticate peers, negotiate profiles, implement
 admission or anti-amplification, integrate liveness, or supply a complete endpoint.
 
 #### Implemented unreliable-sequenced filtering

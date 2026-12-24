@@ -175,6 +175,7 @@ end
 --- @return integer|string received Datagrams polled, or a stable refusal.
 --- @return integer? dropped Datagrams rejected or not routed.
 --- @return integer? advanced Connections advanced.
+--- @return boolean? drained Whether a transport poll confirmed no queued datagram.
 function EstablishedEndpoint:update(now, maximumDatagrams, maximumConnections, connectionWork)
     if self._closed or self._failed then return false, "established_endpoint_closed" end
     if self._busy then return false, "established_endpoint_in_use" end
@@ -185,11 +186,11 @@ function EstablishedEndpoint:update(now, maximumDatagrams, maximumConnections, c
         return false, "invalid_established_endpoint_work"
     end
     self._busy = true
-    local called, updated, received, dropped, advanced =
+    local called, updated, received, dropped, advanced, drained =
         pcall(EstablishedEndpoint._update, self, now, maximumDatagrams, maximumConnections, connectionWork)
     self._busy = false
     if not called then self._failed = true; return false, "established_endpoint_internal_error" end
-    return updated, received, dropped, advanced
+    return updated, received, dropped, advanced, drained
 end
 
 --- Tests a bounded positive integer without coercion.
@@ -210,9 +211,11 @@ end
 --- @return integer|string received Datagrams polled or refusal.
 --- @return integer? dropped Rejected datagrams.
 --- @return integer? advanced Connections advanced.
+--- @return boolean? drained Whether an empty transport poll was observed.
 function EstablishedEndpoint:_update(now, maximumDatagrams, maximumConnections, connectionWork)
     self._time = now
     local received, dropped, advanced = 0, 0, 0
+    local drained = false
     for index = 1, self._capacity do
         local connection = self._connections[index]
         if connection and connection._receiver._packets._pending then
@@ -224,6 +227,7 @@ function EstablishedEndpoint:_update(now, maximumDatagrams, maximumConnections, 
         local datagram, source, reason = self._transport:receive()
         if datagram == nil then
             if reason ~= nil then return false, reason end
+            drained = true
             break
         end
         if type(datagram) ~= "string" or #datagram > self._transport._maximumDatagramBytes then
@@ -246,7 +250,7 @@ function EstablishedEndpoint:_update(now, maximumDatagrams, maximumConnections, 
             advanced = advanced + 1
         end
     end
-    return true, received, dropped, advanced
+    return true, received, dropped, advanced, drained
 end
 
 --- Retires the endpoint after every registration is removed.
