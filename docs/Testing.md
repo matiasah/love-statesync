@@ -80,6 +80,9 @@ It does not test a fragment wire envelope, reassembly or shared send-queue ID al
 `spec/statesync/connection/FragmentReceiver_spec.lua` checks out-of-order assembly, atomic
 final-output admission, rollback, conflicting fragments, expiry, retryable cleanup and the
 full 256-KiB/1,024-fragment boundary with explicitly increased reservation capacity.
+`spec/statesync/connection/FragmentRegistry_spec.lua` checks bounded block and parent
+identity, conflicts, aggregate budget pressure, tombstone retirement and retryable
+terminal cleanup. It does not test a negotiated replay floor or a complete connection.
 `spec/statesync/connection/FragmentComposition_spec.lua` composes fragment identity fields,
 block send retention, packet references and reassembly through a lost/retried fragment on
 an in-memory datagram pair; it is not an endpoint or complete wire-envelope test.

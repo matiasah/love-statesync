@@ -1658,6 +1658,43 @@ fenced while a local send is pending.
 An admitted `ByteWriter:writeBytesSlice(payload, offset, length)` can copy the borrowed
 fragment into packet storage without making a temporary substring.
 
+### Implemented bounded fragment identity registry
+
+`statesync.connection.FragmentRegistry:new({ budget = budget, capacity = capacity,
+maximumBytes = bytes, maximumFragmentBytes = fragmentBytes, maximumFragments = fragments,
+maximumBlockId = maximum })` owns at most 1–256 block identities, including completed
+tombstones. It reserves `1 + 10 * capacity` metadata items; each block receiver makes
+separate fragment, assembled-output and metadata admissions against the borrowed
+items/bytes budget. Use a dedicated child budget for an independent aggregate byte
+ceiling. The registry does not close that budget.
+
+`open(description)` validates block and parent IDs, delivery mode and stream, fragment
+geometry and the initial active-time deadline. It creates a bounded receiver or returns
+the existing receiver when the wire identity and geometry agree. The description uses
+`block`, `parentType`, `mode`, `stream`, `id`, `totalBytes`, `fragmentBytes`,
+`fragmentCount`, `now` and `deadline`; omitted `stream` is required for reliable
+delivery. Conflicting block descriptions and two different retained blocks for the same
+parent identity are refused. A completed parent returns `fragment_parent_completed`
+instead of creating another receiver. Receivers are borrowed and must be serialized with
+the registry; the registry owns their retirement.
+
+After an aborted packet, `discardEmpty(block)` removes a block only if no fragment was
+retained and no transaction or completed output remains. After the completion queue
+consumer calls `take()`, `complete(block)` retires that receiver and retains its identity
+as a tombstone. `retireBefore(floor)` advances a monotonic block-ID floor and removes
+completed tombstones below it, refusing the entire operation if any such block is live.
+The connection must independently establish that this floor is replay-safe; the registry
+cannot infer that from packet ACKs. Blocks below it are rejected as stale, not recreated.
+Capacity exhaustion refuses new blocks instead of evicting obligations. After terminal
+connection failure, repeatedly call `fail(maximumWork)` to retire bounded retained
+identities; cleanup failures remain retryable. `dispose()` requires an empty registry.
+Before terminal cleanup, the connection must abort pending packet admissions and remove
+borrowed receiver references from completion queues.
+
+This identity registry does not parse or authenticate fragment envelopes, check complete
+message codecs, coordinate unfragmented parent IDs, choose a replay-safe floor, enforce
+deadlines automatically, or provide fragment scheduling or a connection endpoint.
+
 ### Implemented single-block fragment reassembly
 
 `statesync.connection.FragmentReceiver:new({ budget = budget, totalBytes = bytes,

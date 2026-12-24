@@ -150,7 +150,7 @@ adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive,
 bounded four-mode unfragmented established delivery and explicit keep-alive sends with host-authenticator send/receive paths,
 bounded routing of pre-established connections with explicit receive-drain observations,
-bounded fragment reassembly with pre-ACK validation access, packet-level fragment and completion-queue admission coordination, and sequenced-filter primitives,
+bounded fragment identity tracking and reassembly with pre-ACK validation access, packet-level fragment and completion-queue admission coordination, and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible entity projections, freeze,
 per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
