@@ -25,12 +25,15 @@ local BasicStiWorldEntity = require("statesync.world.BasicStiWorldEntity")
 --- @field readonly schema SyncSchema Frozen schema.
 --- @field readonly entities SyncEntityStore Live entity store.
 --- @field readonly operations SyncOperationRouter Local operation router.
---- @field private _systems table<integer, SyncWorldSystem> Ordered systems.
+--- @field readonly behaviourServices table<string, table> Borrowed behaviour services.
+--- @field readonly worldEntity table Designated world root entity.
+--- @field private _systems table<integer, table|false> Ordered system and phase entries.
 --- @field private _registrations table<integer, SyncSystemRegistration> Live registration handles.
 --- @field private _generation integer Next scheduler registration generation.
 --- @field private _pendingRemovals table<integer, boolean> Handles queued for removal.
---- @field private _dirty table<integer, boolean> Locally dirty entities.
---- @field private _dirtyChanges table<integer, table<string, boolean>> Locally dirty attribute names.
+--- @field private _dirty table<integer, boolean> Undrained dirty entities.
+--- @field private _dirtyAttributes table<integer, table<string, boolean>> Undrained dirty attributes.
+--- @field private _dirtyChanges table<integer, table<string, boolean>> Pending behaviour notifications.
 --- @field private _closed boolean Whether world work is fenced.
 --- @field private _reservation SyncReservation? Owned world resources.
 --- @diagnostic disable-next-line: assign-type-mismatch
@@ -70,6 +73,7 @@ function World.new(_self, options)
         _generation = 1,
         _pendingRemovals = {},
         _dirty = {},
+        _dirtyAttributes = {},
         _dirtyChanges = {},
         _closed = false,
     }, World)
@@ -101,9 +105,22 @@ end
 function World:_markDirty(entity, name)
     if entity and entity:isAlive() then
         self._dirty[entity.id] = true
+        self._dirtyAttributes[entity.id] = self._dirtyAttributes[entity.id] or {}
         self._dirtyChanges[entity.id] = self._dirtyChanges[entity.id] or {}
-        if name then self._dirtyChanges[entity.id][name] = true end
+        if name then
+            self._dirtyAttributes[entity.id][name] = true
+            self._dirtyChanges[entity.id][name] = true
+        end
     end
+end
+
+--- Removes pending changes when a store retires an entity.
+--- @param entity SyncEntity Retired entity handle.
+--- @return nil
+function World:_forgetDirty(entity)
+    self._dirty[entity.id] = nil
+    self._dirtyAttributes[entity.id] = nil
+    self._dirtyChanges[entity.id] = nil
 end
 
 --- Spawns one class instance.
@@ -130,9 +147,7 @@ end
 --- @return string? reason Stable removal reason.
 function World:despawn(entity)
     if self._closed then return false, "world_closed" end
-    local despawned, reason = self.entities:despawn(entity)
-    if despawned then self._dirty[entity.id] = nil end
-    return despawned, reason
+    return self.entities:despawn(entity)
 end
 
 --- Queues deferred despawn until a safe iteration boundary.
@@ -150,11 +165,7 @@ end
 --- @return string? reason Stable work refusal.
 function World:flushDespawns(maximum)
     if self._closed then return 0, "world_closed" end
-    local applied, reason = self.entities:flushDespawns(maximum)
-    if applied > 0 then
-        for id in next, self._dirty do self._dirty[id] = nil end
-    end
-    return applied, reason
+    return self.entities:flushDespawns(maximum)
 end
 
 --- Advances the world once through ordered systems.
@@ -188,7 +199,9 @@ function World:update(dt)
             end
         end
     end
-    for entityId, changes in next, self._dirtyChanges do
+    local changesToNotify = self._dirtyChanges
+    self._dirtyChanges = {}
+    for entityId, changes in next, changesToNotify do
         local entity = self.entities:get(entityId)
         if entity then
             for name, instance in next, entity._behaviours do
@@ -209,8 +222,6 @@ function World:update(dt)
             end
         end
     end
-    self._dirtyChanges = {}
-    self._dirty = {}
     return true
 end
 
@@ -259,8 +270,6 @@ function World:removeSystem(handle)
     return Result.failure("invalid_system_registration")
 end
 
---- Returns an independent list of dirty entity ids and clears the current change list.
---- @return integer[] ids Newly captured dirty entity ids.
 --- Executes a local atomic command through a staged scope.
 --- @param command table Command instance or plain table with execute(scope).
 --- @return SyncResult result Commit or explicit failure result.
@@ -282,7 +291,7 @@ function World:atomic(command)
     return scope:commit()
 end
 
---- Returns an independent list of dirty entity ids and clears the current change list.
+--- Drains dirty entity ids and their replication attribute records.
 --- @return integer[] ids Newly captured dirty entity ids.
 function World:takeDirty()
     local ids = {}
@@ -291,8 +300,17 @@ function World:takeDirty()
     end
     table.sort(ids)
     self._dirty = {}
-    self._dirtyChanges = {}
+    self._dirtyAttributes = {}
     return ids
+end
+
+--- Drains dirty attribute names by entity id without consuming behaviour notifications.
+--- @return table<integer, table<string, boolean>> changes Independent attribute-name sets.
+function World:takeDirtyChanges()
+    local changes = self._dirtyAttributes
+    self._dirty = {}
+    self._dirtyAttributes = {}
+    return changes
 end
 
 --- Fences and disposes owned world resources.
@@ -313,6 +331,9 @@ function World:dispose()
         self._reservation = nil
     end
     self._systems = {}
+    self._dirty = {}
+    self._dirtyAttributes = {}
+    self._dirtyChanges = {}
     return true
 end
 

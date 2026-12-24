@@ -14,9 +14,20 @@
   update its owner document only when it needs clarification, and record a canonical
   section plus verification evidence for each disposition.
 - Keep code, feature documentation, roadmap decisions and the README index aligned.
-  Keep the root README a concise introduction and documentation index, with a basic
-  separated entity/server/client flow; put detailed APIs and evidence in feature docs.
   Update feature status when planned behavior is implemented.
+- Treat the root `README.md` as the library's front page, not an implementation ledger:
+  - Introduce the library, who it is for, and the boundary between the library and a game.
+  - Include the simplest entity/server/client example and an easy way to run it. Prefer
+    implemented APIs; clearly label excerpts, omitted setup and any planned API sketches.
+  - Showcase the different demos with a short description, source links and launch
+    commands. Prefer short looping GIFs for moving entities or other animated behavior;
+    use screenshots for static demonstrations. Capture the real demos, store compact
+    media in the repository and link it with relative paths. Keep media accurate when the
+    demonstrated demo changes; do not commit intermediate frames or recording logs.
+  - Provide a grouped index into `docs/` so readers can find feature and setup guides.
+  - Keep implementation status and development instructions brief. Put detailed API
+    contracts, subsystem inventories, test evidence and progress reports in the relevant
+    feature, testing or roadmap documents instead of expanding the README with them.
 - World is a map-free namespace. Read [entity-backed environments](../docs/Maps.md),
   [world configuration](../docs/Worlds.md#construction-time-world-configuration) and
   [systems](../docs/Systems.md) for provisioning changes. All mapped entity classes and

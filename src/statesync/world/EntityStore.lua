@@ -148,6 +148,7 @@ function EntityStore:despawn(entity)
             self._entities[index] = false
             self._count = self._count - 1
             entity:_retire()
+            self._world:_forgetDirty(entity)
             return true
         end
     end

@@ -1,6 +1,12 @@
 # Replication
 
-> **Status: plan.** `Player` and other names in examples are demo code.
+> **Status: mostly planned.** `PendingChanges` provides bounded per-view dirty-slot and
+> packet-outcome bookkeeping; `AttributeCodec` handles audience-checked value payloads.
+> `ReplicaStore` holds isolated, generation- and exposure-fenced replica values.
+> A separate [fixed-owner development runtime](FixedReplicaRuntime.md) now connects complete
+> public snapshots, validated client proposals and fixed server links over loopback UDP.
+> The general session, baseline/delta, scope and cluster runtime below remains planned.
+> `Player` and other names in examples are demo code.
 
 Replication keeps each client's mirror of the world close to the server's state, using as
 little bandwidth as the link allows. It decides **what** each peer sees (scope), **which**
@@ -134,6 +140,23 @@ For each peer, each entity in scope has a small **view** record.
   peer until it is acknowledged.
 
 ## Loss-tolerant deltas
+
+The standalone `statesync.replication.PendingChanges` primitive tracks selected attribute
+slots for one view. Callers mark changes, reserve a packet record with `begin`, commit it
+only after transport acceptance (or cancel it), and resolve authenticated packet outcomes.
+It retains no entity values and does not implement scope, authorization, encoding, or
+cluster authority. Callers must fence and retire it on visibility or identity changes.
+`World:takeDirtyChanges()` drains coalesced entity-id/attribute-name sets, independently
+of behaviour notifications. These records persist across world ticks, but do not include
+lifecycle events; one future replication owner must fan them out to interested peers.
+`AttributeCodec` encodes or decodes an ordered selection of schema slots with an explicit
+owner/other/server audience and initial/change phase. It encodes values only: callers must
+bind the slot selection, identity, exposure revision, and recipient authorization to their
+authenticated framing before sending or applying a payload.
+`ReplicaStore` accepts complete initial payloads and subsequent changes for one world
+epoch, validates identities and installed exposure revisions, and orders changes per
+attribute. It does not negotiate or change exposure; an exposure change requires a
+separately coordinated rebaseline. It does not yet install a `client.world`.
 
 State is not sent reliably. Instead the server remembers what each packet carried and reacts
 to the connection's notifications (the Tribes and Unreal approach).

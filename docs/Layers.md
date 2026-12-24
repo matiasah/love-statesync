@@ -5,7 +5,11 @@
 > routing-envelope, connected-header, message/fragment headers, fragment-envelope framing,
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association,
-> round-trip estimation, adaptive send-budget, explicit liveness tracking, receive-side
+> round-trip estimation, adaptive send-budget, per-view replication change bookkeeping,
+> audience-checked attribute payloads and bounded per-attribute-ordered replica storage,
+> and a [fixed-owner loopback replication runtime](FixedReplicaRuntime.md) with validated
+> client proposals, atomic complete snapshots and separate server links,
+> explicit liveness tracking, receive-side
 > acknowledgement-window, reliable sender/block retention, transactional ordered/unordered receive retention,
 > bounded four-mode established delivery, optional fragment admission with bounded completion dispatch and terminal receive cleanup,
 > bounded routing of pre-established connections,

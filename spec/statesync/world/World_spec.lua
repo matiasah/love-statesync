@@ -3,6 +3,7 @@
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Class = require("statesync.core.Class")
+local Behaviour = require("statesync.world.Behaviour")
 local System = require("statesync.world.System")
 local World = require("statesync.world.World")
 local Schema = require("statesync.schema.Schema")
@@ -67,6 +68,75 @@ describe("World", function()
         assert.equals(1, world.entities:getCount())
         assert.is_true(second:isAlive())
         assert.is_false(first:isAlive())
+    end)
+
+    --- Dirty attribute records remain available after world updates until drained.
+    --- @return nil
+    it("retains and coalesces changed attributes across world updates", function()
+        local player = assert(world:spawn(schema:getEntityClass("Player")))
+        assert.is_true(player:set("health", 90))
+        assert.is_true(world:update(1 / 30))
+        assert.is_true(player:set("name", 4))
+        assert.is_true(world:update(1 / 30))
+        assert.same({ [player.id] = { health = true, name = true } }, world:takeDirtyChanges())
+        assert.same({}, world:takeDirtyChanges())
+        assert.same({}, world:takeDirty())
+    end)
+
+    --- Deferred despawn must not discard other entities' undrained changes.
+    --- @return nil
+    it("preserves unrelated changes when a deferred despawn is flushed", function()
+        local entityClass = schema:getEntityClass("Player")
+        local first = assert(world:spawn(entityClass))
+        local second = assert(world:spawn(entityClass))
+        assert.is_true(first:set("health", 80))
+        assert.is_true(second:set("health", 70))
+        assert.is_true(world:despawnDeferred(first))
+        assert.equals(1, world:flushDespawns(1))
+        assert.same({ [second.id] = { health = true } }, world:takeDirtyChanges())
+    end)
+
+    --- Direct store retirement also drops the retired entity's pending changes.
+    --- @return nil
+    it("forgets changes when entities retire through the store", function()
+        local entity = assert(world:spawn(schema:getEntityClass("Player")))
+        assert.is_true(entity:set("health", 50))
+        assert.is_true(world.entities:despawn(entity))
+        assert.same({}, world:takeDirtyChanges())
+    end)
+
+    --- Draining replication changes must not suppress behaviour notifications.
+    --- @return nil
+    it("keeps behaviour notifications independent of dirty drains", function()
+        assert.is_true(world:dispose())
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumEntityClasses = 2,
+            maximumFields = 4, maximumBytes = 4096, maximumOperations = 4, poolSize = 1 })
+        local calls = 0
+        --- @class SyncDirtyBehaviour:SyncBehaviour
+        local Probe = Class.define("DirtyBehaviour", Behaviour)
+        --- Changes the observed value once while a notification is dispatched.
+        --- @param changes table<string, boolean> Changed attributes.
+        --- @return nil
+        function Probe:onStateChanged(changes)
+            if changes.health then
+                calls = calls + 1
+                if calls == 1 then self.context.entity:set("health", 80) end
+            end
+        end
+        local entityClass = schema:entityClass("Player")
+            :attribute("health", T.uint16, { default = 100 })
+            :behaviour("observer", Probe, { role = "authority", observes = { "health" } })
+        assert.is_true(schema:freeze())
+        world = World:new({ budget = budget, name = "default", schema = schema, maximumEntities = 8 })
+        local entity = assert(world:spawn(entityClass))
+        assert.is_true(entity:set("health", 90))
+        assert.same({ [entity.id] = { health = true } }, world:takeDirtyChanges())
+        assert.is_true(world:update(1 / 30))
+        assert.equals(1, calls)
+        assert.same({ [entity.id] = { health = true } }, world:takeDirtyChanges())
+        assert.is_true(world:update(1 / 30))
+        assert.equals(2, calls)
     end)
 
     --- A system exception is isolated and does not escape the world update.

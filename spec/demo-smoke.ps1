@@ -42,7 +42,7 @@ function Stop-DemoTree([int]$processId) {
 }
 
 try {
-    foreach ($name in @("memory", "threads")) {
+    foreach ($name in @("memory", "threads", "two-servers")) {
         $demo = Start-Demo $name
         $processes += $demo.Process
         Wait-Demo $demo

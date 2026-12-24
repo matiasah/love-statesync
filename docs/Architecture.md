@@ -84,6 +84,13 @@ session and replication layers.
 
 ## Required and optional parts
 
+An executable [fixed-owner replica development profile](FixedReplicaRuntime.md) is composed
+by the top-level `ReplicaServer.lua` and `ReplicaClient.lua`. Its `SnapshotStream`,
+`StaticTopology` and `ClientWritePolicy` primitives remain in `replication/`; the explicit
+loopback-only borrowed-transport adapter is `session/DevelopmentEndpoint.lua`. Lower layers
+do not import either composition root or cluster code. This bounded static profile does not
+implement the general lifecycle or cluster ownership contracts shown in the target graph.
+
 A standalone server with one default world is the baseline. Multiple worlds are a core
 capability and do not require clustering or STI. Everything marked optional is a separate
 module that the layers below it never require, and that is not loaded unless it is asked for.

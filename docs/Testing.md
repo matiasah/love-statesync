@@ -3,8 +3,25 @@
 > **Status: initial harness and bounded L1 conditioner qualification implemented; most
 > acceptance remains planned.** The local LÖVE/Busted runner, failure probes,
 > runtime/class/layer specs and documentation CI exist.
-> A toolchain container fixture exists; external-service suites and the state-sync runtime
+> A toolchain container fixture exists. The bounded
+> [fixed-owner loopback replica runtime](FixedReplicaRuntime.md) has executable tests and a
+> two-server/ten-client UDP demo; external-service suites and the general cluster runtime
 > do not exist yet.
+
+## Fixed-owner replica runtime
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\run.ps1 -Spec spec\statesync\replication
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\two-servers\run.ps1 -SmokeTest
+```
+
+The focused tests exercise atomic snapshot installation, generation fencing, capacity
+refusal, explicit source/owner assignments, policy rejection, loss/reordering and no
+server-simulated movement. The real UDP demo checks exact final convergence for all ten
+players in both servers and all ten independent clients. `spec\demo-smoke.ps1` includes
+this demo alongside the existing positive and intentionally failing no-server checks.
+These tests qualify the fixed loopback development profile, not secure admission or
+general L4/L5 completion.
 
 ## L3-to-L1 integration matrix
 

@@ -4,6 +4,13 @@
         {
             "type": "node-terminal",
             "request": "launch",
+            "name": "Love StateSync: Demo: two servers / ten client-controlled players",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\two-servers\\run.ps1\"",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
             "name": "Love StateSync: Demo: threaded UDP",
             "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\threads\\run.ps1\"",
             "cwd": "${workspaceFolder}"
