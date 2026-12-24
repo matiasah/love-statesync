@@ -3,6 +3,7 @@
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Reservation = require("statesync.core.Reservation")
+local RingBuffer = require("statesync.core.RingBuffer")
 local Reader = require("statesync.codec.ByteReader")
 local Writer = require("statesync.codec.ByteWriter")
 local MemoryNetwork = require("statesync.transport.MemoryNetwork")
@@ -14,11 +15,68 @@ local MessageHeader = require("statesync.connection.MessageHeader")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
 local SequencedWindow = require("statesync.connection.SequencedWindow")
+local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 local PacketAdmission = require("statesync.connection.PacketAdmission")
 
 --- Registers an in-memory packet admission integration case.
 --- @return nil
 describe("Coalesced packet admission", function()
+    --- A final fragment cannot publish another reliable frame or its packet ACK early.
+    --- @return nil
+    it("atomically admits fragments with other reliable frames", function()
+        local budget = Budget:new({ limits = Limits:new({ items = 128, bytes = 32 }) })
+        local acks = AckWindow:new({ budget = budget, width = 8, maximum = 255 })
+        local admission = PacketAdmission:new({ budget = budget, acknowledgements = acks, maximumOwners = 2 })
+        local fragments = FragmentReceiver:new({ budget = budget, totalBytes = 4, fragmentBytes = 2,
+            maximumFragments = 2, now = 0, deadline = 10 })
+        local reliable = ReliableReceiver:new({ budget = budget, capacity = 1, maximumBytes = 1,
+            maximumSequence = 255 })
+        local output = RingBuffer:new({ budget = budget, capacity = 1, maximumBytes = 4 })
+
+        assert.same({ true, "new" }, { admission:begin(0) })
+        assert.same({ true, "new" }, { admission:stage(fragments, 0, "ab") })
+        assert.is_true(admission:commit())
+        assert.same({ true, 0 }, { acks:getAck() })
+
+        assert.same({ true, "new" }, { admission:begin(1) })
+        assert.same({ true, "new" }, { admission:stage(fragments, 1, "cd") })
+        assert.same({ true, "new" }, { admission:stage(reliable, 0, "x") })
+        assert.is_false(admission:stage(reliable, 1, "y"))
+        assert.is_true(admission:abort())
+        assert.same({ 1, 2, 2, 0, false }, { fragments:getStatus() })
+        assert.same({ true, 0 }, { acks:getAck() })
+
+        assert.same({ true, "new" }, { admission:begin(1) })
+        assert.same({ true, "new" }, { admission:stage(reliable, 0, "x") })
+        assert.same({ true, "new" }, { admission:stage(fragments, 1, "cd") })
+        assert.same({ false, "fragment_output_not_ready" }, { admission:commit() })
+        assert.same({ true, 0 }, { acks:getAck() })
+        assert.same({ nil, nil, nil, "reliable_receiver_in_use" }, { reliable:pop() })
+        assert.is_true(output:push(false, 0).ok)
+        assert.is_true(fragments:prepareCompletion())
+        assert.is_true(admission:commit())
+        assert.same({ true, 1 }, { acks:getAck() })
+        local payload, lease = fragments:take()
+        assert.equals("abcd", payload)
+        assert.is_false(output:pop())
+        assert.is_true(output:push(payload, #payload).ok)
+        assert.equals("abcd", output:pop())
+        assert.is_true(lease:release().ok)
+        local id
+        id, payload, lease = reliable:pop()
+        assert.equals(0, id)
+        assert.equals("x", payload)
+        assert.is_true(lease:release().ok)
+
+        admission:dispose()
+        assert.is_true(fragments:dispose())
+        assert.is_true(reliable:dispose())
+        assert.is_true(output:dispose().ok)
+        acks:dispose()
+        assert.equals(0, budget:getActiveReservations())
+        assert.is_true(budget:dispose().ok)
+    end)
+
     --- A full ordered queue must not expose or acknowledge a staged reliable message.
     --- @return nil
     it("rolls back all reliable obligations before retrying the same packet", function()

@@ -8,6 +8,7 @@ local AckWindow = require("statesync.connection.AckWindow")
 local ReliableReceiver = require("statesync.connection.ReliableReceiver")
 local OrderedWindow = require("statesync.connection.OrderedWindow")
 local SequencedWindow = require("statesync.connection.SequencedWindow")
+local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 
 --- @class SyncPacketAdmissionOptions
 --- @field budget SyncBudget Borrowed items accounting scope.
@@ -19,7 +20,7 @@ local SequencedWindow = require("statesync.connection.SequencedWindow")
 --- @field protected logger SyncLogger? Owned diagnostic handle.
 --- @field private _reservation SyncReservation? Owned fixed metadata reservation.
 --- @field private _acknowledgements SyncAckWindow? Borrowed acknowledgement window.
---- @field private _owners table<integer, SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|false>? Participants.
+--- @field private _owners table<integer, SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|SyncFragmentReceiver|false>? Owners.
 --- @field private _capacity integer Maximum participants in one packet.
 --- @field private _count integer Number of open participant transactions.
 --- @field private _sequence integer? Packet sequence being staged.
@@ -82,6 +83,7 @@ function PacketAdmission._class(owner)
     if Class.isInstance(owner, ReliableReceiver) then return ReliableReceiver end
     if Class.isInstance(owner, OrderedWindow) then return OrderedWindow end
     if Class.isInstance(owner, SequencedWindow) then return SequencedWindow end
+    if Class.isInstance(owner, FragmentReceiver) then return FragmentReceiver end
 end
 
 --- Classifies an authenticated packet before staging its frames.
@@ -98,12 +100,12 @@ function PacketAdmission:begin(sequence)
     return true, "new"
 end
 
---- Stages one reliable, ordered or sequenced identity in its matching receive owner.
+--- Stages one reliable, ordered, sequenced or fragmented identity in its matching receive owner.
 --- Each owner is exclusively borrowed until commit or successful abort.
---- Sequenced payloads must be separately admitted before commit.
---- @param owner SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow Target receive owner.
---- @param id any Delivery sequence for that owner.
---- @param payload any Complete immutable retained message bytes, or nil for sequenced identities.
+--- Sequenced payloads and completed-fragment output queues must be separately admitted before commit.
+--- @param owner SyncReliableReceiver|SyncOrderedWindow|SyncSequencedWindow|SyncFragmentReceiver Target receive owner.
+--- @param id any Delivery sequence or zero-based fragment index for that owner.
+--- @param payload any Complete immutable message or fragment bytes, or nil for sequenced identities.
 --- @return boolean accepted Whether the identity was valid, including duplicates or stale values.
 --- @return string status new, duplicate, stale, or a stable refusal.
 function PacketAdmission:stage(owner, id, payload)
@@ -151,6 +153,10 @@ function PacketAdmission:commit()
         if owner._closed or owner._failed or owner._busy or owner._aborting or owner._rejected or not owner._staging then
             self._failed = true
             return false, "packet_admission_owner_changed"
+        end
+        if PacketAdmission._class(owner) == FragmentReceiver
+            and owner._admitted + owner._pendingCount == owner._count and not owner._output then
+            return false, "fragment_output_not_ready"
         end
     end
     self._busy = true
