@@ -18,6 +18,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field maximumFields integer? Maximum fields or attributes per declaration, 0 through 64; defaults to 16.
 --- @field maximumComponents integer? Maximum component definitions, 0 through 256; defaults to 32.
 --- @field maximumEntityClasses integer? Maximum entity definitions, 0 through 256; defaults to 32.
+--- @field maximumOperations integer? Maximum operations per owner and resolved entity, 0 through 64; defaults to 16.
 --- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
 --- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
 --- @field maxStreams integer? Total stream count including control; defaults to 4096.
@@ -34,6 +35,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
 --- @field private _maximumEntityClasses integer Maximum number of entity declarations.
+--- @field private _maximumOperations integer Maximum direct or resolved operations per declaration.
 --- @field private _maximumBytes integer Reserved logical declaration/format bytes.
 --- @field private _usedBytes integer Logical name and format bytes currently declared.
 --- @field private _poolSize integer Number of entity-pool stream slots.
@@ -75,7 +77,8 @@ function Schema:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_schema_options")
     for key in next, options do
         assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
-            or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumBytes" or key == "poolSize"
+            or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumOperations"
+            or key == "maximumBytes" or key == "poolSize"
             or key == "maxStreams" or key == "logger",
             "invalid_schema_option")
     end
@@ -87,12 +90,14 @@ function Schema:new(options)
     local maximumFields = options.maximumFields
     local maximumComponents = options.maximumComponents
     local maximumEntityClasses = options.maximumEntityClasses
+    local maximumOperations = options.maximumOperations
     local maximumBytes = options.maximumBytes
     local poolSize, maxStreams = options.poolSize, options.maxStreams
     if maximumMessages == nil then maximumMessages = 32 end
     if maximumFields == nil then maximumFields = 16 end
     if maximumComponents == nil then maximumComponents = 32 end
     if maximumEntityClasses == nil then maximumEntityClasses = 32 end
+    if maximumOperations == nil then maximumOperations = 16 end
     if maximumBytes == nil then maximumBytes = 65536 end
     if poolSize == nil then poolSize = 0 end
     if maxStreams == nil then maxStreams = 4096 end
@@ -104,6 +109,8 @@ function Schema:new(options)
         "invalid_schema_component_capacity")
     assert(Schema._inRange(maximumEntityClasses, 0, Limits.bootstrap():get("schemaMessages")),
         "invalid_schema_entity_capacity")
+    assert(Schema._inRange(maximumOperations, 0, Limits.bootstrap():get("formatFields")),
+        "invalid_schema_operation_capacity")
     assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
         "invalid_schema_byte_capacity")
     assert(Schema._inRange(maxStreams, 1, 16777216), "invalid_stream_capacity")
@@ -114,7 +121,7 @@ function Schema:new(options)
     local owner = setmetatable({
         _budget = budget, _messages = {}, _components = {}, _entities = {}, _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
-        _maximumEntityClasses = maximumEntityClasses,
+        _maximumEntityClasses = maximumEntityClasses, _maximumOperations = maximumOperations,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
         _count = 0, _componentCount = 0, _entityCount = 0, _bindingCount = 0,
         _frozen = false, _closed = false, _busy = false,
@@ -283,7 +290,7 @@ function Schema:entityClass(name, base)
     assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
     local entityClass = EntityClass._create(self, name, self._entityCount + 1, base)
     local admitted = Budget.reserve(self._budget, {
-        items = 2 + 14 * self._maximumFields + entityClass._componentLimit,
+        items = 2 + 14 * self._maximumFields + entityClass._componentLimit + self._maximumOperations,
     })
     assert(admitted.ok, "entity_capacity_unavailable")
     entityClass._reservation = admitted.value
@@ -332,21 +339,47 @@ function Schema:getEntityClassCount()
     return self._entityCount
 end
 
+--- Prepares direct operation formats and collects their canonical stream names.
+--- @param owner SyncComponent|SyncEntityClass Declaration containing direct operations.
+--- @param formats table<SyncOperation, SyncFormat> Tentative operation format map.
+--- @param names string[] Tentative unique named streams.
+--- @param seen table<string, boolean> Tentative stream-name index.
+--- @return boolean usesEntity Whether an operation uses the entity-pool selector.
+function Schema._prepareOperations(owner, formats, names, seen)
+    local usesEntity = false
+    for index = 1, owner._operationCount do
+        local operation = owner._operations[index]
+        local format, stream = operation:_prepare()
+        formats[operation] = format
+        if stream == "entity" then
+            usesEntity = true
+        elseif stream and not seen[stream] then
+            seen[stream], names[#names + 1] = true, stream
+        end
+    end
+    return usesEntity
+end
+
 --- Builds tentative formats and the canonical stream map without mutating declarations.
 --- @return SyncFormat[] formats Tentative immutable positional formats in declaration order.
 --- @return SyncStreamMap streams Owned canonical stream map.
 --- @return SyncFormat[] componentFormats Tentative component formats in declaration order.
 --- @return SyncEntityResolvedAttributes[] entityAttributes Tentative resolved entity attributes.
 --- @return integer entityBytes Aggregate entity format bytes.
+--- @return table<SyncOperation, SyncFormat> operationFormats Tentative direct operation formats.
 function Schema:_prepareFreeze()
     local formats, names, seen, usesEntity = {}, {}, {}, false
-    local componentFormats = {}
+    local componentFormats, operationFormats = {}, {}
     local entityAttributes, entityBytes = {}, 0
     for index = 1, self._componentCount do
-        componentFormats[index] = self._components[index]:_prepareFormat()
+        local component = self._components[index]
+        componentFormats[index] = component:_prepareFormat()
+        if Schema._prepareOperations(component, operationFormats, names, seen) then usesEntity = true end
     end
     for index = 1, self._entityCount do
-        local resolved = self._entities[index]:_prepare(entityAttributes, self._maximumBytes - self._usedBytes - entityBytes)
+        local entityClass = self._entities[index]
+        if Schema._prepareOperations(entityClass, operationFormats, names, seen) then usesEntity = true end
+        local resolved = entityClass:_prepare(entityAttributes, self._maximumBytes - self._usedBytes - entityBytes)
         entityAttributes[index], entityBytes = resolved, entityBytes + resolved.bytes
     end
     for index = 1, self._count do
@@ -367,7 +400,7 @@ function Schema:_prepareFreeze()
         budget = self._budget, names = names, poolSize = self._poolSize,
         maxStreams = self._maxStreams, logger = self.logger,
     })
-    return formats, streams, componentFormats, entityAttributes, entityBytes
+    return formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats
 end
 
 --- Validates and freezes all message declarations atomically.
@@ -377,13 +410,15 @@ function Schema:freeze()
     assert(not self._busy, "schema_in_use")
     if self._frozen then return true end
     self._busy = true
-    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes = pcall(Schema._prepareFreeze, self)
+    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats =
+        pcall(Schema._prepareFreeze, self)
     self._busy = false
     if not prepared then error(formats, 0) end
     self._streamMap = streams
     for index = 1, self._count do self._messages[index]._format = formats[index] end
     for index = 1, self._componentCount do self._components[index]._format = componentFormats[index] end
     for index = 1, self._entityCount do self._entities[index]._resolved = entityAttributes[index] end
+    for operation, format in next, operationFormats do operation._format = format end
     self._usedBytes = self._usedBytes + entityBytes
     self._frozen = true
     return true

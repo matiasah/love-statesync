@@ -135,7 +135,10 @@ capture, whole-schema freeze failure, explicit unsupported-option rejection and 
 component admission cleanup. It does not test entity composition or manifest encoding.
 `spec/statesync/schema/EntityClass_spec.lua` checks resolved inheritance and composition,
 duplicate-field refusal, preflighted format-byte bounds, atomic freeze and retryable
-entity cleanup. It does not test live entities, generated replication messages or manifests.
+entity cleanup and reserved attribute names. It does not test live entities, generated replication messages or manifests.
+`spec/statesync/schema/Operation_spec.lua` checks typed component and entity operations,
+access, stream validation, inherited operation/attribute collision refusal and retryable
+cleanup. It does not exercise operation dispatch, message generation or a manifest.
 `spec/statesync/schema/MessageBinding_spec.lua` checks bounded incremental binding,
 declaration-order IDs, independent codecs, profile refusal, atomic publication and
 cleanup retry. It does not test binding from remote manifests.

@@ -3,6 +3,7 @@
 local Class = require("statesync.core.Class")
 local Format = require("statesync.codec.Format")
 local Component = require("statesync.schema.Component")
+local Operation = require("statesync.schema.Operation")
 
 --- @class SyncEntityResolvedAttributes
 --- @field names string[] Ordered semantic attribute names.
@@ -12,6 +13,8 @@ local Component = require("statesync.schema.Component")
 --- @field count integer Number of resolved attributes.
 --- @field bytes integer Logical bytes reserved for the positional format.
 --- @field format SyncFormat Immutable positional format.
+--- @field operations SyncOperation[] Ordered resolved operation declarations.
+--- @field operationCount integer Number of resolved operations.
 
 --- @class SyncEntityClass
 --- @field private _schema SyncSchema Owning declaration registry.
@@ -28,8 +31,12 @@ local Component = require("statesync.schema.Component")
 --- @field private _componentCount integer Number of directly composed components.
 --- @field private _componentLimit integer Maximum directly composed components.
 --- @field private _resolved SyncEntityResolvedAttributes? Published resolved attributes after freeze.
+--- @field private _operations table<integer, SyncOperation>? Direct operation declarations.
+--- @field private _operationCount integer Number of direct operations.
+--- @field private _reserved table<string, boolean> Entity members reserved by the runtime contract.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local EntityClass = Class.define("SyncEntityClass")
+EntityClass._reserved = { id = true, class = true, world = true, owner = true, transform = true }
 
 --- Creates a schema-owned declaration before initializing admitted fixed slots.
 --- @param schema SyncSchema Owning registry.
@@ -40,7 +47,7 @@ local EntityClass = Class.define("SyncEntityClass")
 function EntityClass._create(schema, name, index, base)
     return setmetatable({
         _schema = schema, _name = name, _index = index, _base = base, _count = 0,
-        _componentCount = 0, _componentLimit = math.min(schema._maximumComponents, 64),
+        _componentCount = 0, _componentLimit = math.min(schema._maximumComponents, 64), _operationCount = 0,
     }, EntityClass)
 end
 
@@ -61,6 +68,28 @@ function EntityClass:attribute(name, wireType, options)
     Component._appendAttribute(self, name, wireType, options,
         "duplicate_entity_attribute", "entity_attribute_capacity")
     return self
+end
+
+--- Declares a unique operation directly on this entity.
+--- @param name string Nonempty bounded UTF-8 operation name.
+--- @return SyncOperation operation New owner-local declaration.
+function EntityClass:operation(name)
+    return Operation._declare(self, name)
+end
+
+--- Reads the number of directly declared operations.
+--- @return integer? count Direct operations, absent after schema retirement.
+--- @return string? reason schema_closed after retirement begins.
+function EntityClass:getOperationCount()
+    return Component.getOperationCount(self)
+end
+
+--- Reads a direct operation by declaration position.
+--- @param index any One-based direct operation position.
+--- @return SyncOperation? operation Declared operation, absent on failure.
+--- @return string? reason Closed or invalid position.
+function EntityClass:getOperation(index)
+    return Component.getOperation(self, index)
 end
 
 --- Appends a bounded list of same-schema components without partial insertion.
@@ -144,6 +173,7 @@ end
 --- @param remaining integer Remaining schema declaration-byte allowance.
 --- @return integer bytes Updated accumulated format-byte charge.
 function EntityClass:_appendResolved(resolved, seen, name, wireType, audience, send, remaining)
+    assert(not EntityClass._reserved[name], "reserved_entity_member")
     assert(not seen[name], "duplicate_resolved_entity_attribute")
     assert(resolved.count < self._schema._maximumFields, "resolved_entity_attribute_capacity")
     local index = resolved.count + 1
@@ -162,14 +192,16 @@ end
 --- @return SyncEntityResolvedAttributes resolved Complete tentative class resolution.
 function EntityClass:_prepare(prepared, remaining)
     assert(remaining >= 2, "schema_declaration_bytes_full")
-    local resolved = { names = {}, types = {}, audiences = {}, sends = {}, count = 0, bytes = 2 }
-    local seen = {}
+    local resolved = { names = {}, types = {}, audiences = {}, sends = {}, count = 0, bytes = 2,
+        operations = {}, operationCount = 0 }
+    local seen, seenOperations = {}, {}
     if self._base then
         local base = assert(prepared[self._base._index], "entity_base_invariant")
         for index = 1, base.count do
             self:_appendResolved(resolved, seen, base.names[index], base.types[index],
                 base.audiences[index], base.sends[index], remaining)
         end
+        for index = 1, base.operationCount do self:_appendOperation(resolved, seenOperations, base.operations[index]) end
     end
     for componentIndex = 1, self._componentCount do
         local component = self._components[componentIndex]
@@ -177,15 +209,60 @@ function EntityClass:_prepare(prepared, remaining)
             self:_appendResolved(resolved, seen, component._names[index], component._types[index],
                 component._audiences[index], component._sends[index], remaining)
         end
+        for index = 1, component._operationCount do
+            self:_appendOperation(resolved, seenOperations, component._operations[index])
+        end
     end
     for index = 1, self._count do
         self:_appendResolved(resolved, seen, self._names[index], self._types[index],
             self._audiences[index], self._sends[index], remaining)
     end
+    for index = 1, self._operationCount do
+        self:_appendOperation(resolved, seenOperations, self._operations[index])
+    end
+    for name in next, seenOperations do
+        assert(not seen[name], "entity_attribute_operation_collision")
+    end
     local fields = {}
     for index = 1, resolved.count do fields[index] = { "f" .. index, resolved.types[index] } end
     resolved.format = Format:new(fields)
     return resolved
+end
+
+--- Adds one inherited or direct operation to a tentative class resolution.
+--- @param resolved SyncEntityResolvedAttributes Tentative resolved storage.
+--- @param seen table<string, boolean> Tentative operation-name index.
+--- @param operation SyncOperation Borrowed operation declaration.
+--- @return nil
+function EntityClass:_appendOperation(resolved, seen, operation)
+    assert(not EntityClass._reserved[operation._name], "reserved_entity_member")
+    assert(not seen[operation._name], "duplicate_resolved_entity_operation")
+    assert(resolved.operationCount < self._schema._maximumOperations, "resolved_entity_operation_capacity")
+    resolved.operationCount = resolved.operationCount + 1
+    seen[operation._name] = true
+    resolved.operations[resolved.operationCount] = operation
+end
+
+--- Reads the frozen number of resolved inherited, component and direct operations.
+--- @return integer? count Resolved operation count, absent on failure.
+--- @return string? reason schema_closed or schema_not_frozen.
+function EntityClass:getResolvedOperationCount()
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    return self._resolved.operationCount
+end
+
+--- Reads one frozen resolved operation without exposing its backing array.
+--- @param index any One-based resolved operation position.
+--- @return SyncOperation? operation Borrowed declaration, absent on failure.
+--- @return string? reason Closed, not frozen or invalid index.
+function EntityClass:getResolvedOperation(index)
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    if type(index) ~= "number" or index < 1 or index > self._resolved.operationCount or index % 1 ~= 0 then
+        return nil, "invalid_resolved_entity_operation_index"
+    end
+    return self._resolved.operations[index]
 end
 
 --- Reads the frozen number of resolved inherited, component and direct attributes.

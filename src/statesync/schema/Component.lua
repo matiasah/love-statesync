@@ -5,6 +5,7 @@ local Limits = require("statesync.core.Limits")
 local WireType = require("statesync.codec.WireType")
 local Format = require("statesync.codec.Format")
 local Identifier = require("statesync.schema.Identifier")
+local Operation = require("statesync.schema.Operation")
 
 --- @class SyncComponent
 --- @field private _schema SyncSchema Owning declaration registry.
@@ -16,6 +17,8 @@ local Identifier = require("statesync.schema.Identifier")
 --- @field private _sends table<integer, string|false>? Attribute send policies.
 --- @field private _count integer Number of declared attributes.
 --- @field private _format SyncFormat? Borrowed immutable positional format after freeze.
+--- @field private _operations table<integer, SyncOperation>? Direct operation declarations.
+--- @field private _operationCount integer Number of direct operations.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Component = Class.define("SyncComponent")
 
@@ -24,17 +27,44 @@ local Component = Class.define("SyncComponent")
 --- @param name string Validated semantic identifier.
 --- @return SyncComponent component New schema-owned component.
 function Component._create(schema, name)
-    return setmetatable({ _schema = schema, _name = name, _count = 0 }, Component)
+    return setmetatable({ _schema = schema, _name = name, _count = 0, _operationCount = 0 }, Component)
 end
 
 --- Initializes fixed attribute slots after their capacity is admitted.
 --- @return nil
 function Component:_initialize()
-    self._names, self._types, self._audiences, self._sends = {}, {}, {}, {}
+    self._names, self._types, self._audiences, self._sends, self._operations = {}, {}, {}, {}, {}
     for index = 1, self._schema._maximumFields do
         self._names[index], self._types[index] = false, false
         self._audiences[index], self._sends[index] = false, false
     end
+end
+
+--- Declares a unique operation owned by this component.
+--- @param name string Nonempty bounded UTF-8 operation name.
+--- @return SyncOperation operation New owner-local declaration.
+function Component:operation(name)
+    return Operation._declare(self, name)
+end
+
+--- Reads the number of directly declared operations.
+--- @return integer? count Direct operations, absent after schema retirement.
+--- @return string? reason schema_closed after retirement begins.
+function Component:getOperationCount()
+    if self._schema._closed then return nil, "schema_closed" end
+    return self._operationCount
+end
+
+--- Reads a direct operation by declaration position.
+--- @param index any One-based direct operation position.
+--- @return SyncOperation? operation Declared operation, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Component:getOperation(index)
+    if self._schema._closed then return nil, "schema_closed" end
+    if type(index) ~= "number" or index < 1 or index > self._operationCount or index % 1 ~= 0 then
+        return nil, "invalid_operation_index"
+    end
+    return self._operations[index]
 end
 
 --- Appends one typed attribute and captures its audience and send policy.
@@ -135,6 +165,10 @@ end
 --- Retires component storage and its admission after the parent fences access.
 --- @return nil
 function Component:_retire()
+    if self._operations then
+        for index = 1, self._operationCount do self._operations[index]:_retire() end
+        self._operations = nil
+    end
     self._name, self._names, self._types, self._audiences, self._sends, self._format =
         nil, nil, nil, nil, nil, nil
     if self._reservation then

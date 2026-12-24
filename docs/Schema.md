@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message, component-attribute and entity-composition declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message, component, entity and operation declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -45,7 +45,7 @@ format is data, owned by the server.
 ### Implemented local message declarations
 
 `statesync.schema.Schema` currently supports local **message**, component attribute and
-entity-composition definitions, not the complete entity, operation, service or event declaration model. It has no facade,
+entity-composition and operation definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,8 +70,10 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
-Defaults are 32 messages, 32 components, 32 entity classes, 16 fields or attributes per definition, 65,536 logical bytes, zero entity-pool
+`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumOperations`,
+`maximumBytes`, `poolSize`, `maxStreams` and optional `logger`. Defaults are 32 messages,
+32 components, 32 entity classes, 16 operations per owner and resolved entity, 16 fields
+or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
 The registry reserves `1 + maximumMessages * (7 + 8 * maximumFields)` items and the
@@ -82,7 +84,7 @@ measurement; the frozen stream map makes its own additional budget admission.
 | --- | --- |
 | `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
 | `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
-| `freeze()` | Validate all message, component and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
+| `freeze()` | Validate all message, component, operation and resolved entity formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
 | `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
 | `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
 | `message:getFormat()` | Borrow its immutable frozen positional `Format`; before freeze it returns `nil, "schema_not_frozen"`. Format diagnostic fields use ASCII `f1`, `f2`, and so on; semantic field names remain on the definition. Each binding must independently compile and own its codec. |
@@ -110,7 +112,7 @@ signatures to the schema's configured declaration bytes.
 | `component:getName()` / `getAttributeCount()` / `getAttribute(index)` | Read semantic name, ordered fields, qualified types and captured scalar policies. |
 | `component:getFormat()` | Borrow its positional `Format` after the entire schema freezes. It includes all local attributes, including server-only ones; it is not a client manifest. |
 
-These are local declarations only. Component operations, attribute defaults and other
+These are local declarations only. Attribute defaults and other
 policies, generated replication messages and manifest/binder
 integration remain unimplemented; unsupported options fail rather than being ignored.
 The schema owns and retires its components, and a failed reservation release is retryable.
@@ -129,15 +131,42 @@ schema. `maximumEntityClasses` ranges from 0 to 256.
 | `getEntityClass(name)` / `getEntityClassAt(index)` / `getEntityClassCount()` | Inspect declarations by name or local declaration order; positions are not wire IDs. |
 | `entity:getName()` / `getBase()` / `getAttributeCount()` / `getAttribute(index)` | Inspect the declaration and its directly declared attributes. |
 | `entity:getResolvedAttributeCount()` / `getResolvedAttribute(index)` / `getFormat()` | Inspect inherited, component and direct attributes and borrow their positional format after successful whole-schema freeze. |
+| `entity:getResolvedOperationCount()` / `getResolvedOperation(index)` | Inspect inherited, component and direct operations after whole-schema freeze. |
 
 Freeze resolves base attributes first, followed by direct components in `with` order and
 direct attributes in declaration order. Duplicate names and more than `maximumFields`
-resolved attributes reject the whole freeze. Each entity reserves
-`2 + 14 * maximumFields + min(maximumComponents, 64)` items; every resolved format is
+resolved attributes reject the whole freeze. Operations resolve in the same order and
+must have unique names distinct from all attributes and reserved entity members. Each entity reserves
+`2 + 14 * maximumFields + min(maximumComponents, 64) + maximumOperations` items; every resolved format is
 also charged against the schema's declaration-byte capacity, including inherited fields.
 These are local declarations, not live entities, runtime method inheritance, operation
 bindings, generated replication messages or a manifest. Local formats include server-only
 attributes and must not be sent as a client-visible manifest.
+
+### Implemented local operation declarations
+
+`component:operation(name)` and `entity:operation(name)` create owner-local operations;
+duplicate names are errors. Each reserves `2 + 4 * maximumFields` items. Names, explicit
+stream names and parameter signatures consume schema declaration bytes. Parameter and
+operation capacities use `maximumFields` and `maximumOperations` respectively.
+
+| Method | Implemented contract |
+| --- | --- |
+| `operation:runsOn(side)` / `from(access)` | Select `clients` or `server`; server-run entity operations require explicit `controller`, `owner` or `scope` access, while client-run operations reject `from`. |
+| `operation:audience(value)` / `rateLimit(rate)` | Select client audience `scope`, `owner`, or `others`, or a positive finite server-side per-peer rate. Direction-inapplicable settings fail freeze. |
+| `operation:delivery(mode)` / `stream(name)` | Select a delivery mode and optional named/entity stream. Ordered and sequenced default to `entity`; unreliable/reliable reject explicit streams. |
+| `operation:param(name, wireType)` | Append a distinct qualified positional parameter. |
+| `owner:getOperationCount()` / `getOperation(index)` | Inspect direct declarations in order. |
+| `operation:getName()` / `getParameterCount()` / `getParameter(index)` / `getPolicy()` / `getFormat()` | Inspect captured properties and borrow the positional parameter format after successful freeze. |
+
+Freeze validates every declared operation, includes its named streams in the canonical
+stream map, requires an entity-pool slot for the default entity stream, and rejects
+duplicate resolved operations, attribute/operation collisions and the reserved entity
+members `id`, `class`, `world`, `owner`, and `transform`. This captures declarations
+only: it does not generate messages, check handlers, enforce access/rates, dispatch
+calls, serialize operations into a manifest, or implement other operation options.
+Passing `nil` to `from`, `audience`, `rateLimit`, or `stream` clears that selection or
+restores its documented default, allowing a failed freeze to be corrected.
 
 ### Implemented local message bindings
 

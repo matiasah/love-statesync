@@ -67,6 +67,14 @@ describe("Schema entity declarations", function()
         child:attribute("y", T.bool)
     end)
 
+    --- Built-in runtime entity members remain unavailable to composed attributes.
+    --- @return nil
+    it("rejects attributes that shadow reserved entity members", function()
+        local component = schema:component("Part"):attribute("world", T.bool)
+        schema:entityClass("Example"):with(component)
+        assert.has_error(function() schema:freeze() end, "reserved_entity_member")
+    end)
+
     --- Foreign, repeated and over-capacity component lists must not partly mutate the entity.
     --- @return nil
     it("rejects duplicate and foreign composition atomically", function()
