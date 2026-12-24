@@ -214,6 +214,18 @@ function FragmentReceiver:prepareCompletion()
     return true
 end
 
+--- Borrows assembled output during the pending packet for complete-message validation.
+--- @return string? payload Immutable assembled bytes, valid until commit or abort.
+--- @return string? reason Closed, busy, rejected, missing transaction or unprepared output.
+function FragmentReceiver:peekCompletion()
+    if self._closed or self._failed or self._taken then return nil, "fragment_receiver_closed" end
+    if self._busy or self._aborting then return nil, "fragment_receiver_in_use" end
+    if not self._staging then return nil, "fragment_packet_not_started" end
+    if self._rejected then return nil, "fragment_packet_rejected" end
+    if not self._output then return nil, "fragment_output_not_ready" end
+    return self._output
+end
+
 --- Publishes staged fragments only after any complete output is reserved and assembled.
 --- @return boolean committed Whether all staged fragments became retained.
 --- @return string? reason Closed, busy, rejected, incomplete output or missing transaction.

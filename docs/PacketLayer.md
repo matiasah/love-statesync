@@ -1392,6 +1392,8 @@ inspect or modify it during that transaction. A full queue rejects preparation w
 acknowledging the packet. `commit()` refuses a final fragment without assembled output
 and a reserved queue slot, and `abort()` removes staged queue slots as well as fragments.
 After commit, pop the receiver, call `take()`, and release the returned payload lease.
+Before commit, use the receiver's borrowed `peekCompletion()` bytes to validate the
+complete parent against the selected message codec and abort on invalid input.
 Repeated use of an owner consumes only one participant slot. Any refusal fences the
 packet until `abort()` rolls back every staged owner; failed rollback must be retried.
 After all other packet obligations have also been admitted, `commit()` publishes the
@@ -1673,6 +1675,7 @@ raise `maximumReservations` and provide sufficient parent-budget capacity.
 | --- | --- |
 | `beginPacket()` / `stage(index, payload)` | Stage any number of fragments atomically. Duplicate bytes are recognized; inconsistent duplicates, index/length errors or capacity failure reject the transaction. |
 | `prepareCompletion()` | Once all fragments are retained or staged, reserve one output item and `totalBytes` before assembling the complete parent. The caller must also pre-admit a separate complete-message queue slot. |
+| `peekCompletion()` | Borrow assembled bytes during the pending packet so the caller can validate the complete parent before acknowledging it. The borrow ends at commit or abort. |
 | `commitPacket()` | Publish the staged set. A packet containing the final new fragment cannot commit until complete output has been reserved and assembled. |
 | `abortPacket()` | Retire staged fragments and any uncommitted assembled output, preserving previously acknowledged fragments; cleanup failure is retryable. |
 | `take()` | After completion, release redundant fragment reservations and transfer the parent bytes and their output reservation. Cleanup failure fences further packet staging and must be retried. |
