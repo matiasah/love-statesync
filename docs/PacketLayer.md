@@ -1691,9 +1691,16 @@ identities; cleanup failures remain retryable. `dispose()` requires an empty reg
 Before terminal cleanup, the connection must abort pending packet admissions and remove
 borrowed receiver references from completion queues.
 
+`checkTimeouts(now, maximumWork)` visits up to the configured capacity of identity slots
+in round-robin order using nondecreasing compensated active time. An expired incomplete
+block fences the registry without releasing its acknowledged fragments; the connection
+must fail and drive terminal cleanup. A pending packet transaction must be committed or
+aborted before its block can be checked. The caller must schedule enough work to inspect
+every slot promptly.
+
 This identity registry does not parse or authenticate fragment envelopes, check complete
 message codecs, coordinate unfragmented parent IDs, choose a replay-safe floor, enforce
-deadlines automatically, or provide fragment scheduling or a connection endpoint.
+deadlines without explicit checks, or provide fragment scheduling or a connection endpoint.
 
 ### Implemented single-block fragment reassembly
 

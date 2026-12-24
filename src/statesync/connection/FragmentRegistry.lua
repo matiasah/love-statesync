@@ -52,6 +52,8 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field private _maximumBlockId integer Largest selected block ID.
 --- @field private _floor integer Lowest block ID not explicitly retired.
 --- @field private _count integer Number of live and completed retained identities.
+--- @field private _cursor integer Next identity slot considered for timeout.
+--- @field private _time number Last accepted nondecreasing active-time observation.
 --- @field private _failed boolean Whether terminal cleanup has fenced admission.
 --- @field private _closed boolean Whether final retirement has begun.
 --- @field private _busy boolean Whether construction, retirement or cleanup is active.
@@ -95,7 +97,7 @@ function FragmentRegistry:new(options)
     local owner = setmetatable({
         _budget = budget, _records = {}, _capacity = options.capacity, _maximumBytes = options.maximumBytes,
         _maximumFragmentBytes = options.maximumFragmentBytes, _maximumFragments = options.maximumFragments,
-        _maximumBlockId = options.maximumBlockId, _floor = 0, _count = 0,
+        _maximumBlockId = options.maximumBlockId, _floor = 0, _count = 0, _cursor = 1, _time = 0,
         _failed = false, _closed = false, _busy = false,
     }, FragmentRegistry)
     local admitted = Budget.reserve(budget, { items = 1 + 10 * options.capacity })
@@ -161,6 +163,7 @@ function FragmentRegistry:open(description)
     if self._closed or self._failed then return nil, "fragment_registry_closed" end
     if self._busy then return nil, "fragment_registry_in_use" end
     if not self:_valid(description) then return nil, "invalid_fragment_description" end
+    if description.now < self._time then return nil, "invalid_fragment_time" end
     if description.block < self._floor then return nil, "fragment_block_stale" end
     local free
     for index = 1, self._capacity do
@@ -170,6 +173,7 @@ function FragmentRegistry:open(description)
             if record.done then return nil, "fragment_parent_completed" end
             if record.receiver._taken then return nil, "fragment_parent_pending_retirement" end
             if record.receiver._failed or record.receiver._closed then return nil, "fragment_receiver_closed" end
+            self._time = description.now
             return record.receiver, "existing"
         elseif record.block ~= nil then
             if record.mode == description.mode and record.stream == description.stream and record.id == description.id then
@@ -198,8 +202,43 @@ function FragmentRegistry:open(description)
     free.totalBytes, free.fragmentBytes, free.fragmentCount = description.totalBytes, description.fragmentBytes,
         description.fragmentCount
     free.receiver, free.done = receiver, false
-    self._count, self._busy = self._count + 1, false
+    self._count, self._time, self._busy = self._count + 1, description.now, false
     return receiver, "new"
+end
+
+--- Checks a bounded rotating set of blocks for delivery expiry.
+--- @param now any Finite nondecreasing compensated active-time observation.
+--- @param maximumWork any Maximum identity slots visited, 1 through registry capacity.
+--- @return boolean healthy Whether all visited blocks remain valid.
+--- @return integer|string visited Number of slots checked or stable refusal.
+function FragmentRegistry:checkTimeouts(now, maximumWork)
+    if self._closed or self._failed then return false, "fragment_registry_closed" end
+    if self._busy then return false, "fragment_registry_in_use" end
+    if not FragmentReceiver._clock(now) or now < self._time then return false, "invalid_fragment_time" end
+    if not FragmentReceiver._integer(maximumWork, 1, self._capacity) then return false, "invalid_fragment_registry_work" end
+    self._busy, self._time = true, now
+    for _ = 1, maximumWork do
+        local record = self._records[self._cursor]
+        local receiver = record.receiver
+        if receiver and not record.done and not receiver._taken then
+            if receiver._closed then
+                self._busy = false
+                return false, "fragment_receiver_cleanup_pending"
+            end
+            if receiver._staging or receiver._busy or receiver._aborting then
+                self._busy = false
+                return false, "fragment_receiver_in_use"
+            end
+            local called, healthy, reason = pcall(FragmentReceiver.checkTimeout, receiver, now)
+            if not called or not healthy then
+                self._failed, self._busy = true, false
+                return false, reason or "fragment_timeout_check_failed"
+            end
+        end
+        self._cursor = self._cursor % self._capacity + 1
+    end
+    self._busy = false
+    return true, maximumWork
 end
 
 --- Discards an unacknowledged block only when no fragment or transaction remains retained.

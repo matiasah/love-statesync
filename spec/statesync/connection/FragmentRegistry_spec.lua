@@ -171,6 +171,25 @@ describe("FragmentRegistry", function()
         assert.equals(2, budget:getUsage("bytes"))
     end)
 
+    --- Timeout scans rotate across bounded slots and never discard acknowledged bytes.
+    --- @return nil
+    it("incrementally checks deadlines and fences expired blocks", function()
+        local first = assert(registry:open(description(0, 0)))
+        local secondDescription = description(1, 1)
+        secondDescription.deadline = 2
+        local second = assert(registry:open(secondDescription))
+        assert.is_true(first:beginPacket())
+        assert.same({ false, "fragment_receiver_in_use" }, { registry:checkTimeouts(1, 1) })
+        assert.is_true(first:abortPacket())
+        assert.is_true(second:beginPacket())
+        assert.is_true(second:stage(0, "ab"))
+        assert.is_true(second:commitPacket())
+        assert.same({ true, 1 }, { registry:checkTimeouts(2, 1) })
+        assert.same({ false, "delivery_timeout" }, { registry:checkTimeouts(2, 1) })
+        assert.equals(2, budget:getUsage("bytes"))
+        assert.same({ nil, "fragment_registry_closed" }, { registry:open(description(2, 2)) })
+    end)
+
     --- Cleanup failures fence admission and keep ownership for retry.
     --- @return nil
     it("retries bounded terminal cleanup after a failed reservation release", function()
