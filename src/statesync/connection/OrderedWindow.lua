@@ -12,7 +12,7 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field capacity integer Maximum retained message IDs, 1 through 256.
 --- @field maximumBytes integer Maximum retained payload bytes, at most 262144.
 --- @field maximumSequence integer Greatest non-reused ordered message ID.
---- @field maximumFragmentParentBytes integer? Maximum fragmented parent size; defaults to disabled.
+--- @field maximumFragmentParentBytes integer? Maximum message size when fragmentation is enabled; defaults to disabled.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncOrderedWindow
@@ -163,7 +163,10 @@ function OrderedWindow:stage(id, payload)
     if type(id) ~= "number" or id < 0 or id > self._maximumSequence or id % 1 ~= 0 then
         return self:_reject("invalid_ordered_sequence")
     end
-    if type(payload) ~= "string" or #payload > self._maximumBytes then return self:_reject("invalid_ordered_payload") end
+    if type(payload) ~= "string" or #payload > self._maximumBytes
+        or (self._maximumFragmentParentBytes > 0 and #payload > self._maximumFragmentParentBytes) then
+        return self:_reject("invalid_ordered_payload")
+    end
     if id < self._next - self._capacity then return self:_reject("ordered_sequence_stale") end
     if id < self._next then return true, "duplicate" end
     if id - self._next >= self._capacity then return self:_reject("ordered_window_full") end

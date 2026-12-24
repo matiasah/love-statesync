@@ -1324,7 +1324,9 @@ authentication, an endpoint, or connection-wide failure propagation.
 `statesync.connection.OrderedWindow:new({ budget = budget, capacity = count,
 maximumBytes = bytes, maximumSequence = maximum, maximumFragmentParentBytes = limit })`
 owns a bounded window beginning at message ID zero. The fragment limit is optional and
-defaults to zero (disabled); otherwise it cannot exceed `maximumBytes`. It reserves
+defaults to zero (disabled); otherwise it cannot exceed `maximumBytes` and also bounds
+unfragmented message sizes so an earlier unfragmented message cannot be blocked by later
+traffic. It reserves
 `11 * count + 1` metadata `items` for at most 256 slots and
 borrows an `items`/`bytes` budget. Each staged payload reserves one additional item and
 its actual byte length; aggregate retained bytes are limited by `maximumBytes`, at most
