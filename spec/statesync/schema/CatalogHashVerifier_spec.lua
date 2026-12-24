@@ -101,6 +101,23 @@ describe("CatalogHashVerifier", function()
         return state, outcome
     end
 
+    --- Creates and encodes a small catalog for staged binding tests.
+    --- @param generated boolean? Include a generated event payload; defaults to false.
+    --- @return string bytes Complete immutable catalog.
+    local function catalog(generated)
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 1, maximumBytes = 256 })
+        schema:message("Value", "reliable"):field("value", T.uint16)
+        if generated then schema:event("Signal"):attribute("value", T.uint8):publishedBy("server") end
+        schema:freeze()
+        output = ByteWriter:new({ budget = budget, capacity = 256 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget,
+            includeServiceEvents = generated })
+        local state = "pending"
+        while state == "pending" do state = encoder:step(1) end
+        assert.equals("ready", state)
+        return assert(output:finish())
+    end
+
     --- A known SHA-256 vector is not exposed until all bounded chunks are consumed.
     --- @return nil
     it("verifies the known SHA-256 digest before exposing bytes", function()
@@ -152,23 +169,78 @@ describe("CatalogHashVerifier", function()
     --- Verified input can subsequently be reconstructed and bound without local declarations.
     --- @return nil
     it("gates remote message binding on independently verified catalog bytes", function()
-        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 1, maximumBytes = 256 })
-        schema:message("Value", "reliable"):field("value", T.uint16)
-        schema:freeze()
-        output = ByteWriter:new({ budget = budget, capacity = 256 })
-        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
-        local state = "pending"
-        while state == "pending" do state = encoder:step(1) end
-        assert.equals("ready", state)
-        local bytes = output:finish()
+        local bytes = catalog()
         verifier = CatalogHashVerifier:new({ bytes = bytes, expectedDigest = love.data.hash("sha256", bytes),
             provider = provider, budget = budget, chunkBytes = 7 })
         assert.equals("ready", verify(verifier))
         binding = RemoteMessageBinding:new({ bytes = verifier:getBytes(), budget = budget, maximumTypeId = 16,
             maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
-        state = "pending"
+        local state = "pending"
         while state == "pending" do state = binding:step(1) end
         assert.equals("ready", state)
         assert.equals(16, binding:getId("Value"))
+    end)
+
+    --- Integrated verification precedes parsing, and failed provider cleanup is retryable.
+    --- @return nil
+    it("verifies and cleans up before parsing or publishing a remote binding", function()
+        local bytes = catalog(true)
+        binding = RemoteMessageBinding:new({ bytes = bytes, expectedDigest = love.data.hash("sha256", bytes),
+            digestProvider = provider, budget = budget, chunkBytes = 7, maximumTypeId = 17,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ nil, "remote_message_binding_pending" }, { binding:getId("Value") })
+        while binding._phase ~= "hash_cleanup" do
+            assert.same({ "pending", 1 }, { binding:step(1) })
+            assert.equals("header", binding._reader._phase)
+        end
+        provider._failReset = true
+        assert.same({ nil, "remote_catalog_hash_cleanup_failed" }, { binding:step(1) })
+        assert.equals("header", binding._reader._phase)
+        assert.same({ nil, "remote_message_binding_pending" }, { binding:getId("Value") })
+        assert.has_error(function() provider:dispose() end, "digest_provider_in_use")
+        provider._failReset = false
+        assert.same({ "pending", 1 }, { binding:step(1) })
+        assert.is_false(provider._active)
+        local state = "pending"
+        while state == "pending" do state = assert(binding:step(1)) end
+        assert.equals("ready", state)
+        assert.equals(16, binding:getId("Value"))
+        assert.equals(17, binding:getEventId("Signal"))
+    end)
+
+    --- Invalid digests and provider failures cannot expose or parse tentative catalog data.
+    --- @return nil
+    it("fences integrated binding on digest mismatch or provider failure", function()
+        local bytes = catalog()
+        local options = { bytes = bytes, expectedDigest = love.data.hash("sha256", "wrong"),
+            digestProvider = provider, budget = budget, maximumTypeId = 16,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 }
+        binding = RemoteMessageBinding:new(options)
+        local state, reason = "pending", nil
+        while state == "pending" do state, reason = binding:step(1) end
+        assert.same({ nil, "catalog_hash_mismatch" }, { state, reason })
+        assert.equals("header", binding._reader._phase)
+        assert.same({ nil, "catalog_hash_mismatch" }, { binding:getId("Value") })
+        binding:dispose()
+        options.expectedDigest = love.data.hash("sha256", bytes)
+        provider._failUpdate = true
+        binding = RemoteMessageBinding:new(options)
+        state = "pending"
+        while state == "pending" do state, reason = binding:step(1) end
+        assert.same({ nil, "catalog_hash_provider_failed" }, { state, reason })
+        assert.equals("header", binding._reader._phase)
+    end)
+
+    --- Hash options must be paired rather than silently skipping requested verification.
+    --- @return nil
+    it("rejects incomplete integrated verification options", function()
+        local bytes = catalog()
+        local options = { bytes = bytes, expectedDigest = love.data.hash("sha256", bytes), budget = budget,
+            maximumTypeId = 16, maximumUnreliableBytes = 8, maximumReliableBytes = 8 }
+        assert.has_error(function() RemoteMessageBinding:new(options) end, "invalid_remote_catalog_hash_options")
+        options.expectedDigest, options.digestProvider = nil, provider
+        assert.has_error(function() RemoteMessageBinding:new(options) end, "invalid_remote_catalog_hash_options")
+        options.digestProvider, options.chunkBytes = nil, 1
+        assert.has_error(function() RemoteMessageBinding:new(options) end, "invalid_remote_catalog_hash_options")
     end)
 end)

@@ -9,22 +9,27 @@ local Schema = require("statesync.schema.Schema")
 local Identifier = require("statesync.schema.Identifier")
 local MessageCatalogReader = require("statesync.schema.MessageCatalogReader")
 local MessageBinding = require("statesync.schema.MessageBinding")
+local CatalogHashVerifier = require("statesync.schema.CatalogHashVerifier")
 
 --- @class SyncRemoteMessageBindingOptions:SyncMessageCatalogReaderOptions
 --- @field maximumTypeId integer Greatest selected message-type ID including reserved IDs.
 --- @field maximumUnreliableBytes integer Maximum unreliable and sequenced body bytes.
 --- @field maximumReliableBytes integer Maximum reliable and ordered body bytes.
+--- @field expectedDigest string? Independently authenticated raw SHA-256 digest; defaults to caller-verified input.
+--- @field digestProvider SyncDigestProvider? Exclusive host SHA-256 provider, required with expectedDigest.
+--- @field chunkBytes integer? Maximum digest update bytes, 1 through 4096; defaults to 1024.
 
 --- @class SyncRemoteMessageBinding
 --- @field protected logger SyncLogger? Owned diagnostic handle.
 --- @field private _budget SyncBudget Borrowed metadata and codec accounting scope.
 --- @field private _reservation SyncReservation? Owned fixed metadata admission.
 --- @field private _reader SyncMessageCatalogReader? Owned staged catalog.
+--- @field private _verifier SyncCatalogHashVerifier? Owned optional staged digest verification.
 --- @field private _binding SyncMessageBinding? Owned staged or published binding.
 --- @field private _maximumTypeId integer Selected maximum message-type ID.
 --- @field private _maximumUnreliableBytes integer Selected unreliable body limit.
 --- @field private _maximumReliableBytes integer Selected reliable body limit.
---- @field private _phase "decoding"|"starting"|"binding"|"ready"|"failed"|"closed" Lifecycle state.
+--- @field private _phase "verifying"|"hash_cleanup"|"decoding"|"starting"|"binding"|"ready"|"failed"|"closed" Lifecycle state.
 --- @field private _failure string? Stable failure before publication.
 --- @field private _busy boolean Whether progress or retirement is active.
 --- @diagnostic disable-next-line: assign-type-mismatch
@@ -46,11 +51,23 @@ function RemoteMessageBinding:_initialize(options, parent)
         error("remote_message_catalog_unavailable", 0)
     end
     self._reader = reader
+    if options.expectedDigest ~= nil then
+        local started, verifier = pcall(CatalogHashVerifier.new, CatalogHashVerifier, {
+            bytes = options.bytes, expectedDigest = options.expectedDigest, provider = options.digestProvider,
+            budget = self._budget, maximumBytes = options.maximumBytes, chunkBytes = options.chunkBytes,
+            logger = self.logger,
+        })
+        if not started then
+            if Class.isInstance(verifier, CatalogHashVerifier) then self._verifier = verifier end
+            error("remote_catalog_hash_unavailable", 0)
+        end
+        self._verifier, self._phase = verifier, "verifying"
+    end
 end
 
---- Creates a staged remote binding from bytes already verified by its caller.
+--- Creates a staged remote binding with caller verification or optional integrated digest verification.
 --- Failed constructor rollback throws the fenced owner for an explicit cleanup retry.
---- @param options SyncRemoteMessageBindingOptions Verified input, selected profile and budget.
+--- @param options SyncRemoteMessageBindingOptions Input, optional digest, selected profile and budget.
 --- @return SyncRemoteMessageBinding binding Pending independently owned binding.
 function RemoteMessageBinding:new(options)
     assert(self == RemoteMessageBinding, "invalid_remote_message_binding_class")
@@ -58,7 +75,8 @@ function RemoteMessageBinding:new(options)
     for key in next, options do
         assert(key == "bytes" or key == "budget" or key == "maximumMessages" or key == "maximumFields"
             or key == "maximumBytes" or key == "maximumNodes" or key == "maxStreams" or key == "logger"
-            or key == "maximumTypeId" or key == "maximumUnreliableBytes" or key == "maximumReliableBytes",
+            or key == "maximumTypeId" or key == "maximumUnreliableBytes" or key == "maximumReliableBytes"
+            or key == "expectedDigest" or key == "digestProvider" or key == "chunkBytes",
             "invalid_remote_message_binding_option")
     end
     local budget = options.budget
@@ -70,6 +88,8 @@ function RemoteMessageBinding:new(options)
         "invalid_unreliable_body_maximum")
     assert(Schema._inRange(options.maximumReliableBytes, 0, Limits.bootstrap():get("codecBufferBytes")),
         "invalid_reliable_body_maximum")
+    assert((options.expectedDigest == nil) == (options.digestProvider == nil)
+        and (options.chunkBytes == nil or options.expectedDigest ~= nil), "invalid_remote_catalog_hash_options")
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
@@ -90,8 +110,22 @@ function RemoteMessageBinding:new(options)
 end
 
 --- Advances one reconstruction, binding construction, or codec compilation transition.
---- @return string? failure Stable reader, profile or compiler failure.
+--- @return string? failure Stable verifier, reader, profile or compiler failure.
+--- @return boolean? retryable Whether cleanup can be retried without fencing the binding.
 function RemoteMessageBinding:_advance()
+    if self._phase == "verifying" then
+        local state, reason = self._verifier:step(1)
+        if not state then return reason end
+        if state == "ready" then self._phase = "hash_cleanup" end
+        return
+    end
+    if self._phase == "hash_cleanup" then
+        if not pcall(CatalogHashVerifier.dispose, self._verifier) then
+            return "remote_catalog_hash_cleanup_failed", true
+        end
+        self._verifier, self._phase = nil, "decoding"
+        return
+    end
     if self._phase == "decoding" then
         local state, reason = self._reader:step(1)
         if not state then return reason end
@@ -120,6 +154,7 @@ function RemoteMessageBinding:_advance()
 end
 
 --- Advances bounded work while keeping staged schema and codecs private until complete.
+--- Digest-provider cleanup failures are returned without fencing and may be retried.
 --- @param maximumWork any Number of transitions, from 1 through schemaDescriptorWork.
 --- @return "pending"|"ready"|nil state Current state, absent on failure.
 --- @return integer|string processed Transition count or stable failure reason.
@@ -134,9 +169,10 @@ function RemoteMessageBinding:step(maximumWork)
     self._busy = true
     local processed = 0
     while processed < maximumWork and self._phase ~= "ready" do
-        local called, failure = pcall(RemoteMessageBinding._advance, self)
+        local called, failure, retryable = pcall(RemoteMessageBinding._advance, self)
         if not called then failure = "remote_message_binding_failed" end
         if failure then
+            if retryable then self._busy = false; return nil, failure end
             self._phase, self._failure, self._busy = "failed", failure, false
             return nil, failure
         end
@@ -253,6 +289,7 @@ end
 function RemoteMessageBinding:_retire()
     if self._binding then self._binding:dispose(); self._binding = nil end
     if self._reader then self._reader:dispose(); self._reader = nil end
+    if self._verifier then self._verifier:dispose(); self._verifier = nil end
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "remote_message_binding_reservation_release_failed")

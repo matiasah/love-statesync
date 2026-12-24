@@ -417,8 +417,19 @@ Its `step(work)` reconstructs the catalog and compiles the codecs incrementally.
 until the complete binding succeeds. Profile and body-size failures fence the whole
 binding. The owner disposes compiled codecs before their reconstructed types; failed
 cleanup remains retryable. Reader capacity overrides are also accepted. This class
-does not verify a hash or authenticate the catalog: `verifiedCatalog` means the caller
-has already applied those required external gates.
+accepts two mutually exclusive trust paths:
+
+- By default, `verifiedCatalog` means the caller has already checked the digest and
+  authenticated the expected value through an appropriate separate channel.
+- Supply `expectedDigest` and `digestProvider` together to verify those same immutable
+  bytes before the reader parses them. `chunkBytes` optionally bounds each digest
+  update. Digest mismatch or provider failure fences the binding without publication.
+  The provider is reset and released before parsing; if reset fails, `step` returns
+  `nil, "remote_catalog_hash_cleanup_failed"` without fencing, and the caller must retry.
+  Verification and reader retention each make their documented budget admissions.
+
+Neither path authenticates the expected digest or establishes peer identity. This remains
+a message-payload catalog, not a complete manifest.
 
 | Kind | Lifetime | Contents |
 | --- | --- | --- |
