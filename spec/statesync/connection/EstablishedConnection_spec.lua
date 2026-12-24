@@ -16,6 +16,9 @@ local UdpTransport = require("statesync.transport.UdpTransport")
 local AckWindow = require("statesync.connection.AckWindow")
 local PacketHeader = require("statesync.connection.PacketHeader")
 local MessageHeader = require("statesync.connection.MessageHeader")
+local FragmentHeader = require("statesync.connection.FragmentHeader")
+local FragmentEnvelope = require("statesync.connection.FragmentEnvelope")
+local RoutingEnvelope = require("statesync.connection.RoutingEnvelope")
 local PacketTracker = require("statesync.connection.PacketTracker")
 local PacketReferences = require("statesync.connection.PacketReferences")
 local PacketAdmission = require("statesync.connection.PacketAdmission")
@@ -89,14 +92,15 @@ end
 describe("EstablishedConnection", function()
     local budget, schema, binding, orderedCodec, reliableCodec, unreliableCodec, sequencedCodec
     local network, leftTransport, rightTransport
-    local left, right, udpOwners, originalRelease, originalAbort
+    local left, right, fragmentSide, udpOwners, originalRelease, originalAbort
 
     --- Creates a fully bounded established side with two reliable ID spaces.
     --- @param transport SyncTransport Bound local endpoint.
     --- @param peer SyncAddress Remote endpoint.
     --- @param token string? Selected routing token; defaults to "test".
+    --- @param fragmentEnabled boolean? Whether to add an outgoing fragment profile; defaults to false.
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer, token)
+    local function side(transport, peer, token, fragmentEnabled)
         token = token or "test"
         local value = {}
         value.reader = Reader:new({ budget = budget, maximumBytes = 128 })
@@ -144,9 +148,16 @@ describe("EstablishedConnection", function()
         value.receiver = ConnectionReceiver:new({ budget = budget, verifier = value.verifier, peer = peer,
             token = token, reader = value.reader, header = value.packetHeader, packets = value.packets,
             tracker = value.tracker, dataKind = 1, maximumDatagramBytes = 128 })
+        if fragmentEnabled then
+            value.fragmentHeader = FragmentHeader:new({ budget = budget, blockBits = 8, blockMaximum = 255,
+                indexBits = 4, indexMaximum = 15, countBits = 4, countMaximum = 15 })
+            value.fragmentEnvelope = FragmentEnvelope:new({ budget = budget, fragments = value.fragmentHeader,
+                messages = value.messageHeader, maximumBytes = 64, maximumFragments = 8, maximumFragmentBytes = 32 })
+        end
         value.connection = EstablishedConnection:new({
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
-            writer = value.writer, header = value.messageHeader, estimator = value.estimator, bindings = {
+            writer = value.writer, header = value.messageHeader, estimator = value.estimator,
+            fragmentEnvelope = value.fragmentEnvelope, fragmentType = fragmentEnabled and 0 or nil, bindings = {
                 { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec,
                     sender = value.orderedSend, owner = 1 },
                 { typeId = 17, mode = "reliable", codec = reliableCodec,
@@ -164,7 +175,7 @@ describe("EstablishedConnection", function()
         budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 65536 }) })
         originalRelease = Reservation.release
         originalAbort = PacketAdmission.abort
-        udpOwners = {}
+        udpOwners, fragmentSide = {}, nil
         schema = Schema:new({ budget = budget, maximumMessages = 4, maximumFields = 1, maximumBytes = 512 })
         schema:message("OrderedExample", "ordered", "events"):field("value", T.uint8)
         schema:message("ReliableExample", "reliable"):field("value", T.uint8)
@@ -205,6 +216,8 @@ describe("EstablishedConnection", function()
         assert.is_true(value.congestion:dispose())
         assert.is_true(value.estimator:dispose())
         value.acks:dispose()
+        if value.fragmentEnvelope then value.fragmentEnvelope:dispose() end
+        if value.fragmentHeader then value.fragmentHeader:dispose() end
         value.packetHeader:dispose()
         value.messageHeader:dispose()
         value.reader:dispose()
@@ -218,6 +231,7 @@ describe("EstablishedConnection", function()
         PacketAdmission.abort = originalAbort
         disposeSide(left)
         disposeSide(right)
+        if fragmentSide then disposeSide(fragmentSide) end
         for _, transport in ipairs(udpOwners) do assert.is_true(transport:close().ok) end
         assert.is_true(leftTransport:close().ok)
         assert.is_true(rightTransport:close().ok)
@@ -265,6 +279,75 @@ describe("EstablishedConnection", function()
         Reservation.release = originalRelease
         assert.same({ true, 1 }, { left.connection:update(0, 1) })
         assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+    end)
+
+    --- A selected fragment profile emits a versioned frame and retires it on a carrying-packet ACK.
+    --- @return nil
+    it("schedules a fragmented parent through the established sender", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42", fragmentBytes = 1,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
+        assert.same({ true, 1 }, { fragmentSide.connection:update(0, 1) })
+        local datagram = assert(rightTransport:receive())
+        local _, _, _, offset = RoutingEnvelope.inspect(datagram)
+        assert.is_true(fragmentSide.reader:reset(datagram, offset, #datagram - offset + 1 - 4))
+        local parsed, _, _, sequence = fragmentSide.packetHeader:read(fragmentSide.reader)
+        assert.is_true(parsed)
+        assert.same({ true, 0 }, { fragmentSide.messageHeader:readType(fragmentSide.reader) })
+        assert.same({ true, 16 }, { fragmentSide.fragmentEnvelope:begin(fragmentSide.reader) })
+        local ok, blockId, index, count, parentType, stream, id, total, size, dataOffset, length =
+            fragmentSide.fragmentEnvelope:finish("ordered")
+        assert.is_true(ok)
+        assert.same({ 0, 0, 1, 16, 1, 0, 1, 1 }, { blockId, index, count, parentType, stream, id, total, size })
+        assert.equals("\42", datagram:sub(dataOffset, dataOffset + length - 1))
+        assert.is_true(fragmentSide.reader:finish().ok)
+        assert.is_true(right.acks:record(sequence))
+        assert.is_true(right.connection:sendKeepAlive(0))
+        local ack, address = leftTransport:receive()
+        assert.is_true(fragmentSide.connection:receive(ack, address))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        assert.same({ 1, 1, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- A lost fragment packet is retried under the parent's existing identity.
+    --- @return nil
+    it("retransmits an unacknowledged fragment and retires it on a later packet ACK", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42", fragmentBytes = 1,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        assert.is_not_nil(rightTransport:receive())
+        assert.is_true(fragmentSide.connection:update(1, 32))
+        local datagram = assert(rightTransport:receive())
+        assert.equals(2, block:getAttempts(0))
+        local _, _, _, offset = RoutingEnvelope.inspect(datagram)
+        assert.is_true(fragmentSide.reader:reset(datagram, offset, #datagram - offset + 1 - 4))
+        local parsed, _, _, sequence = fragmentSide.packetHeader:read(fragmentSide.reader)
+        assert.is_true(parsed)
+        assert.equals(1, sequence)
+        assert.is_true(right.acks:record(sequence))
+        assert.is_true(right.connection:sendKeepAlive(1))
+        local ack, address = leftTransport:receive()
+        assert.is_true(fragmentSide.connection:receive(ack, address))
+        assert.is_true(fragmentSide.connection:update(1, 32))
+        assert.same({ 1, 1, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(3, 32))
+    end)
+
+    --- Invalid complete bodies never transfer ownership or consume a parent ID.
+    --- @return nil
+    it("rejects malformed fragmented bodies without admitting the block", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42\43", fragmentBytes = 1,
+            maximumFragments = 2, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.same({ nil, "established_fragmentation_disabled" }, { left.connection:enqueueFragmented(16, block, 0) })
+        assert.same({ nil, "trailing_input" }, { fragmentSide.connection:enqueueFragmented(16, block, 0) })
+        assert.same({ 0, 0, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
+        assert.is_true(block:fail())
+        assert.is_true(block:dispose())
     end)
 
     --- ACKs are generated automatically and retire the correct retained message.

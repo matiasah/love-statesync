@@ -12,6 +12,8 @@ local MessageHeader = require("statesync.connection.MessageHeader")
 local ConnectionSender = require("statesync.connection.ConnectionSender")
 local ConnectionReceiver = require("statesync.connection.ConnectionReceiver")
 local ReliableSender = require("statesync.connection.ReliableSender")
+local ReliableBlock = require("statesync.connection.ReliableBlock")
+local FragmentEnvelope = require("statesync.connection.FragmentEnvelope")
 local RttEstimator = require("statesync.connection.RttEstimator")
 
 --- @class SyncEstablishedConnectionBinding
@@ -31,6 +33,8 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field header SyncMessageHeader Borrowed message-header codec.
 --- @field estimator SyncRttEstimator Exclusively borrowed retransmission estimator.
 --- @field bindings SyncEstablishedConnectionBinding[] Dense selected type mappings.
+--- @field fragmentEnvelope SyncFragmentEnvelope? Exclusively borrowed selected fragment codec; defaults to disabled.
+--- @field fragmentType integer? Reserved outer fragment message type; required with fragmentEnvelope.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncEstablishedConnection
@@ -50,6 +54,9 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _cursor integer Next owner to scan for due transmissions.
 --- @field private _reference SyncConnectionSendReference[]? Reused single-reference transaction.
 --- @field private _emptyReferences table? Reused empty reference list.
+--- @field private _fragmentEnvelope SyncFragmentEnvelope? Borrowed selected fragment codec.
+--- @field private _fragmentType integer? Reserved outer fragment type.
+--- @field private _nextBlock integer Next non-reused outgoing fragment block ID.
 --- @field private _endpoint SyncEstablishedEndpoint? Endpoint exclusively routing this connection.
 --- @field private _pendingOutcome string? Tracker outcome not yet accepted by packet references.
 --- @field private _pendingSequence integer? Packet sequence for the pending outcome.
@@ -139,7 +146,8 @@ function EstablishedConnection:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_established_connection_options")
     for key in next, options do
         assert(key == "budget" or key == "sender" or key == "receiver" or key == "reader" or key == "writer"
-            or key == "header" or key == "estimator" or key == "bindings" or key == "logger",
+            or key == "header" or key == "estimator" or key == "bindings" or key == "fragmentEnvelope"
+            or key == "fragmentType" or key == "logger",
             "invalid_established_connection_option")
     end
     local budget, sender, receiver, header = options.budget, options.sender, options.receiver, options.header
@@ -162,6 +170,18 @@ function EstablishedConnection:new(options)
     assert(Class.isInstance(options.estimator, RttEstimator) and not options.estimator._closed,
         "invalid_established_connection_estimator")
     local count = EstablishedConnection._validateBindings(options.bindings, header)
+    if options.fragmentEnvelope ~= nil then
+        assert(Class.isInstance(options.fragmentEnvelope, FragmentEnvelope) and not options.fragmentEnvelope._closed
+            and not options.fragmentEnvelope._reader and options.fragmentEnvelope._messages == header
+            and options.fragmentEnvelope._fragments and not options.fragmentEnvelope._fragments._closed
+            and MessageHeader._inRange(options.fragmentType, 0, header._typeMaximum),
+            "invalid_established_fragment_profile")
+        for index = 1, count do
+            assert(options.bindings[index].typeId ~= options.fragmentType, "duplicate_established_fragment_type")
+        end
+    else
+        assert(options.fragmentType == nil, "invalid_established_fragment_profile")
+    end
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
@@ -170,6 +190,7 @@ function EstablishedConnection:new(options)
         _header = header, _estimator = options.estimator, _bindings = {}, _owners = {}, _ownerIds = {},
         _ownerCount = 0, _cursor = 1, _sequenced = {}, _reference = { { owner = 0, message = 0 } },
         _emptyReferences = {},
+        _fragmentEnvelope = options.fragmentEnvelope, _fragmentType = options.fragmentType, _nextBlock = 0,
         _time = 0, _ackDue = false, _failOwner = 1, _failed = false, _closed = false, _busy = false,
     }, EstablishedConnection)
     local admitted = Budget.reserve(budget, { items = 4 + 8 * count, bytes = sender._maximumBytes })
@@ -217,6 +238,74 @@ function EstablishedConnection:_findOwner(owner)
     for index = 1, self._ownerCount do
         if self._ownerIds[index] == owner then return self._owners[index] end
     end
+end
+
+--- Admits a caller-created block into the selected reliable message ID space.
+--- The connection takes block ownership only after body and fragment-profile validation.
+--- @param typeId any Selected reliable or ordered message type.
+--- @param block any Fresh caller-owned reliable block containing the encoded body.
+--- @param now any Finite nondecreasing active-time observation.
+--- @return integer? id Contiguous parent message ID, absent on refusal.
+--- @return string? reason Stable profile, validation or bounded admission refusal.
+function EstablishedConnection:enqueueFragmented(typeId, block, now)
+    if self._closed or self._failed then return nil, "established_connection_closed" end
+    if self._busy then return nil, "established_connection_in_use" end
+    if not self._fragmentEnvelope then return nil, "established_fragmentation_disabled" end
+    if not ReliableSender._clock(now) or now < self._time then return nil, "invalid_reliable_time" end
+    if not MessageHeader._inRange(typeId, 0, self._header._typeMaximum) then
+        return nil, "invalid_established_connection_message"
+    end
+    local entry = self._bindings[typeId]
+    if not entry or not entry.sender or not Class.isInstance(block, ReliableBlock) or block._closed
+        or block._failed or block._busy or block._sendOwner or block._pending ~= nil then
+        return nil, "invalid_established_fragment"
+    end
+    self._busy = true
+    local called, id, reason = pcall(EstablishedConnection._enqueueFragmented, self, entry, block, now)
+    self._busy = false
+    if not called then self._failed = true; return nil, "established_connection_internal_error" end
+    return id, reason
+end
+
+--- Validates and admits an outgoing fragmented parent without creating a packet.
+--- @param entry SyncEstablishedConnectionBinding Selected parent binding.
+--- @param block SyncReliableBlock Fresh caller-owned parent block.
+--- @param now number Monotonic active-time observation.
+--- @return integer? id Assigned reliable message ID.
+--- @return string? reason Validation, profile or admission refusal.
+function EstablishedConnection:_enqueueFragmented(entry, block, now)
+    self._time = now
+    local envelope, header, sender = self._fragmentEnvelope, self._header, self._sender
+    local fragmentHeader = envelope._fragments
+    if envelope._closed or envelope._reader or fragmentHeader._closed or header._closed then
+        return nil, "established_fragment_codec_unavailable"
+    end
+    if self._nextBlock > fragmentHeader._blockMaximum then return nil, "profile_capacity" end
+    if #block._payload > envelope._maximumBytes or block._fragmentBytes > envelope._maximumFragmentBytes
+        or block._count > envelope._maximumFragments or block._count > fragmentHeader._countMaximum
+        or block._count - 1 > fragmentHeader._indexMaximum then return nil, "invalid_established_fragment" end
+    local bits, _, hasStream = header:_delivery(entry.mode)
+    local overhead = 1 + #sender._token + math.ceil(sender._header._bitCount / 8) + sender._tagBytes
+        + math.ceil(header._typeBits / 8) * 2
+        + math.ceil((fragmentHeader._blockBits + fragmentHeader._indexBits + fragmentHeader._countBits) / 8)
+        + 7 + math.ceil((bits + (hasStream and header._streamBits or 0)) / 8)
+    if overhead + math.min(block._fragmentBytes, #block._payload) > sender._maximumBytes
+        or overhead + math.min(block._fragmentBytes, #block._payload) > self._writer._capacity then
+        return nil, "datagram_too_large"
+    end
+    local reset, reason = self._reader:reset(block._payload)
+    if not reset then return nil, reason end
+    local valid
+    valid, reason = entry.codec:skip(self._reader)
+    if not valid then return nil, reason or self._reader:getError() or "invalid_reliable_body" end
+    local finished = self._reader:finish()
+    if not finished.ok then return nil, finished.error end
+    local id, failure = entry.sender:enqueueBlock(block, now)
+    if id == nil then return nil, failure end
+    block._wireType, block._wireMode, block._wireStream, block._wireBlock =
+        entry.typeId, entry.mode, entry.stream, self._nextBlock
+    self._nextBlock = self._nextBlock + 1
+    return id
 end
 
 --- Validates and admits one complete encoded body into its reliable ID space.
@@ -579,6 +668,63 @@ function EstablishedConnection:update(now, maximumWork)
     return updated, result
 end
 
+--- Attempts one due fragment using pre-admitted packet references and congestion credit.
+--- @param block SyncReliableBlock Connection-owned fragmented parent.
+--- @param ownerId integer Connection-local message ID-space identity.
+--- @param id integer Parent message ID within that space.
+--- @param now number Monotonic active-time observation.
+--- @return boolean healthy Whether scheduling avoided a terminal or retryable refusal.
+--- @return boolean|string sent Whether one fragment was sent, or a stable refusal.
+function EstablishedConnection:_sendFragment(block, ownerId, id, now)
+    if not self._fragmentEnvelope or block._wireBlock == nil or block._wireType == nil then
+        self._failed = true
+        return false, "established_fragment_invariant"
+    end
+    for index = 0, block._count - 1 do
+        if not block._acked[index + 1] then
+            local attempts = block:getAttempts(index)
+            local delay = self._estimator:getBackoff(attempts)
+            local payload, reason = block:prepare(index, now, delay)
+            if payload then
+                local writer = self._writer
+                local written, failure = writer:reset()
+                if written then
+                    written, failure = self._header:write(writer, "unreliable", self._fragmentType, nil, nil)
+                end
+                if written then
+                    written, failure = self._fragmentEnvelope:write(writer, block._wireBlock, index, block._wireType,
+                        block._wireMode, block._wireStream, id, payload, block._fragmentBytes)
+                end
+                if not written then
+                    local canceled = block:cancel(index)
+                    self._failed = true
+                    if not canceled then return false, "reliable_attempt_invariant" end
+                    return false, failure or "fragment_encoding_failed"
+                end
+                local frame = writer:finish()
+                local reference = self._reference[1]
+                reference.owner, reference.message, reference.fragment = ownerId, id, index
+                local accepted, status, uncertain = self._sender:send(frame, self._reference, now)
+                if accepted then
+                    if not block:commit(index) then self._failed = true; return false, "reliable_commit_invariant" end
+                    self._ackDue = false
+                    return true, true
+                end
+                local resolved
+                if self._sender._failed and uncertain ~= nil then resolved = block:commit(index)
+                else resolved = block:cancel(index) end
+                if self._sender._failed then self._failed = true end
+                if not resolved then self._failed = true; return false, "reliable_attempt_invariant" end
+                return false, status
+            elseif reason ~= "reliable_retry_not_due" then
+                self._failed = true
+                return false, reason
+            end
+        end
+    end
+    return true, false
+end
+
 --- Processes ACKs, expires timed-out packets and transmits due reliable messages.
 --- @param now number Current active-time observation.
 --- @param maximumWork integer Maximum transitions or sends.
@@ -618,13 +764,19 @@ function EstablishedConnection:_update(now, maximumWork)
         if not healthy then self._failed = true; return false, failure end
         local base, nextId = owner:getStatus()
         for id = base, nextId - 1 do
-            local attempts = owner:getAttempts(id)
+            local attempts, attemptReason = owner:getAttempts(id)
+            if attemptReason == "reliable_message_is_fragmented" then
+                local block = owner._payloads[id % owner._capacity + 1]
+                local healthyFragment, sent = self:_sendFragment(block, self._ownerIds[index], id, now)
+                if not healthyFragment then return false, sent end
+                if sent then work = work + 1; break end
+            end
             if attempts ~= nil then
                 local delay = self._estimator:getBackoff(attempts)
                 local frame, refusal = owner:prepare(id, now, delay)
                 if frame then
                     local reference = self._reference[1]
-                    reference.owner, reference.message = self._ownerIds[index], id
+                    reference.owner, reference.message, reference.fragment = self._ownerIds[index], id, nil
                     local accepted, status, uncertain = self._sender:send(frame, self._reference, now)
                     if accepted then
                         if not owner:commit(id) then self._failed = true; return false, "reliable_commit_invariant" end
@@ -690,6 +842,7 @@ function EstablishedConnection:_retire()
         self._reservation = nil
     end
     self._sender, self._receiver, self._reader, self._writer, self._header = nil, nil, nil, nil, nil
+    self._fragmentEnvelope = nil
     self._estimator, self._bindings, self._owners, self._ownerIds, self._reference = nil, nil, nil, nil, nil
     self._sequenced, self._emptyReferences = nil, nil
 end

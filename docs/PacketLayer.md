@@ -5,7 +5,7 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and a preselected four-mode unfragmented established-message path implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers, a preselected four-mode unfragmented established-message path and opt-in outgoing fragment scheduling implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
 > datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
 > delivery do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
@@ -1582,14 +1582,19 @@ Bindings are copied, and their codecs and all underlying owners must remain live
 exclusively serialized with this coordinator. It reserves `4 + 8 * bindingCount`
 items and one maximum-datagram scratch allowance; retained frame and delivery
 accounting belongs to the individual send and receive owners.
+Optionally supply a borrowed `fragmentEnvelope` using the same message header, together
+with a distinct reserved `fragmentType`, to enable explicit fragmented sends. The
+envelope and its component codecs must remain live and exclusively serialized with the
+connection.
 
 | Method | Implemented contract |
 | --- | --- |
 | `enqueue(typeId, body, now, deadline)` | Validate a canonical encoded reliable/ordered body, construct its complete frame, and admit it to the correct bounded send window. Returns the contiguous message ID or `nil, reason`. |
+| `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. Failed admission leaves the block with its caller. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source)` | Delegate to the authenticated established receiver. Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
-| `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window scans are additional. Retryable capacity/refund failures are returned explicitly. |
+| `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
 | `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and clean receive owners. |
 | `dispose()` | Release coordination resources only after retained packet/reference/send obligations and pending ACK work are drained; borrowed owners stay open. Cleanup is retryable. |
@@ -1602,13 +1607,14 @@ receive retention, not application processing. Lost packet attempts are retried 
 the sender's retry/deadline limits; exhaustion fences the coordinator and requires
 terminal cleanup. A failed ACK-payload release remains retained for retry.
 Resolved packet associations carrying fragment indices are applied to the owning
-sender's block, with retryable final retirement; the coordinator does not yet create,
-schedule, frame or receive those fragments.
+sender's block, with retryable final retirement. The caller constructs the block; the
+coordinator frames one selected fragment per packet and retries it on loss.
 
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout
 policy, and consumes receive owners. It has static type-to-stream mappings, sends one
-unfragmented message per data packet, does not integrate block fragmentation or dynamic
+message or fragment per data packet, does not automatically fragment messages, receive
+fragment packets or provide dynamic
 entity streams, and does not implement bootstrap, handshake, negotiation, liveness
 progress, encryption, or disconnect.
 

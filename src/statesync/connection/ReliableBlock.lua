@@ -33,6 +33,10 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _pending integer? Zero-based index of one prepared send attempt.
 --- @field private _pendingDue number? Captured retry deadline for the pending attempt.
 --- @field private _sendOwner SyncReliableSender? Sender owning this block's message identity.
+--- @field private _wireType integer? Connection-selected parent message type.
+--- @field private _wireMode "reliable"|"ordered"|nil Connection-selected parent delivery mode.
+--- @field private _wireStream integer? Connection-selected ordered stream.
+--- @field private _wireBlock integer? Connection-selected non-reused block ID.
 --- @field private _failed boolean Whether terminal failure fenced the block.
 --- @field private _closed boolean Whether retirement has begun.
 --- @field private _busy boolean Whether retirement is active.
@@ -278,6 +282,7 @@ end
 --- @return nil
 function ReliableBlock:_retire()
     self._payload, self._attempts, self._due, self._acked = nil, nil, nil, nil
+    self._wireType, self._wireMode, self._wireStream, self._wireBlock = nil, nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "reliable_block_reservation_release_failed")
