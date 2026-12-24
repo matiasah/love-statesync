@@ -196,8 +196,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File spec\run.ps1
   treating absent Docker or services as a pass. These suites are not prerequisites for
   unrelated local work.
 - For hot-path changes also run `HotPathAllocation_spec.lua` and the affected `bench/`
-  benchmark. Keep the demo current for public behavior/API changes and run
-  `powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -SmokeTest`.
+  benchmark. Keep the demos current for public behavior/API changes and run
+  `powershell -NoProfile -ExecutionPolicy Bypass -File spec\demo-smoke.ps1`.
 - Documentation-only changes need local link/anchor checks and diagram alignment checks,
   not a runtime suite. Stress tests remain subject to the authorization and loopback rules
   in [DDoS protection](DDoSProtection.md#verification-and-rollout).

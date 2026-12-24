@@ -176,32 +176,46 @@ for retry; failed memory-adapter admission preserves any already-created handle.
 These are building blocks, not a working networked game runtime. Consult their feature
 documents for supported APIs and lifecycle requirements:
 
-## Simplest server/client/entity demo
+## Demos
 
-The launchable demo shows one server, one client and one moving entity. The server owns
-the entity position, and the window renders the client-side entity mirror:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1
-```
-
-For a terminal-only smoke verification:
+Each demo has its own folder, LÖVE entry point, configuration and launcher. The launchers
+stage only that demo and the library in a temporary LÖVE application; demo code is not
+shared between applications. Run them from the repository root:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -SmokeTest
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\memory\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\threads\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\udp-server\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\udp-client\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\ten-players\server\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\ten-players\clients\run.ps1
 ```
 
-The default launch runs both roles as separate LÖVE threads sharing only UDP channels.
-The server thread owns one `UdpTransport` at `127.0.0.1:22122`; the client thread owns
-its own UDP socket and renders the latest authoritative position. This is a real loopback
-UDP exchange, not a shared `MemoryNetwork`.
+The memory demo runs a server and client on an isolated `MemoryNetwork`. The threaded
+demo uses two LÖVE threads and loopback UDP. The standalone UDP server and client are
+separate applications: start the server and then the client in another terminal. Both
+UDP examples use port `22122`, so run only one server at a time. These UDP examples
+exchange simple demo datagrams rather than state-sync session replication.
+
+The ten-player demo has a separate server and client application. Start the server,
+then the clients in another terminal. The client application simulates ten independent
+UDP sockets, each with its own mirror; its window shows client 1's view. The server
+spawns and moves one authoritative player per client and broadcasts all positions.
+This example uses loopback port `22123` and its own simple demo datagrams, not session
+replication.
+
+Run every demo's smoke test, including real exchanges between the standalone processes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -Role Threads
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -Role Threads -SmokeTest
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\demo-smoke.ps1
 ```
 
-VS Code launch entries are provided for the interactive demo, smoke test, L3 world/session
+The memory and threaded launchers also accept `-SmokeTest` independently. The standalone
+server and client smoke tests must run together and require their UDP ports to be free.
+The original `demo\run.ps1 -Role Threads|Memory|Server|Client` commands remain supported;
+without a role the threaded demo runs.
+
+VS Code launch entries are provided for each demo, the threaded smoke test, L3 world/session
 selectors and full LÖVE suite.
 Use `-Verbose` with `spec\run.ps1` to print individual test names instead of only progress dots:
 

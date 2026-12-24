@@ -1,4 +1,4 @@
---- Runs a UDP client mirror in a dedicated LÖVE thread.
+--- Runs the threaded demo's UDP client mirror.
 
 local UdpTransport = require("statesync.transport.UdpTransport")
 local Address = require("statesync.transport.Address")

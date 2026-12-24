@@ -2490,13 +2490,15 @@ document when they change a budget.
 
 ## Demo
 
-`demo/` is a small playable game that uses the library unchanged: its own environment/member
-entity classes, systems, content and drawing. It has a smoke-test mode that starts a listen server with bot
-clients, runs for a few seconds, checks that mirrors converged, and writes a screenshot.
+The demos have independent applications under `demo/`. Their smoke suite runs the
+in-memory and threaded examples, verifies the client fails without a server, then starts
+the client before the standalone UDP server and checks that they exchanged packets.
+The ten-player case also checks all ten independent clients observe all ten players
+moving, verifies startup without a server fails, and reconnects the clients. The UDP
+tests require ports `22122` and `22123` to be free.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -SmokeTest
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\demo-smoke.ps1
 ```
 
 ## Definition of done for a change

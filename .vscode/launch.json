@@ -4,29 +4,50 @@
         {
             "type": "node-terminal",
             "request": "launch",
-            "name": "Run server/client/entity demo",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Threads",
+            "name": "Love StateSync: Demo: threaded UDP",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\threads\\run.ps1\"",
             "cwd": "${workspaceFolder}"
         },
         {
             "type": "node-terminal",
             "request": "launch",
-            "name": "Smoke-test L3 demo",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Threads -SmokeTest",
+            "name": "Love StateSync: Smoke-test threaded UDP demo",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\threads\\run.ps1\" -SmokeTest",
             "cwd": "${workspaceFolder}"
         },
         {
             "type": "node-terminal",
             "request": "launch",
-            "name": "Run UDP server",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Server",
+            "name": "Love StateSync: Demo: in-memory server/client",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\memory\\run.ps1\"",
             "cwd": "${workspaceFolder}"
         },
         {
             "type": "node-terminal",
             "request": "launch",
-            "name": "Run UDP client",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\run.ps1\" -Role Client",
+            "name": "Love StateSync: Demo: UDP server",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\udp-server\\run.ps1\"",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
+            "name": "Love StateSync: Demo: UDP client",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\udp-client\\run.ps1\"",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
+            "name": "Love StateSync: Demo: 10-player server",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\ten-players\\server\\run.ps1\"",
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "node-terminal",
+            "request": "launch",
+            "name": "Love StateSync: Demo: 10 simulated clients",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}\\demo\\ten-players\\clients\\run.ps1\"",
             "cwd": "${workspaceFolder}"
         },
         {

@@ -12,6 +12,7 @@ local elapsed = 0
 local sendElapsed = 0
 local lastTick = -1
 local clientAddress
+local smokeTest = false
 
 --- Prints one server status line.
 --- @param detail string Status detail.
@@ -21,10 +22,14 @@ local function printStatus(detail)
 end
 
 --- Starts the server, world and UDP endpoint.
+--- @param args string[] LÖVE arguments.
 --- @return nil
-function love.load()
+function love.load(args)
+    for _, argument in ipairs(args) do
+        if argument == "--smoke-test" then smokeTest = true end
+    end
     io.stdout:setvbuf("no")
-    budget = Budget:new({ limits = Limits:new({ items = 2048, bytes = 65536 }) })
+    budget = Budget:new({ limits = Limits:new({ items = 2048, bytes = 65536, handles = 16 }) })
     schema = Schema:new({
         budget = budget,
         maximumEntityClasses = 2,
@@ -49,6 +54,16 @@ function love.load()
     assert(bound.ok, bound.error)
     printStatus("listening on UDP 127.0.0.1:22122")
     printStatus("authoritative Player#1 started")
+end
+
+--- Stops owned server resources.
+--- @return nil
+local function stopServer()
+    if transport then transport:close() end
+    if world then world:dispose() end
+    if schema then schema:dispose() end
+    if budget then budget:dispose() end
+    printStatus("stopped")
 end
 
 --- Moves the authoritative entity and broadcasts its position.
@@ -100,16 +115,12 @@ function love.update(dt)
             if not sent.ok then printStatus("hello send failed: " .. sent.error) end
         end
     end
-end
-
---- Stops owned server resources.
---- @return nil
-local function stopServer()
-    if transport then transport:close() end
-    if world then world:dispose() end
-    if schema then schema:dispose() end
-    if budget then budget:dispose() end
-    printStatus("stopped")
+    if smokeTest and elapsed >= 5 then
+        local passed = clientAddress ~= nil
+        printStatus(passed and "smoke: PASS" or "smoke: FAIL no client")
+        stopServer()
+        love.event.quit(passed and 0 or 1)
+    end
 end
 
 --- Handles Escape shutdown.

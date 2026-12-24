@@ -8,6 +8,9 @@ local mirrorY = 300
 local mirrorTick = 0
 local packetsReceived = 0
 local serverAddress
+local smokeTest = false
+local smokeElapsed = 0
+local helloElapsed = 0
 
 --- Prints one client status line.
 --- @param detail string Status detail.
@@ -17,8 +20,12 @@ local function printStatus(detail)
 end
 
 --- Starts the UDP client socket and sends one discovery packet.
+--- @param args string[] LÖVE arguments.
 --- @return nil
-function love.load()
+function love.load(args)
+    for _, argument in ipairs(args) do
+        if argument == "--smoke-test" then smokeTest = true end
+    end
     io.stdout:setvbuf("no")
     transport = UdpTransport:new({ maximumDatagramBytes = 1200 })
     local bound = transport:bind("127.0.0.1", 0)
@@ -31,11 +38,24 @@ function love.load()
     printStatus("sent HELLO to 127.0.0.1:22122")
 end
 
---- Polls UDP state and updates the local mirror.
---- @param _dt number Frame delta.
+--- Stops the UDP client.
 --- @return nil
-function love.update(_dt)
+local function stopClient()
+    if transport then transport:close() end
+    printStatus("stopped")
+end
+
+--- Polls UDP state and updates the local mirror.
+--- @param dt number Frame delta.
+--- @return nil
+function love.update(dt)
     if not transport then return end
+    helloElapsed = helloElapsed + dt
+    if packetsReceived == 0 and helloElapsed >= 0.25 then
+        helloElapsed = 0
+        local sent = transport:send("HELLO", serverAddress)
+        if not sent.ok then printStatus("hello resend failed: " .. sent.error) end
+    end
     while true do
         local datagram, source, reason = transport:receive()
         if reason then
@@ -63,13 +83,15 @@ function love.update(_dt)
             end
         end
     end
-end
-
---- Stops the UDP client.
---- @return nil
-local function stopClient()
-    if transport then transport:close() end
-    printStatus("stopped")
+    if smokeTest then
+        smokeElapsed = smokeElapsed + dt
+        if packetsReceived > 0 or smokeElapsed >= 4 then
+            local passed = packetsReceived > 0
+            printStatus(passed and "smoke: PASS" or "smoke: FAIL no server packets")
+            stopClient()
+            love.event.quit(passed and 0 or 1)
+        end
+    end
 end
 
 --- Handles Escape shutdown.

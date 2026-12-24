@@ -1,4 +1,4 @@
---- Runs the authoritative UDP server in a dedicated LÖVE thread.
+--- Runs the threaded demo's authoritative UDP server.
 
 package.path = "./?.lua;./?/init.lua;" .. package.path
 

@@ -1,4 +1,4 @@
---- Launches separate server and client LÖVE threads sharing only UDP channels.
+--- Launches separate server and client LÖVE threads communicating over UDP.
 
 local serverThread
 local clientThread

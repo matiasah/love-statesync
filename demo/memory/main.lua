@@ -2,7 +2,6 @@
 
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
-local Result = require("statesync.core.Result")
 local Schema = require("statesync.schema.Schema")
 local T = require("statesync.codec.WireTypes")
 local MemoryNetwork = require("statesync.transport.MemoryNetwork")
