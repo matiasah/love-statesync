@@ -3,6 +3,7 @@
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Reservation = require("statesync.core.Reservation")
+local Reader = require("statesync.codec.ByteReader")
 local Component = require("statesync.schema.Component")
 local Schema = require("statesync.schema.Schema")
 local T = require("statesync.codec.WireTypes")
@@ -60,7 +61,7 @@ describe("Schema component declarations", function()
             "invalid_attribute_audience")
         assert.has_error(function() component:attribute("x", T.bool, { send = "always" }) end,
             "invalid_attribute_send")
-        assert.has_error(function() component:attribute("x", T.bool, { default = false }) end,
+        assert.has_error(function() component:attribute("x", T.bool, { predicted = true }) end,
             "unsupported_attribute_option")
         assert.equals(0, component:getAttributeCount())
         component:attribute("x", T.bool):attribute("y", T.uint8)
@@ -71,6 +72,40 @@ describe("Schema component declarations", function()
         assert.same({ nil, "invalid_component_index" }, { schema:getComponentAt(0) })
         schema:component("Two")
         assert.has_error(function() schema:component("Three") end, "schema_component_capacity")
+    end)
+
+    --- Explicit mutable defaults are captured as immutable validated encoded bytes.
+    --- @return nil
+    it("copies structured defaults into canonical encoded storage", function()
+        local wireType = T.array(T.uint8, 3)
+        local value = { 1, 2 }
+        local component = schema:component("One"):attribute("values", wireType, { default = value })
+        local _, _, _, _, bytes = component:getAttribute(1)
+        value[1] = 9
+        assert.equals(bytes, select(5, component:getAttribute(1)))
+        local reader = Reader:new({ budget = budget, maximumBytes = #bytes })
+        assert.is_true(reader:reset(bytes))
+        assert.same({ 1, 2, n = 2 }, wireType:read(reader))
+        assert.is_true(reader:finish().ok)
+        reader:dispose()
+        assert.has_error(function() component:attribute("bad", T.uint8, { default = 256 }) end,
+            "invalid_attribute_default")
+        component:attribute("flag", T.bool, { default = false })
+        assert.equals("\0", select(5, component:getAttribute(2)))
+        assert.equals(2, component:getAttributeCount())
+    end)
+
+    --- Failed temporary writer retirement fences the schema until cleanup is retried.
+    --- @return nil
+    it("retains default encoder cleanup failure without publishing an attribute", function()
+        local component = schema:component("One")
+        Reservation.release = function() error("injected_release_failure") end
+        local ok, owner = pcall(component.attribute, component, "x", T.uint8, { default = 5 })
+        assert.is_false(ok)
+        assert.equals(schema, owner)
+        assert.same({ nil, "schema_closed" }, { component:getAttributeCount() })
+        Reservation.release = release
+        schema:dispose()
     end)
 
     --- Failed schema freeze does not publish component formats or lock attributes.

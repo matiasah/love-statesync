@@ -10,6 +10,7 @@ local Operation = require("statesync.schema.Operation")
 --- @field types SyncWireType[] Ordered qualified wire types.
 --- @field audiences string[] Ordered audience policies.
 --- @field sends string[] Ordered send policies.
+--- @field defaults table<integer, string|false> Ordered encoded defaults, or false when omitted.
 --- @field count integer Number of resolved attributes.
 --- @field bytes integer Logical bytes reserved for the positional format.
 --- @field format SyncFormat Immutable positional format.
@@ -26,6 +27,7 @@ local Operation = require("statesync.schema.Operation")
 --- @field private _types table<integer, SyncWireType|false>? Direct qualified types.
 --- @field private _audiences table<integer, string|false>? Direct audience policies.
 --- @field private _sends table<integer, string|false>? Direct send policies.
+--- @field private _defaults table<integer, string|false>? Direct encoded defaults.
 --- @field private _count integer Number of directly declared attributes.
 --- @field private _components table<integer, SyncComponent|false>? Direct component declarations.
 --- @field private _componentCount integer Number of directly composed components.
@@ -62,7 +64,7 @@ end
 --- Appends one direct typed attribute before schema freeze.
 --- @param name string Nonempty bounded UTF-8 attribute name.
 --- @param wireType SyncWireType Qualified immutable wire declaration.
---- @param options table? Audience and send policies; defaults to all and onChange.
+--- @param options table? Optional default, audience and send policies; defaults to type zero, all and onChange.
 --- @return SyncEntityClass entityClass This declaration for chaining.
 function EntityClass:attribute(name, wireType, options)
     Component._appendAttribute(self, name, wireType, options,
@@ -155,12 +157,14 @@ end
 --- @return SyncWireType|string wireType Qualified type or stable failure reason.
 --- @return string? audience Declared visibility audience.
 --- @return string? send Declared send policy.
+--- @return string? defaultBytes Canonical explicit default, or nil when omitted.
 function EntityClass:getAttribute(index)
     if self._schema._closed then return nil, "schema_closed" end
     if type(index) ~= "number" or index < 1 or index > self._count or index % 1 ~= 0 then
         return nil, "invalid_entity_attribute_index"
     end
-    return self._names[index], self._types[index], self._audiences[index], self._sends[index]
+    return self._names[index], self._types[index], self._audiences[index], self._sends[index],
+        self._defaults[index] or nil
 end
 
 --- Adds one attribute to tentative resolved storage and charges its format bytes.
@@ -170,9 +174,10 @@ end
 --- @param wireType SyncWireType Qualified attribute type.
 --- @param audience string Captured audience.
 --- @param send string Captured send policy.
+--- @param defaultBytes string|false Encoded explicit default or false when omitted.
 --- @param remaining integer Remaining schema declaration-byte allowance.
 --- @return integer bytes Updated accumulated format-byte charge.
-function EntityClass:_appendResolved(resolved, seen, name, wireType, audience, send, remaining)
+function EntityClass:_appendResolved(resolved, seen, name, wireType, audience, send, defaultBytes, remaining)
     assert(not EntityClass._reserved[name], "reserved_entity_member")
     assert(not seen[name], "duplicate_resolved_entity_attribute")
     assert(resolved.count < self._schema._maximumFields, "resolved_entity_attribute_capacity")
@@ -183,6 +188,7 @@ function EntityClass:_appendResolved(resolved, seen, name, wireType, audience, s
     resolved.count, seen[name] = index, true
     resolved.names[index], resolved.types[index] = name, wireType
     resolved.audiences[index], resolved.sends[index] = audience, send
+    resolved.defaults[index] = defaultBytes
     return resolved.bytes
 end
 
@@ -192,14 +198,14 @@ end
 --- @return SyncEntityResolvedAttributes resolved Complete tentative class resolution.
 function EntityClass:_prepare(prepared, remaining)
     assert(remaining >= 2, "schema_declaration_bytes_full")
-    local resolved = { names = {}, types = {}, audiences = {}, sends = {}, count = 0, bytes = 2,
+    local resolved = { names = {}, types = {}, audiences = {}, sends = {}, defaults = {}, count = 0, bytes = 2,
         operations = {}, operationCount = 0 }
     local seen, seenOperations = {}, {}
     if self._base then
         local base = assert(prepared[self._base._index], "entity_base_invariant")
         for index = 1, base.count do
             self:_appendResolved(resolved, seen, base.names[index], base.types[index],
-                base.audiences[index], base.sends[index], remaining)
+                base.audiences[index], base.sends[index], base.defaults[index], remaining)
         end
         for index = 1, base.operationCount do self:_appendOperation(resolved, seenOperations, base.operations[index]) end
     end
@@ -207,7 +213,7 @@ function EntityClass:_prepare(prepared, remaining)
         local component = self._components[componentIndex]
         for index = 1, component._count do
             self:_appendResolved(resolved, seen, component._names[index], component._types[index],
-                component._audiences[index], component._sends[index], remaining)
+                component._audiences[index], component._sends[index], component._defaults[index], remaining)
         end
         for index = 1, component._operationCount do
             self:_appendOperation(resolved, seenOperations, component._operations[index])
@@ -215,7 +221,7 @@ function EntityClass:_prepare(prepared, remaining)
     end
     for index = 1, self._count do
         self:_appendResolved(resolved, seen, self._names[index], self._types[index],
-            self._audiences[index], self._sends[index], remaining)
+            self._audiences[index], self._sends[index], self._defaults[index], remaining)
     end
     for index = 1, self._operationCount do
         self:_appendOperation(resolved, seenOperations, self._operations[index])
@@ -280,6 +286,7 @@ end
 --- @return SyncWireType|string wireType Qualified type or stable failure reason.
 --- @return string? audience Captured visibility audience.
 --- @return string? send Captured send policy.
+--- @return string? defaultBytes Canonical explicit default, or nil when omitted.
 function EntityClass:getResolvedAttribute(index)
     if self._schema._closed then return nil, "schema_closed" end
     if not self._schema._frozen then return nil, "schema_not_frozen" end
@@ -287,7 +294,8 @@ function EntityClass:getResolvedAttribute(index)
     if type(index) ~= "number" or index < 1 or index > resolved.count or index % 1 ~= 0 then
         return nil, "invalid_resolved_entity_attribute_index"
     end
-    return resolved.names[index], resolved.types[index], resolved.audiences[index], resolved.sends[index]
+    return resolved.names[index], resolved.types[index], resolved.audiences[index], resolved.sends[index],
+        resolved.defaults[index] or nil
 end
 
 --- Borrows the immutable resolved positional format after whole-schema freeze.

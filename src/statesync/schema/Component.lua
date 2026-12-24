@@ -3,6 +3,7 @@
 local Class = require("statesync.core.Class")
 local Limits = require("statesync.core.Limits")
 local WireType = require("statesync.codec.WireType")
+local ByteWriter = require("statesync.codec.ByteWriter")
 local Format = require("statesync.codec.Format")
 local Identifier = require("statesync.schema.Identifier")
 local Operation = require("statesync.schema.Operation")
@@ -15,6 +16,7 @@ local Operation = require("statesync.schema.Operation")
 --- @field private _types table<integer, SyncWireType|false>? Qualified attribute types.
 --- @field private _audiences table<integer, string|false>? Attribute audience policies.
 --- @field private _sends table<integer, string|false>? Attribute send policies.
+--- @field private _defaults table<integer, string|false>? Encoded explicit defaults, or false when omitted.
 --- @field private _count integer Number of declared attributes.
 --- @field private _format SyncFormat? Borrowed immutable positional format after freeze.
 --- @field private _operations table<integer, SyncOperation>? Direct operation declarations.
@@ -33,10 +35,11 @@ end
 --- Initializes fixed attribute slots after their capacity is admitted.
 --- @return nil
 function Component:_initialize()
-    self._names, self._types, self._audiences, self._sends, self._operations = {}, {}, {}, {}, {}
+    self._names, self._types, self._audiences, self._sends, self._defaults, self._operations = {}, {}, {}, {}, {}, {}
     for index = 1, self._schema._maximumFields do
         self._names[index], self._types[index] = false, false
         self._audiences[index], self._sends[index] = false, false
+        self._defaults[index] = false
     end
 end
 
@@ -70,7 +73,7 @@ end
 --- Appends one typed attribute and captures its audience and send policy.
 --- @param name string Nonempty bounded UTF-8 attribute name.
 --- @param wireType SyncWireType Qualified immutable wire declaration.
---- @param options table? Audience and send policies; defaults to all and onChange.
+--- @param options table? Optional default, audience and send policies; defaults to type zero, all and onChange.
 --- @return SyncComponent component This declaration for chaining.
 function Component:attribute(name, wireType, options)
     return Component._appendAttribute(self, name, wireType, options,
@@ -81,7 +84,7 @@ end
 --- @param owner SyncComponent|SyncEntityClass Declaration receiving the attribute.
 --- @param name string Nonempty bounded UTF-8 attribute name.
 --- @param wireType SyncWireType Qualified immutable wire declaration.
---- @param options table? Audience and send policies; defaults to all and onChange.
+--- @param options table? Optional default, audience and send policies; defaults to type zero, all and onChange.
 --- @param duplicateReason string Stable duplicate-attribute error.
 --- @param capacityReason string Stable attribute-capacity error.
 --- @return SyncComponent|SyncEntityClass declaration This declaration for chaining.
@@ -96,7 +99,7 @@ function Component._appendAttribute(owner, name, wireType, options, duplicateRea
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_attribute_options")
     for key in next, options do
-        assert(key == "audience" or key == "send", "unsupported_attribute_option")
+        assert(key == "audience" or key == "send" or key == "default", "unsupported_attribute_option")
     end
     local audience, send = options.audience, options.send
     if audience == nil then audience = "all" end
@@ -107,12 +110,49 @@ function Component._appendAttribute(owner, name, wireType, options, duplicateRea
     for index = 1, self._count do assert(self._names[index] ~= name, duplicateReason) end
     assert(self._count < schema._maximumFields, capacityReason)
     local index = self._count + 1
-    local addedBytes = #name + #wireType:getSignature() + 2 + #("f" .. index)
+    local value = rawget(options, "default")
+    local defaultBytes, defaultLength = false, 0
+    if value ~= nil then
+        local bits = wireType:measure(value, 0)
+        assert(bits ~= nil, "invalid_attribute_default")
+        defaultLength = math.ceil(bits / 8)
+    end
+    local addedBytes = #name + #wireType:getSignature() + 2 + #("f" .. index) + defaultLength
     assert(addedBytes <= schema._maximumBytes - schema._usedBytes, "schema_declaration_bytes_full")
+    if value ~= nil then defaultBytes = Component._encodeDefault(schema, wireType, value, defaultLength) end
     self._names[index], self._types[index] = name, wireType
     self._audiences[index], self._sends[index] = audience, send
+    self._defaults[index] = defaultBytes
     self._count, schema._usedBytes = index, schema._usedBytes + addedBytes
     return self
+end
+
+--- Encodes a validated default into immutable bytes using an admitted temporary writer.
+--- @param schema SyncSchema Owning declaration registry.
+--- @param wireType SyncWireType Qualified attribute type.
+--- @param value any Validated local default value.
+--- @param length integer Expected canonical encoded byte count.
+--- @return string bytes Immutable canonical default bytes.
+function Component._encodeDefault(schema, wireType, value, length)
+    local writer = ByteWriter:new({ budget = schema._budget, capacity = math.max(1, length),
+        integer64 = wireType:getInteger64Requirement(), logger = schema.logger })
+    local called, bytes = pcall(Component._writeDefault, writer, wireType, value)
+    if not pcall(ByteWriter.dispose, writer) then
+        schema._pendingWriter, schema._closed = writer, true
+        error(schema, 0)
+    end
+    assert(called and type(bytes) == "string" and #bytes == length, "attribute_default_encoding_failed")
+    return bytes
+end
+
+--- Writes one validated default to an exclusively borrowed writer.
+--- @param writer SyncByteWriter Fresh admitted writer.
+--- @param wireType SyncWireType Qualified attribute type.
+--- @param value any Validated local default.
+--- @return string bytes Canonical encoded bytes including final zero padding.
+function Component._writeDefault(writer, wireType, value)
+    assert(wireType:write(writer, value), "attribute_default_write_failed")
+    return assert(writer:finish())
 end
 
 --- Reads the exact component name while its schema remains live.
@@ -137,12 +177,14 @@ end
 --- @return SyncWireType|string wireType Qualified type or stable failure reason.
 --- @return string? audience Declared visibility audience.
 --- @return string? send Declared send policy.
+--- @return string? defaultBytes Canonical explicit default, or nil when omitted.
 function Component:getAttribute(index)
     if self._schema._closed then return nil, "schema_closed" end
     if type(index) ~= "number" or index < 1 or index > self._count or index % 1 ~= 0 then
         return nil, "invalid_component_attribute_index"
     end
-    return self._names[index], self._types[index], self._audiences[index], self._sends[index]
+    return self._names[index], self._types[index], self._audiences[index], self._sends[index],
+        self._defaults[index] or nil
 end
 
 --- Builds a tentative immutable format without publishing it.
@@ -169,8 +211,8 @@ function Component:_retire()
         for index = 1, self._operationCount do self._operations[index]:_retire() end
         self._operations = nil
     end
-    self._name, self._names, self._types, self._audiences, self._sends, self._format =
-        nil, nil, nil, nil, nil, nil
+    self._name, self._names, self._types, self._audiences, self._sends, self._defaults, self._format =
+        nil, nil, nil, nil, nil, nil, nil
     if self._reservation then
         assert(self._reservation:release().ok, "component_reservation_release_failed")
         self._reservation = nil

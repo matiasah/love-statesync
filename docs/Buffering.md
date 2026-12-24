@@ -20,10 +20,12 @@ The local [message declaration registry](Schema.md#implemented-local-message-dec
 uses fixed message, field and logical-byte reservations; its frozen stream map has separate
 admission. Bootstrap ceilings are 256 messages, 64 fields per message, 64 bytes per
 identifier and 262,144 logical declaration bytes.
-Each local component declaration separately reserves `2 + 4 * maximumFields` items,
-while its names and type signatures consume the schema's existing declaration-byte limit.
+Each local component declaration separately reserves `2 + 5 * maximumFields` items,
+while its names, type signatures and encoded explicit defaults consume the schema's
+existing declaration-byte limit. Encoding a default also borrows a separately admitted
+temporary writer, whose failed retirement remains retryable through the schema.
 Each local entity declaration reserves
-`2 + 14 * maximumFields + min(maximumComponents, 64) + maximumOperations`
+`2 + 16 * maximumFields + min(maximumComponents, 64) + maximumOperations`
 items. Its resolved positional format, including inherited type signatures, is charged
 against the same byte limit before any schema freeze is published.
 Each local operation separately reserves `2 + 4 * maximumFields` items and charges its

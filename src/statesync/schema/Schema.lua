@@ -28,6 +28,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field protected logger SyncLogger? Owned diagnostic handle until cleanup.
 --- @field private _budget SyncBudget Borrowed accounting scope for the frozen stream map.
 --- @field private _reservation SyncReservation? Owned fixed declaration and format admission.
+--- @field private _pendingWriter SyncByteWriter? Fenced default-encoding writer awaiting cleanup.
 --- @field private _messages table<integer, SyncMessageType|false>? Insertion-order definition slots.
 --- @field private _components table<integer, SyncComponent>? Insertion-order component definitions.
 --- @field private _entities table<integer, SyncEntityClass>? Insertion-order entity definitions.
@@ -219,7 +220,7 @@ function Schema:component(name)
     local addedBytes = #name + 1
     assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
     local component = Component._create(self, name)
-    local admitted = Budget.reserve(self._budget, { items = 2 + 4 * self._maximumFields })
+    local admitted = Budget.reserve(self._budget, { items = 2 + 5 * self._maximumFields })
     assert(admitted.ok, "component_capacity_unavailable")
     component._reservation = admitted.value
     self._componentCount = self._componentCount + 1
@@ -290,7 +291,7 @@ function Schema:entityClass(name, base)
     assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
     local entityClass = EntityClass._create(self, name, self._entityCount + 1, base)
     local admitted = Budget.reserve(self._budget, {
-        items = 2 + 14 * self._maximumFields + entityClass._componentLimit + self._maximumOperations,
+        items = 2 + 16 * self._maximumFields + entityClass._componentLimit + self._maximumOperations,
     })
     assert(admitted.ok, "entity_capacity_unavailable")
     entityClass._reservation = admitted.value
@@ -472,6 +473,7 @@ end
 --- Retires the owned stream map, declarations, diagnostics and capacity in retryable stages.
 --- @return nil
 function Schema:_retire()
+    if self._pendingWriter then self._pendingWriter:dispose(); self._pendingWriter = nil end
     if self._streamMap then self._streamMap:dispose(); self._streamMap = nil end
     if self._entities then
         for index = 1, self._entityCount do self._entities[index]:_retire() end

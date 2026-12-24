@@ -102,18 +102,21 @@ or locale folding is performed.
 
 `schema:component(name)` interns a component by exact semantic name. Existing names
 remain retrievable after freeze. `maximumComponents` ranges from 0 to 256; each component
-separately reserves `2 + 4 * maximumFields` items and charges its names and type
-signatures to the schema's configured declaration bytes.
+separately reserves `2 + 5 * maximumFields` items and charges its names, type
+signatures and explicitly encoded defaults to the schema's configured declaration bytes.
 
 | Method | Implemented contract |
 | --- | --- |
-| `component:attribute(name, wireType, options?)` | Append a distinct qualified typed attribute. `audience` accepts `all`, `owner`, `others`, or `server` and defaults to `all`; `send` accepts `onChange` or `initial` and defaults to `onChange`. Other options are explicitly rejected. |
+| `component:attribute(name, wireType, options?)` | Append a distinct qualified typed attribute. `default`, when supplied and non-nil, is validated and captured as canonical immutable bytes. `audience` accepts `all`, `owner`, `others`, or `server` and defaults to `all`; `send` accepts `onChange` or `initial` and defaults to `onChange`. Other options are explicitly rejected. |
 | `getComponent(name)` / `getComponentAt(index)` / `getComponentCount()` | Inspect interned definitions by name or declaration order. Positions are not wire IDs. |
-| `component:getName()` / `getAttributeCount()` / `getAttribute(index)` | Read semantic name, ordered fields, qualified types and captured scalar policies. |
+| `component:getName()` / `getAttributeCount()` / `getAttribute(index)` | Read semantic name, qualified type, captured policies and optional encoded default as five returns. An omitted default returns nil. |
 | `component:getFormat()` | Borrow its positional `Format` after the entire schema freezes. It includes all local attributes, including server-only ones; it is not a client manifest. |
 
-These are local declarations only. Attribute defaults and other
-policies, generated replication messages and manifest/binder
+The default is measured and encoded by its qualified wire type during declaration;
+mutable inputs are not retained. The temporary writer needs separate budget admission.
+If its retirement fails, the schema is fenced and thrown as the error value for explicit
+`dispose()` retry. No implicit default value is materialized by this declaration API.
+These are local declarations only. Other attribute policies, generated replication messages and manifest/binder
 integration remain unimplemented; unsupported options fail rather than being ignored.
 The schema owns and retires its components, and a failed reservation release is retryable.
 
@@ -137,7 +140,7 @@ Freeze resolves base attributes first, followed by direct components in `with` o
 direct attributes in declaration order. Duplicate names and more than `maximumFields`
 resolved attributes reject the whole freeze. Operations resolve in the same order and
 must have unique names distinct from all attributes and reserved entity members. Each entity reserves
-`2 + 14 * maximumFields + min(maximumComponents, 64) + maximumOperations` items; every resolved format is
+`2 + 16 * maximumFields + min(maximumComponents, 64) + maximumOperations` items; every resolved format is
 also charged against the schema's declaration-byte capacity, including inherited fields.
 These are local declarations, not live entities, runtime method inheritance, operation
 bindings, generated replication messages or a manifest. Local formats include server-only
