@@ -118,7 +118,7 @@ uncertain submission, signing failure and retryable transaction cleanup. It does
 fragment integration, negotiation or a complete endpoint.
 `spec/statesync/connection/EstablishedConnection_spec.lua` composes selected message
 bindings with independent send/receive owners. It checks all four unfragmented modes
-in both directions over real IPv4 UDP loopback, ordered reordering and retransmission,
+in both directions through pre-established endpoints over real IPv4 UDP loopback, ordered reordering and retransmission,
 sequenced stale suppression, authenticated-ACK routing with test-only non-cryptographic
 providers, bounded established routing and round-robin progress, rollback recovery,
 registration lifetime, IPv4 endpoint routing, and incremental failure cleanup. Profiles

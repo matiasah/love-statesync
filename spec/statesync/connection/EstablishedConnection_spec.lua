@@ -539,7 +539,7 @@ describe("EstablishedConnection", function()
         rightEndpoint:dispose()
     end)
 
-    --- Two independent established sides exchange every unfragmented delivery mode over UDP.
+    --- Two pre-established endpoints exchange every unfragmented delivery mode over UDP.
     --- @return nil
     it("exchanges all four delivery modes in both directions over IPv4 loopback", function()
         local available, socket = pcall(require, "socket")
@@ -551,29 +551,37 @@ describe("EstablishedConnection", function()
         local source = assert(from:bind("127.0.0.1", 0).value)
         local destination = assert(to:bind("127.0.0.1", 0).value)
         left, right = side(from, destination), side(to, source)
+        local leftEndpoint = EstablishedEndpoint:new({ budget = budget, transport = from, capacity = 1 })
+        local rightEndpoint = EstablishedEndpoint:new({ budget = budget, transport = to, capacity = 1 })
+        assert.is_true(leftEndpoint:register(left.connection))
+        assert.is_true(rightEndpoint:register(right.connection))
 
         --- Submits one message of each selected delivery mode.
         --- @param value table Established test side.
+        --- @param endpoint SyncEstablishedEndpoint Router for this side.
         --- @param now number Monotonic active-time observation.
         --- @return nil
-        local function sendMixed(value, now)
+        local function sendMixed(value, endpoint, now)
             assert.is_true(value.connection:send(18, "\5", now))
             assert.same({ true, 0 }, { value.connection:send(19, "\6", now) })
             assert.equals(0, value.connection:enqueue(16, "\7", now, 20))
             assert.equals(0, value.connection:enqueue(17, "\8", now, 20))
-            assert.is_true(value.connection:update(now, 32))
+            assert.is_true(endpoint:update(now, 32, 1, 32))
         end
 
-        --- Drains four expected UDP packets and verifies every delivery output.
+        --- Drains UDP packets through the endpoint and verifies every delivery output.
         --- @param transport SyncUdpTransport Receiving socket.
         --- @param target table Established test side.
+        --- @param endpoint SyncEstablishedEndpoint Receiving router.
+        --- @param now number Monotonic active-time observation.
         --- @return nil
-        local function receiveMixed(transport, target)
-            for _ = 1, 4 do
+        local function receiveMixed(transport, target, endpoint, now)
+            for _ = 1, 8 do
+                if target.output:getCount() == 2 and target.orderedReceive._count == 1
+                    and target.reliableReceive._count == 1 then break end
                 local ready = socket.select({ transport._socket }, nil, 1)
                 assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
-                local packet, address = transport:receive()
-                assert.is_true(target.connection:receive(packet, address))
+                assert.is_true(endpoint:update(now, 32, 1, 32))
             end
             assert.equals("\18\5", target.output:pop())
             assert.equals("\19\2\0\6", target.output:pop())
@@ -585,20 +593,21 @@ describe("EstablishedConnection", function()
             assert.is_true(reliableLease:release().ok)
         end
 
-        sendMixed(left, 0)
-        receiveMixed(to, right)
-        sendMixed(right, 0.1)
-        receiveMixed(from, left)
-        assert.is_true(left.connection:update(0.2, 32))
+        sendMixed(left, leftEndpoint, 0)
+        receiveMixed(to, right, rightEndpoint, 0)
+        sendMixed(right, rightEndpoint, 0.1)
+        receiveMixed(from, left, leftEndpoint, 0.2)
         local ready = socket.select({ to._socket }, nil, 1)
         assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
-        local ack, address = to:receive()
-        assert.is_true(right.connection:receive(ack, address))
-        assert.is_true(right.connection:update(0.3, 32))
+        assert.is_true(rightEndpoint:update(0.3, 32, 1, 32))
         assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
         assert.same({ 1, 1, 0, 0 }, { left.reliableSend:getStatus() })
         assert.same({ 1, 1, 0, 0 }, { right.orderedSend:getStatus() })
         assert.same({ 1, 1, 0, 0 }, { right.reliableSend:getStatus() })
-        assert.is_true(left.connection:update(2, 32))
+        assert.is_true(leftEndpoint:update(2, 32, 1, 32))
+        assert.is_true(leftEndpoint:unregister(left.connection))
+        assert.is_true(rightEndpoint:unregister(right.connection))
+        leftEndpoint:dispose()
+        rightEndpoint:dispose()
     end)
 end)
