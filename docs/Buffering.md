@@ -37,6 +37,10 @@ accounts the entire datagram separately.
 The [established-packet sender](PacketLayer.md#implemented-established-packet-sender)
 reserves one item plus twice its maximum datagram size and the token length for transient
 signed bytes; its borrowed writer, packet tracker and association owner account separately.
+The [established-message coordinator](PacketLayer.md#implemented-established-message-coordinator)
+reserves `4 + 8 * bindingCount` items and one maximum-datagram scratch allowance. Its
+reliable send owners independently reserve each retained frame and its receive owners
+independently account admitted delivery payloads.
 The [reliable-unordered receiver](PacketLayer.md#implemented-reliable-unordered-receive-retention)
 separately bounds its deduplication horizon, staged/queued delivery slots and payload bytes.
 The [reliable block sender](PacketLayer.md#implemented-reliable-block-send-retention)

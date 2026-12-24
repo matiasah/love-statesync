@@ -1,0 +1,521 @@
+--- Exercises message scheduling and acknowledgement over established transports.
+
+local Class = require("statesync.core.Class")
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local RingBuffer = require("statesync.core.RingBuffer")
+local Reservation = require("statesync.core.Reservation")
+local Reader = require("statesync.codec.ByteReader")
+local Writer = require("statesync.codec.ByteWriter")
+local Schema = require("statesync.schema.Schema")
+local MessageBinding = require("statesync.schema.MessageBinding")
+local T = require("statesync.codec.WireTypes")
+local MemoryNetwork = require("statesync.transport.MemoryNetwork")
+local MemoryTransport = require("statesync.transport.MemoryTransport")
+local UdpTransport = require("statesync.transport.UdpTransport")
+local AckWindow = require("statesync.connection.AckWindow")
+local PacketHeader = require("statesync.connection.PacketHeader")
+local MessageHeader = require("statesync.connection.MessageHeader")
+local PacketTracker = require("statesync.connection.PacketTracker")
+local PacketReferences = require("statesync.connection.PacketReferences")
+local PacketAdmission = require("statesync.connection.PacketAdmission")
+local PacketReceiver = require("statesync.connection.PacketReceiver")
+local PacketVerifier = require("statesync.connection.PacketVerifier")
+local PacketSigner = require("statesync.connection.PacketSigner")
+local ConnectionReceiver = require("statesync.connection.ConnectionReceiver")
+local ConnectionSender = require("statesync.connection.ConnectionSender")
+local EstablishedConnection = require("statesync.connection.EstablishedConnection")
+local ReliableSender = require("statesync.connection.ReliableSender")
+local ReliableReceiver = require("statesync.connection.ReliableReceiver")
+local OrderedWindow = require("statesync.connection.OrderedWindow")
+local SequencedWindow = require("statesync.connection.SequencedWindow")
+local RttEstimator = require("statesync.connection.RttEstimator")
+local Congestion = require("statesync.connection.Congestion")
+
+--- @class TestReliableSigner:SyncPacketSigner
+--- @diagnostic disable-next-line: assign-type-mismatch
+local TestSigner = Class.define("TestReliableSigner", PacketSigner)
+
+--- Creates a non-cryptographic test-only signer.
+--- @return TestReliableSigner signer Fixture signer.
+function TestSigner:new()
+    return PacketSigner.new(self)
+end
+
+--- Supplies the fixture's tag length.
+--- @param _self TestReliableSigner Fixture signer.
+--- @return integer bytes Fixture tag length.
+function TestSigner.getTagBytes(_self)
+    return 4
+end
+
+--- Emits a constant tag; this fixture provides no cryptographic protection.
+--- @param _self TestReliableSigner Fixture signer.
+--- @param _datagram string Borrowed fixture bytes.
+--- @return string tag Constant test tag.
+function TestSigner.sign(_self, _datagram)
+    return "TAG!"
+end
+
+--- @class TestReliableVerifier:SyncPacketVerifier
+--- @diagnostic disable-next-line: assign-type-mismatch
+local TestVerifier = Class.define("TestReliableVerifier", PacketVerifier)
+
+--- Creates a non-cryptographic test-only verifier.
+--- @return TestReliableVerifier verifier Fixture verifier.
+function TestVerifier:new()
+    return PacketVerifier.new(self)
+end
+
+--- Supplies the fixture's tag length.
+--- @param _self TestReliableVerifier Fixture verifier.
+--- @return integer bytes Fixture tag length.
+function TestVerifier.getTagBytes(_self)
+    return 4
+end
+
+--- Checks a constant fixture tag without providing cryptographic protection.
+--- @param _self TestReliableVerifier Fixture verifier.
+--- @param datagram string Complete fixture datagram.
+--- @return boolean valid Whether the fixture tag is present.
+function TestVerifier.verify(_self, datagram)
+    return datagram:sub(-4) == "TAG!"
+end
+
+--- Registers integrated reliable message cases.
+--- @return nil
+describe("EstablishedConnection", function()
+    local budget, schema, binding, orderedCodec, reliableCodec, unreliableCodec, sequencedCodec
+    local network, leftTransport, rightTransport
+    local left, right, udpOwners, originalRelease
+
+    --- Creates a fully bounded established side with two reliable ID spaces.
+    --- @param transport SyncTransport Bound local endpoint.
+    --- @param peer SyncAddress Remote endpoint.
+    --- @return table side Test-owned complete receive/send composition.
+    local function side(transport, peer)
+        local value = {}
+        value.reader = Reader:new({ budget = budget, maximumBytes = 128 })
+        value.writer = Writer:new({ budget = budget, capacity = 128 })
+        value.packetHeader = PacketHeader:new({ budget = budget, kindBits = 2, flagBits = 2,
+            packetBits = 8, ackBits = 8, ackValidBit = 0 })
+        value.messageHeader = MessageHeader:new({
+            budget = budget, typeBits = 5, typeMaximum = 31, streamBits = 5, streamMaximum = 31,
+            sequencedBits = 8, sequencedMaximum = 255, reliableBits = 8, reliableMaximum = 255,
+            orderedBits = 8, orderedMaximum = 255,
+        })
+        value.acks = AckWindow:new({ budget = budget, width = 8, maximum = 255 })
+        value.tracker = PacketTracker:new({ budget = budget, capacity = 8, maximumSequence = 255 })
+        value.references = PacketReferences:new({ budget = budget, capacity = 8,
+            referencesPerPacket = 1, maximumSequence = 255 })
+        value.congestion = Congestion:new({ budget = budget, minimumRate = 100, maximumRate = 10000,
+            initialRate = 1000, recoveryStep = 100, burst = 128, feedbackInterval = 1, now = 0 })
+        value.estimator = RttEstimator:new({ budget = budget, minimumTimeout = 1, maximumTimeout = 4,
+            initialTimeout = 1 })
+        value.orderedSend = ReliableSender:new({ budget = budget, capacity = 4, maximumBytes = 128,
+            maximumSequence = 255, maximumRetries = 3 })
+        value.reliableSend = ReliableSender:new({ budget = budget, capacity = 4, maximumBytes = 128,
+            maximumSequence = 255, maximumRetries = 3 })
+        value.orderedReceive = OrderedWindow:new({ budget = budget, capacity = 4, maximumBytes = 128,
+            maximumSequence = 255 })
+        value.reliableReceive = ReliableReceiver:new({ budget = budget, capacity = 4, maximumBytes = 128,
+            maximumSequence = 255 })
+        value.sequencedReceive = SequencedWindow:new({ budget = budget, maximumSequence = 255 })
+        value.admission = PacketAdmission:new({ budget = budget, acknowledgements = value.acks, maximumOwners = 3 })
+        value.output = RingBuffer:new({ budget = budget, capacity = 2, maximumBytes = 32 })
+        value.packets = PacketReceiver:new({ budget = budget, header = value.messageHeader,
+            admission = value.admission, output = value.output, maximumFrames = 2, maximumFrameBytes = 16,
+            bindings = {
+                { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec, receiver = value.orderedReceive },
+                { typeId = 17, mode = "reliable", codec = reliableCodec, receiver = value.reliableReceive },
+                { typeId = 18, mode = "unreliable", codec = unreliableCodec },
+                { typeId = 19, mode = "sequenced", stream = 2, codec = sequencedCodec,
+                    receiver = value.sequencedReceive },
+            } })
+        value.signer, value.verifier = TestSigner:new(), TestVerifier:new()
+        value.sender = ConnectionSender:new({ budget = budget, signer = value.signer, transport = transport,
+            peer = peer, token = "test", writer = value.writer, header = value.packetHeader,
+            acknowledgements = value.acks, tracker = value.tracker, references = value.references,
+            congestion = value.congestion, dataKind = 1, maximumDatagramBytes = 128 })
+        value.receiver = ConnectionReceiver:new({ budget = budget, verifier = value.verifier, peer = peer,
+            token = "test", reader = value.reader, header = value.packetHeader, packets = value.packets,
+            tracker = value.tracker, dataKind = 1, maximumDatagramBytes = 128 })
+        value.connection = EstablishedConnection:new({
+            budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
+            writer = value.writer, header = value.messageHeader, estimator = value.estimator, bindings = {
+                { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec,
+                    sender = value.orderedSend, owner = 1 },
+                { typeId = 17, mode = "reliable", codec = reliableCodec,
+                    sender = value.reliableSend, owner = 2 },
+                { typeId = 18, mode = "unreliable", codec = unreliableCodec },
+                { typeId = 19, mode = "sequenced", stream = 2, codec = sequencedCodec },
+            },
+        })
+        return value
+    end
+
+    --- Creates shared immutable codecs and two independently owned connection directions.
+    --- @return nil
+    before_each(function()
+        budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 65536 }) })
+        originalRelease = Reservation.release
+        udpOwners = {}
+        schema = Schema:new({ budget = budget, maximumMessages = 4, maximumFields = 1, maximumBytes = 512 })
+        schema:message("OrderedExample", "ordered", "events"):field("value", T.uint8)
+        schema:message("ReliableExample", "reliable"):field("value", T.uint8)
+        schema:message("UnreliableExample", "unreliable"):field("value", T.uint8)
+        schema:message("SequencedExample", "sequenced", "latest"):field("value", T.uint8)
+        assert.is_true(schema:freeze())
+        binding = MessageBinding:new({ schema = schema, budget = budget, maximumTypeId = 31,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ "ready", 4 }, { binding:step(4) })
+        orderedCodec, reliableCodec = assert(binding:get(16)), assert(binding:get(17))
+        unreliableCodec, sequencedCodec = assert(binding:get(18)), assert(binding:get(19))
+        network = MemoryNetwork:new()
+        leftTransport, rightTransport = MemoryTransport:new({ network = network }), MemoryTransport:new({ network = network })
+        local leftAddress = assert(leftTransport:bind("left", 24001).value)
+        local rightAddress = assert(rightTransport:bind("right", 24002).value)
+        left, right = side(leftTransport, rightAddress), side(rightTransport, leftAddress)
+    end)
+
+    --- Retires a side only after its packet and delivery obligations are drained.
+    --- @param value table Test-owned side.
+    --- @return nil
+    local function disposeSide(value)
+        value.connection:dispose()
+        value.sender:dispose()
+        value.receiver:dispose()
+        value.signer:dispose()
+        value.verifier:dispose()
+        value.packets:dispose()
+        value.admission:dispose()
+        assert.is_true(value.output:dispose().ok)
+        assert.is_true(value.orderedReceive:dispose())
+        assert.is_true(value.reliableReceive:dispose())
+        assert.is_true(value.sequencedReceive:dispose())
+        assert.is_true(value.orderedSend:dispose())
+        assert.is_true(value.reliableSend:dispose())
+        assert.is_true(value.tracker:dispose())
+        assert.is_true(value.references:dispose())
+        assert.is_true(value.congestion:dispose())
+        assert.is_true(value.estimator:dispose())
+        value.acks:dispose()
+        value.packetHeader:dispose()
+        value.messageHeader:dispose()
+        value.reader:dispose()
+        value.writer:dispose()
+    end
+
+    --- Retires both sides, codecs, network and budget.
+    --- @return nil
+    after_each(function()
+        Reservation.release = originalRelease
+        disposeSide(left)
+        disposeSide(right)
+        for _, transport in ipairs(udpOwners) do assert.is_true(transport:close().ok) end
+        assert.is_true(leftTransport:close().ok)
+        assert.is_true(rightTransport:close().ok)
+        assert.is_true(network:dispose().ok)
+        binding:dispose()
+        schema:dispose()
+        assert.equals(0, budget:getActiveReservations())
+        assert.is_true(budget:dispose().ok)
+    end)
+
+    --- Delivers one datagram into a selected established receiver.
+    --- @param transport SyncMemoryTransport Receiving transport.
+    --- @param target table Receiver side.
+    --- @return string bytes Received bytes for optional duplicate injection.
+    local function deliver(transport, target)
+        local datagram, address = transport:receive()
+        assert.is_not_nil(datagram)
+        assert.same({ true, "new", 0 }, { target.connection:receive(datagram, address) })
+        return datagram
+    end
+
+    --- ACKs are generated automatically and retire the correct retained message.
+    --- @return nil
+    it("delivers an ordered message and retires it after the peer acknowledgement", function()
+        assert.equals(0, left.connection:enqueue(16, "\42", 0, 20))
+        assert.same({ true, 1 }, { left.connection:update(0, 32) })
+        deliver(rightTransport, right)
+        local id, payload, lease = right.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.equals("\16\1\0\42", payload)
+        assert.is_true(lease:release().ok)
+        assert.same({ true, 1 }, { right.connection:update(0, 32) })
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 1 }, { left.connection:receive(ack, address) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- A lost packet is retried using a new packet ID without duplicating ordered delivery.
+    --- @return nil
+    it("retransmits an unacknowledged message after packet loss", function()
+        assert.equals(0, left.connection:enqueue(16, "\7", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        assert.is_not_nil(rightTransport:receive())
+        assert.is_true(left.connection:update(1.1, 32))
+        local packet = deliver(rightTransport, right)
+        local id, _, lease = right.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.is_true(lease:release().ok)
+        assert.is_true(leftTransport:send(packet, rightTransport:getLocalAddress()).ok)
+        local duplicate, address = rightTransport:receive()
+        assert.same({ true, "duplicate", 0 }, { right.connection:receive(duplicate, address) })
+        assert.same({ nil, nil, nil, "ordered_message_pending" }, { right.orderedReceive:pop() })
+        assert.is_true(right.connection:update(1.1, 32))
+        local ack, remote = leftTransport:receive()
+        assert.same({ true, "new", 1 }, { left.connection:receive(ack, remote) })
+        assert.is_true(left.connection:update(1.2, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(3.2, 32))
+    end)
+
+    --- Invalid bodies do not consume reliable message IDs.
+    --- @return nil
+    it("rejects malformed or trailing message bytes before queue admission", function()
+        assert.same({ nil, "truncated_input" }, { left.connection:enqueue(16, "", 0, 20) })
+        assert.same({ nil, "trailing_input" }, { left.connection:enqueue(16, "\1\2", 0, 20) })
+        assert.same({ 0, 0, 0, 0 }, { left.orderedSend:getStatus() })
+    end)
+
+    --- Reliable-unordered messages use their own connection-wide ID space.
+    --- @return nil
+    it("delivers and acknowledges a reliable-unordered message", function()
+        assert.equals(0, left.connection:enqueue(17, "\9", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        deliver(rightTransport, right)
+        local id, payload, lease = right.reliableReceive:pop()
+        assert.equals(0, id)
+        assert.equals("\17\0\9", payload)
+        assert.is_true(lease:release().ok)
+        assert.is_true(right.connection:update(0, 32))
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 1 }, { left.connection:receive(ack, address) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.reliableSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- Reordered packets cannot advance the ordered receive stream across its missing predecessor.
+    --- @return nil
+    it("retains out-of-order packets until the ordered gap closes", function()
+        assert.equals(0, left.connection:enqueue(16, "\1", 0, 20))
+        assert.equals(1, left.connection:enqueue(16, "\2", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        assert.is_true(left.connection:update(0, 32))
+        local first, source = rightTransport:receive()
+        local second = rightTransport:receive()
+        assert.same({ true, "new", 0 }, { right.connection:receive(second, source) })
+        assert.same({ nil, nil, nil, "ordered_message_pending" }, { right.orderedReceive:pop() })
+        assert.same({ true, "new", 0 }, { right.connection:receive(first, source) })
+        for expected = 0, 1 do
+            local id, _, lease = right.orderedReceive:pop()
+            assert.equals(expected, id)
+            assert.is_true(lease:release().ok)
+        end
+        assert.is_true(right.connection:update(0, 32))
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 2 }, { left.connection:receive(ack, address) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 2, 2, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- Terminal failure retires retained sends and packet accounting with bounded work.
+    --- @return nil
+    it("incrementally releases outstanding packet and message obligations on failure", function()
+        assert.equals(0, left.connection:enqueue(16, "\8", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        local status
+        for _ = 1, 16 do
+            local ok
+            ok, status = left.connection:fail(1)
+            assert.is_true(ok)
+            if status == "done" then break end
+            assert.equals("pending", status)
+        end
+        assert.equals("done", status)
+        assert.same({ false, "established_connection_closed" }, { left.connection:update(1, 32) })
+        assert.same({ 0, 8 }, { left.tracker:getCounts() })
+        assert.same({ 0, 8 }, { left.references:getCounts() })
+    end)
+
+    --- A failed payload release retains the terminal cleanup owner for retry.
+    --- @return nil
+    it("retries terminal cleanup after a retained payload release fails", function()
+        assert.equals(0, left.connection:enqueue(16, "\8", 0, 20))
+        Reservation.release = function() error("injected_release_failure") end
+        assert.same({ false, "reliable_cleanup_failed" }, { left.connection:fail(1) })
+        Reservation.release = originalRelease
+        local status
+        for _ = 1, 16 do
+            local ok
+            ok, status = left.connection:fail(1)
+            assert.is_true(ok)
+            if status == "done" then break end
+        end
+        assert.equals("done", status)
+    end)
+
+    --- An ACK-associated message reference remains available if its payload lease cannot be released.
+    --- @return nil
+    it("retries a failed reliable-message release after acknowledgement", function()
+        assert.equals(0, left.connection:enqueue(16, "\8", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        deliver(rightTransport, right)
+        local _, _, lease = right.orderedReceive:pop()
+        assert.is_true(lease:release().ok)
+        assert.is_true(right.connection:update(0, 32))
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 1 }, { left.connection:receive(ack, address) })
+        Reservation.release = function() error("injected_release_failure") end
+        assert.same({ false, "reliable_release_failed" }, { left.connection:update(0.1, 32) })
+        Reservation.release = originalRelease
+        assert.same({ 0, 1, 1, 4 }, { left.orderedSend:getStatus() })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- All four message modes share the established packet and ACK lifecycle.
+    --- @return nil
+    it("delivers all four unfragmented modes through established connections", function()
+        assert.same({ true }, { left.connection:send(18, "\5", 0) })
+        assert.same({ true, 0 }, { left.connection:send(19, "\6", 0) })
+        assert.equals(0, left.connection:enqueue(16, "\7", 0, 20))
+        assert.equals(0, left.connection:enqueue(17, "\8", 0, 20))
+        assert.same({ true, 2 }, { left.connection:update(0, 32) })
+        for _ = 1, 4 do deliver(rightTransport, right) end
+        assert.equals("\18\5", right.output:pop())
+        assert.equals("\19\2\0\6", right.output:pop())
+        local _, _, orderedLease = right.orderedReceive:pop()
+        local _, _, reliableLease = right.reliableReceive:pop()
+        assert.is_not_nil(orderedLease)
+        assert.is_not_nil(reliableLease)
+        assert.is_true(orderedLease:release().ok)
+        assert.is_true(reliableLease:release().ok)
+        assert.is_true(right.connection:update(0, 32))
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 4 }, { left.connection:receive(ack, address) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.same({ 1, 1, 0, 0 }, { left.reliableSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- Freshness is independent for each sequenced stream and stale payloads are not delivered.
+    --- @return nil
+    it("suppresses reordered stale sequenced messages", function()
+        assert.same({ true, 0 }, { left.connection:send(19, "\3", 0) })
+        assert.same({ true, 1 }, { left.connection:send(19, "\4", 0) })
+        local first, source = rightTransport:receive()
+        local second = rightTransport:receive()
+        assert.same({ true, "new", 0 }, { right.connection:receive(second, source) })
+        assert.same({ true, "new", 0 }, { right.connection:receive(first, source) })
+        assert.equals("\19\34\0\4", right.output:pop())
+        assert.is_nil(right.output:pop())
+        assert.is_true(right.connection:update(0, 32))
+        local ack, address = leftTransport:receive()
+        assert.same({ true, "new", 2 }, { left.connection:receive(ack, address) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- Two independent established sides exchange an ordered message over a real UDP socket pair.
+    --- @return nil
+    it("delivers and acknowledges an ordered message over IPv4 loopback", function()
+        local available, socket = pcall(require, "socket")
+        if not available then pending("LuaSocket is unavailable"); return end
+        disposeSide(left)
+        disposeSide(right)
+        local from, to = UdpTransport:new(), UdpTransport:new()
+        udpOwners = { from, to }
+        local source = assert(from:bind("127.0.0.1", 0).value)
+        local destination = assert(to:bind("127.0.0.1", 0).value)
+        left, right = side(from, destination), side(to, source)
+        assert.equals(0, left.connection:enqueue(16, "\77", 0, 20))
+        assert.is_true(left.connection:update(0, 32))
+        local ready = socket.select({ to._socket }, nil, 1)
+        assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
+        local packet, address = to:receive()
+        assert.same({ true, "new", 0 }, { right.connection:receive(packet, address) })
+        local id, _, lease = right.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.is_true(lease:release().ok)
+        assert.is_true(right.connection:update(0, 32))
+        ready = socket.select({ from._socket }, nil, 1)
+        assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
+        local ack, remote = from:receive()
+        assert.same({ true, "new", 1 }, { left.connection:receive(ack, remote) })
+        assert.is_true(left.connection:update(0.1, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.is_true(right.connection:update(2, 32))
+    end)
+
+    --- Two independent established sides exchange every unfragmented delivery mode over UDP.
+    --- @return nil
+    it("exchanges all four delivery modes in both directions over IPv4 loopback", function()
+        local available, socket = pcall(require, "socket")
+        if not available then pending("LuaSocket is unavailable"); return end
+        disposeSide(left)
+        disposeSide(right)
+        local from, to = UdpTransport:new(), UdpTransport:new()
+        udpOwners = { from, to }
+        local source = assert(from:bind("127.0.0.1", 0).value)
+        local destination = assert(to:bind("127.0.0.1", 0).value)
+        left, right = side(from, destination), side(to, source)
+
+        --- Submits one message of each selected delivery mode.
+        --- @param value table Established test side.
+        --- @param now number Monotonic active-time observation.
+        --- @return nil
+        local function sendMixed(value, now)
+            assert.is_true(value.connection:send(18, "\5", now))
+            assert.same({ true, 0 }, { value.connection:send(19, "\6", now) })
+            assert.equals(0, value.connection:enqueue(16, "\7", now, 20))
+            assert.equals(0, value.connection:enqueue(17, "\8", now, 20))
+            assert.is_true(value.connection:update(now, 32))
+        end
+
+        --- Drains four expected UDP packets and verifies every delivery output.
+        --- @param transport SyncUdpTransport Receiving socket.
+        --- @param target table Established test side.
+        --- @return nil
+        local function receiveMixed(transport, target)
+            for _ = 1, 4 do
+                local ready = socket.select({ transport._socket }, nil, 1)
+                assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
+                local packet, address = transport:receive()
+                assert.is_true(target.connection:receive(packet, address))
+            end
+            assert.equals("\18\5", target.output:pop())
+            assert.equals("\19\2\0\6", target.output:pop())
+            local _, _, orderedLease = target.orderedReceive:pop()
+            local _, _, reliableLease = target.reliableReceive:pop()
+            assert.is_not_nil(orderedLease)
+            assert.is_not_nil(reliableLease)
+            assert.is_true(orderedLease:release().ok)
+            assert.is_true(reliableLease:release().ok)
+        end
+
+        sendMixed(left, 0)
+        receiveMixed(to, right)
+        sendMixed(right, 0.1)
+        receiveMixed(from, left)
+        assert.is_true(left.connection:update(0.2, 32))
+        local ready = socket.select({ to._socket }, nil, 1)
+        assert.is_truthy(ready and ready[1], "udp_loopback_timeout")
+        local ack, address = to:receive()
+        assert.is_true(right.connection:receive(ack, address))
+        assert.is_true(right.connection:update(0.3, 32))
+        assert.same({ 1, 1, 0, 0 }, { left.orderedSend:getStatus() })
+        assert.same({ 1, 1, 0, 0 }, { left.reliableSend:getStatus() })
+        assert.same({ 1, 1, 0, 0 }, { right.orderedSend:getStatus() })
+        assert.same({ 1, 1, 0, 0 }, { right.reliableSend:getStatus() })
+        assert.is_true(left.connection:update(2, 32))
+    end)
+end)

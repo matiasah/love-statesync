@@ -148,7 +148,7 @@ packet-outcome and message associations,
 round-trip estimation and retry backoff,
 adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention, transactional reliable-message receive
-and bounded four-mode unfragmented packet parsing and admission with host-authenticator send/receive paths,
+and bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
 bounded fragment reassembly and sequenced-filter primitives,
 local message declarations, freeze, per-owner bindings, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,

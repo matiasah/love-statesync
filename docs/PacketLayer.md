@@ -5,7 +5,7 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and host-authenticator packet send/receive paths implemented; connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers and a preselected four-mode unfragmented established-message path implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
 > datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
 > delivery do not exist yet. Profiled layouts and endpoint examples below remain design
 > targets.
@@ -1522,6 +1522,50 @@ carried reliable messages, prepare and commit/cancel their own reliable send att
 process packet outcomes and references, refill congestion credit, and drive any retries.
 This sender does not perform those jobs, negotiate, handle fragmented parent lifecycles,
 establish keys, encrypt, or provide an endpoint.
+
+#### Implemented established-message coordinator
+
+`statesync.connection.EstablishedConnection` composes already-selected
+`ConnectionSender` and `ConnectionReceiver` owners into an unfragmented message path.
+They must share the same packet tracker, receive ACK window, peer and routing token;
+the tracker, packet references and reliable message send windows must initially be empty.
+Supply those owners as `sender` and `receiver`, a bounded body-validation `reader`,
+frame `writer`, selected `MessageHeader`, `RttEstimator`, an items/bytes `budget`, and
+the dense `bindings` list. A binding supplies `typeId`, `mode`, and compiled body
+`codec`; ordered/sequenced bindings also specify `stream`. Reliable/ordered bindings
+add their `ReliableSender` and a connection-local numeric `owner` identity. All
+reliable-unordered types share one sender and ID space; ordered types on the same stream
+share a sender, and distinct reliable spaces must not share an owner. Multiple
+sequenced types on one stream share a connection-local sequence counter.
+Bindings are copied, and their codecs and all underlying owners must remain live and
+exclusively serialized with this coordinator. It reserves `4 + 8 * bindingCount`
+items and one maximum-datagram scratch allowance; retained frame and delivery
+accounting belongs to the individual send and receive owners.
+
+| Method | Implemented contract |
+| --- | --- |
+| `enqueue(typeId, body, now, deadline)` | Validate a canonical encoded reliable/ordered body, construct its complete frame, and admit it to the correct bounded send window. Returns the contiguous message ID or `nil, reason`. |
+| `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
+| `receive(datagram, source)` | Delegate to the authenticated established receiver. Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
+| `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window scans are additional. Retryable capacity/refund failures are returned explicitly. |
+| `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
+| `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and clean receive owners. |
+| `dispose()` | Release coordination resources only after retained packet/reference/send obligations and pending ACK work are drained; borrowed owners stay open. Cleanup is retryable. |
+
+`now` and `deadline` use caller-supplied nondecreasing **active time**; the coordinator
+does not read a clock. A caller integrating [liveness](#implemented-liveness-tracker)
+must enforce its receive-drain barrier and use the compensated time for reliable deadlines,
+while independently establishing peer progress. An accepted packet ACK means bounded
+receive retention, not application processing. Lost packet attempts are retried under
+the sender's retry/deadline limits; exhaustion fences the coordinator and requires
+terminal cleanup. A failed ACK-payload release remains retained for retry.
+
+This is not a complete connection endpoint: the caller still selects and authenticates
+the profile and providers, reads the transport, drives the update clock and timeout
+policy, and consumes receive owners. It has static type-to-stream mappings, sends one
+unfragmented message per data packet, does not integrate block fragmentation or dynamic
+entity streams, and does not implement bootstrap, handshake, negotiation, liveness
+progress, encryption, or disconnect.
 
 #### Implemented unreliable-sequenced filtering
 

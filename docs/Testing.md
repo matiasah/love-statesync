@@ -116,6 +116,13 @@ test signers and verifiers to exercise sender-to-receiver memory-transport deliv
 IPv4 loopback submission, peer acknowledgements and references, queue backpressure,
 uncertain submission, signing failure and retryable transaction cleanup. It does not implement retransmission scheduling,
 fragment integration, negotiation or a complete endpoint.
+`spec/statesync/connection/EstablishedConnection_spec.lua` composes selected message
+bindings with independent send/receive owners. It checks all four unfragmented modes
+in both directions over real IPv4 UDP loopback, ordered reordering and retransmission,
+sequenced stale suppression, authenticated-ACK routing with test-only non-cryptographic
+providers, validation, and incremental failure cleanup. Profiles and test keys are
+preselected; it does not test a handshake, real cryptography, fragmentation, endpoint
+admission, automatic liveness, or the complete schema manifest.
 `spec/statesync/schema/StreamMap_spec.lua` checks deterministic UTF-8 byte ordering,
 4,000 named streams, 24-bit pool boundaries, malformed declarations, accounting and
 cleanup retry. It does not test a schema compiler or manifest.
