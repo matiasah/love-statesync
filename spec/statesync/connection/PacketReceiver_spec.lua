@@ -113,8 +113,9 @@ describe("PacketReceiver", function()
     end)
 
     --- Replaces the ordinary fixture with a fragmented reliable two-byte body.
+    --- @param progress boolean? Enable authenticated progress controls; defaults to false.
     --- @return nil
-    local function enableFragments()
+    local function enableFragments(progress)
         receiver:dispose()
         assert.is_true(reliable:dispose())
         reliable = ReliableReceiver:new({ budget = budget, capacity = 2, maximumBytes = 32,
@@ -138,7 +139,8 @@ describe("PacketReceiver", function()
         receiver = PacketReceiver:new({ budget = budget, header = header, admission = admission, output = output,
             bindings = declarations, maximumFrames = 4, maximumFrameBytes = 16,
             fragments = { envelope = fragmentEnvelope, typeId = 0, registry = fragmentRegistry,
-                output = fragmentOutput, reader = fragmentReader, writer = fragmentWriter, timeout = 10 } })
+                output = fragmentOutput, reader = fragmentReader, writer = fragmentWriter, timeout = 10,
+                progressType = progress and 1 or nil } })
     end
 
     --- Builds one fragment of a reliable message body.
@@ -151,6 +153,41 @@ describe("PacketReceiver", function()
         assert.is_true(fragmentEnvelope:write(writer, 0, index, 16, "reliable", nil, 0, payload, 1))
         return writer:finish()
     end
+
+    --- Progress controls require a canonical complete body and a contiguous retained block range.
+    --- @return nil
+    it("rejects malformed or unobserved authenticated fragment progress without acknowledging it", function()
+        enableFragments(true)
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 1, nil, nil))
+        assert.is_true(writer:writeUnsigned(1, 1))
+        assert.is_true(writer:writeUnsigned(0, 6))
+        local progress = writer:finish()
+        assert.is_true(reader:reset(progress:sub(1, 1) .. "\2" .. progress:sub(3)))
+        assert.same({ false, "invalid_fragment_progress" }, { receiver:receive(reader, 0, 0) })
+        assert.same({ true, "new" }, { acks:classify(0) })
+        assert.is_true(reader:reset(progress))
+        assert.same({ false, "invalid_fragment_progress" }, { receiver:receive(reader, 0, 0) })
+        assert.same({ true, "new" }, { acks:classify(0) })
+        assert.is_true(reader:reset(progress:sub(1, #progress - 1)))
+        assert.is_false(receiver:receive(reader, 0, 0))
+        assert.same({ true, "new" }, { acks:classify(0) })
+        assert.is_true(reader:reset(progress .. "\0"))
+        assert.is_false(receiver:receive(reader, 0, 0))
+        assert.same({ true, "new" }, { acks:classify(0) })
+        assert.is_true(reader:reset(fragmentBody(0, "\97\98")))
+        assert.same({ true, "new" }, { receiver:receive(reader, 0, 0) })
+        assert.is_true(writer:reset())
+        assert.is_true(header:write(writer, "unreliable", 1, nil, nil))
+        assert.is_true(writer:writeUnsigned(1, 1))
+        assert.is_true(writer:writeUnsigned(1, 6))
+        assert.is_true(reader:reset(writer:finish()))
+        assert.same({ false, "invalid_fragment_progress" }, { receiver:receive(reader, 1, 0) })
+        assert.same({ true, "new" }, { acks:classify(1) })
+        assert.is_true(reader:reset(progress))
+        assert.same({ true, "new" }, { receiver:receive(reader, 1, 0) })
+        assert.equals(1, receiver:getFragmentProgress())
+    end)
 
     --- Reordered fragments become the same framed bytes as unfragmented delivery.
     --- @return nil

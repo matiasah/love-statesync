@@ -1454,7 +1454,7 @@ Bindings are copied and remain tied to their borrowed codecs and receive owners.
 The receiver reserves `1 + 5 * bindingCount + maximumFrames` items and 1200 bytes
 for staged frames and temporary copies; each reliable owner and the output queue
 separately admit retained payload. The optional fragment profile reserves 19 more
-items.
+items, plus two when fragment progress controls are enabled.
 
 After authenticating the whole datagram, checking its routing, packet kind and peer,
 the caller passes a `ByteReader` positioned at a bounded packet-body slice and the
@@ -1491,6 +1491,7 @@ obligations and is appropriate only after terminal connection failure.
 To enable fragment admission, supply `fragments = { envelope = envelope, typeId = typeId,
 registry = registry, output = completionQueue, reader = bodyReader, writer = headerWriter,
 timeout = timeout }`. The reserved `typeId` must not be a bound message type.
+Optionally add `progressType` for the distinct reserved fragment-progress control type.
 The profile exclusively borrows a `FragmentEnvelope`, `FragmentRegistry`, distinct
 completion `RingBuffer`, a body-validation `ByteReader` large enough for the registry's
 maximum body, and a frame-header `ByteWriter`. The admission coordinator needs at least
@@ -1509,9 +1510,20 @@ delivery; the frame including its header is limited to 262,144 bytes. For standa
 use, `dispatchFragment()` resolves and attaches one queue entry to its matching owner,
 retaining it if attachment fails. After delivery, use `complete(block)` or bounded
 `completeTaken()` scans. The established coordinator runs those scans and dispatches
-automatically. The caller must still establish a replay-safe floor before retiring
-tombstones and drive terminal receive cleanup. An empty newly opened block is rolled back on rejection; cleanup
+automatically. With progress controls enabled, it also applies authenticated progress
+to the registry, retrying while a block below the floor remains live. A standalone caller
+can read `getFragmentProgress()` and must apply the retained floor and schedule cleanup
+itself. An empty newly opened block is rolled back on rejection; cleanup
 failure requires `abort()` retry. Do not retain the validation reader's old input.
+
+The optional progress frame is exclusive within its packet: the reserved message type,
+version byte `1`, and a six-byte little-endian inclusive last completed block ID. The
+corresponding floor is that ID plus one, including when it equals 2^48. The receiver
+rejects unknown versions, trailing or truncated bytes, out-of-range IDs, and a claimed
+new range that is not wholly represented by its retained fragment identities. A valid
+floor is retained before acknowledging the packet; older floors are harmless. It never
+releases live blocks merely because a peer reports progress. This control is valid only
+after packet authentication and direction-specific profile selection.
 
 This receiver does not authenticate, route, parse packet headers, apply peer ACKs,
 allocate streams, retransmit, or create an endpoint. Its
@@ -1625,6 +1637,10 @@ connection. Optionally set `fragmentWindow` to 1–256 to track a bounded span o
 block IDs. This reserves that many additional items and refuses further fragmented sends
 with `fragment_progress_window_full` until the oldest incomplete blocks are fully
 acknowledged. Tracking is disabled by default.
+Set `fragmentProgressType` to a distinct reserved type to transmit this floor. It requires
+`fragmentWindow` and reserves the largest connection-local owner identity for control
+packet references and four additional items. Both peers must explicitly select matching outgoing and incoming
+control types; automatic negotiation is not implemented.
 Set `cleanupReceive = true` to make terminal `fail` also drive the packet receiver's
 bounded receive cleanup. The default is `false`, leaving those borrowed obligations to
 the caller as before. Transferred application leases remain the consumer's responsibility.
@@ -1654,12 +1670,15 @@ sender's block, with retryable final retirement. The caller constructs the block
 coordinator frames one selected fragment per packet and retries it on loss.
 The tracked fragment floor advances only over contiguous blocks whose individual fragments
 were acknowledged and whose local retirement completed, including across independent
-message-ID owners. A failed cleanup retains the identity for retry. This is only
-**sender-side evidence**: the coordinator does not transmit the floor or retire the peer's
-tombstones. Any future progress protocol must authenticate and bind the signal to the
-correct connection and direction, handle loss and reordered values, and retry receiver
-retirement while earlier completed output remains live. Sender tracking alone does not
-prevent receiver registry exhaustion.
+message-ID owners. A failed cleanup retains the identity for retry. When explicitly
+enabled, progress is sent in authenticated connected packets and retried after the current
+retransmission timeout until a carrying packet is acknowledged. A higher floor may be sent
+before an earlier one is confirmed; old and duplicate progress is harmless. The receiver
+retains the highest accepted floor and retries retirement until all affected completed
+output has been transferred. This bounds sender tracking but does not eliminate receiver
+backpressure: live output or lost progress can still fill the peer's registry. Without
+`fragmentProgressType`, the floor is sender-side evidence only and must be securely
+communicated by another protocol.
 
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout
@@ -1777,9 +1796,9 @@ in a rotating scan and retries failed cleanup without dropping their identities.
 creating a block or advancing time. `retireBefore(floor)` advances a monotonic block-ID floor and removes
 completed tombstones below it, refusing the entire operation if any such block is live.
 The connection must independently establish that this floor is replay-safe; the registry
-cannot infer that from packet ACKs. The optional established sender's contiguous completed
-block floor can provide evidence only when securely communicated to the matching peer;
-no such transport is implemented. Blocks below it are rejected as stale, not recreated.
+cannot infer that from packet ACKs. The optional established progress control securely
+communicates its sender's contiguous completed floor when both peers explicitly select
+the matching authenticated profile. Blocks below it are rejected as stale, not recreated.
 Capacity exhaustion refuses new blocks instead of evicting obligations. After terminal
 connection failure, repeatedly call `fail(maximumWork)` to retire bounded retained
 identities; cleanup failures remain retryable. `dispose()` requires an empty registry.

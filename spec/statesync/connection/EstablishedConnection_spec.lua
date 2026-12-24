@@ -104,8 +104,9 @@ describe("EstablishedConnection", function()
     --- @param large boolean? Whether to use maximum-sized fragment bodies; defaults to false.
     --- @param cleanupReceive boolean? Whether terminal cleanup includes receive obligations; defaults to false.
     --- @param fragmentWindow integer? Optional outgoing block-ID progress window.
+    --- @param progressEnabled boolean? Whether to enable fragment progress controls; defaults to false.
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer, token, fragmentEnabled, large, cleanupReceive, fragmentWindow)
+    local function side(transport, peer, token, fragmentEnabled, large, cleanupReceive, fragmentWindow, progressEnabled)
         token = token or "test"
         local value = {}
         local datagramBytes = large and 400 or 128
@@ -154,7 +155,8 @@ describe("EstablishedConnection", function()
             value.fragmentReader = Reader:new({ budget = budget, maximumBytes = bodyLimit })
             value.fragmentWriter = Writer:new({ budget = budget, capacity = 16 })
             fragments = { envelope = value.fragmentEnvelope, typeId = 0, registry = value.fragmentRegistry,
-                output = value.fragmentOutput, reader = value.fragmentReader, writer = value.fragmentWriter, timeout = 10 }
+                output = value.fragmentOutput, reader = value.fragmentReader, writer = value.fragmentWriter, timeout = 10,
+                progressType = progressEnabled and 1 or nil }
         end
         value.packets = PacketReceiver:new({ budget = budget, header = value.messageHeader,
             admission = value.admission, output = value.output, maximumFrames = 2, maximumFrameBytes = 16,
@@ -178,6 +180,7 @@ describe("EstablishedConnection", function()
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
             writer = value.writer, header = value.messageHeader, estimator = value.estimator,
             cleanupReceive = cleanupReceive, fragmentWindow = fragmentWindow,
+            fragmentProgressType = progressEnabled and 1 or nil,
             fragmentEnvelope = value.fragmentEnvelope, fragmentType = fragmentEnabled and 0 or nil, bindings = {
                 { typeId = 16, mode = "ordered", stream = 1, codec = orderedCodec,
                     sender = value.orderedSend, owner = 1 },
@@ -365,6 +368,52 @@ describe("EstablishedConnection", function()
         assert.is_true(fragmentSide.references:resolve(3, "acked"))
         assert.is_true(fragmentSide.connection:update(0, 2))
         assert.equals(3, fragmentSide.connection:getFragmentRetirementFloor())
+    end)
+
+    --- Lost progress and ACKs are retried while receiver cleanup waits for live completion output.
+    --- @return nil
+    it("reliably communicates fragment retirement and waits for live output", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true, nil, nil, 2, true)
+        receiveSide = side(rightTransport, leftTransport:getLocalAddress(), nil, true, nil, nil, 2, true)
+        local block = ReliableBlock:new({ budget = budget, payload = "\42", fragmentBytes = 1,
+            maximumFragments = 1, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.equals(0, fragmentSide.connection:enqueueFragmented(16, block, 0))
+        assert.is_true(fragmentSide.connection:update(0, 32))
+        local datagram, address = rightTransport:receive()
+        assert.same({ true, "new", 0 }, { receiveSide.connection:receive(datagram, address, 0) })
+        assert.is_true(receiveSide.connection:sendKeepAlive(0.5))
+        local ack, peer = leftTransport:receive()
+        assert.is_true(fragmentSide.connection:receive(ack, peer, 0.5))
+        assert.is_true(fragmentSide.connection:update(0.5, 32))
+        assert.equals(1, fragmentSide.connection:getFragmentRetirementFloor())
+        assert.is_not_nil(rightTransport:receive())
+        assert.is_true(fragmentSide.connection:update(2, 32))
+        local progress, progressPeer = rightTransport:receive()
+        assert.is_not_nil(progress)
+        assert.is_true(receiveSide.connection:receive(progress, progressPeer, 2))
+        assert.is_true(receiveSide.connection:update(2, 1))
+        assert.equals(0, receiveSide.fragmentRegistry._floor)
+        local id, _, lease = receiveSide.orderedReceive:pop()
+        assert.equals(0, id)
+        assert.is_true(lease:release().ok)
+        for _ = 1, 4 do assert.is_true(receiveSide.connection:update(2, 32)) end
+        assert.equals(1, receiveSide.fragmentRegistry._floor)
+        local progressAck = leftTransport:receive()
+        assert.is_not_nil(progressAck)
+        assert.is_true(fragmentSide.connection:update(7, 32))
+        progress, progressPeer = rightTransport:receive()
+        assert.is_not_nil(progress)
+        assert.is_true(receiveSide.connection:receive(progress, progressPeer, 7))
+        assert.is_true(receiveSide.connection:update(7, 32))
+        local ackPeer
+        progressAck, ackPeer = leftTransport:receive()
+        assert.is_not_nil(progressAck)
+        assert.is_true(fragmentSide.connection:receive(progressAck, ackPeer, 7))
+        assert.is_true(fragmentSide.connection:update(7, 32))
+        assert.equals(1, fragmentSide.connection._fragmentProgressConfirmed)
+        assert.is_true(receiveSide.connection:update(12, 32))
+        assert.equals(fragmentSide.tracker._capacity, fragmentSide.tracker._freeCount)
+        assert.equals(receiveSide.tracker._capacity, receiveSide.tracker._freeCount)
     end)
 
     --- Established peers preserve ordered identity under loss, reordering and duplication.

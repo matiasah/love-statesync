@@ -1,4 +1,4 @@
---- Validates and admits complete unfragmented packet bodies.
+--- Validates and admits established packet bodies and optional fragment controls.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -26,6 +26,7 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field reader SyncByteReader Exclusively borrowed body-validation reader.
 --- @field writer SyncByteWriter Exclusively borrowed complete-frame header writer.
 --- @field timeout number Positive active-time assembly deadline interval.
+--- @field progressType integer? Reserved authenticated fragment-progress type; defaults to disabled.
 --- @class SyncPacketFragmentProfile: SyncPacketFragments
 --- @field description SyncFragmentDescription Internally owned reusable identity scratch.
 
@@ -65,6 +66,7 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field private _maximumFrameBytes integer Maximum complete encoded frame length.
 --- @field private _fragments SyncPacketFragmentProfile? Copied fragment profile and borrowed owners.
 --- @field private _newFragmentBlock integer? Newly opened block requiring rollback cleanup.
+--- @field private _fragmentProgress integer? Highest authenticated remote block retirement floor.
 --- @field private _time number Last accepted fragment active-time observation.
 --- @field private _pending boolean Whether packet rollback requires completion.
 --- @field private _failPhase "owners"|"completion"|"registry"|"output"|"done" Terminal cleanup phase.
@@ -156,7 +158,8 @@ function PacketReceiver:new(options)
         assert(type(fragments) == "table" and getmetatable(fragments) == nil, "invalid_packet_fragments")
         for key in next, fragments do
             assert(key == "envelope" or key == "typeId" or key == "registry" or key == "output"
-                or key == "reader" or key == "writer" or key == "timeout", "invalid_packet_fragments")
+                or key == "reader" or key == "writer" or key == "timeout" or key == "progressType",
+                "invalid_packet_fragments")
         end
         assert(Class.isInstance(fragments.envelope, FragmentEnvelope) and not fragments.envelope._closed
             and not fragments.envelope._reader and fragments.envelope._messages == header
@@ -179,6 +182,13 @@ function PacketReceiver:new(options)
         for index = 1, count do
             assert(options.bindings[index].typeId ~= fragments.typeId, "duplicate_packet_fragment_type")
         end
+        if fragments.progressType ~= nil then
+            assert(MessageHeader._inRange(fragments.progressType, 0, header._typeMaximum)
+                and fragments.progressType ~= fragments.typeId, "invalid_fragment_progress_type")
+            for index = 1, count do
+                assert(options.bindings[index].typeId ~= fragments.progressType, "invalid_fragment_progress_type")
+            end
+        end
     end
     local parent = options.logger
     if parent == nil then parent = budget.logger end
@@ -193,13 +203,15 @@ function PacketReceiver:new(options)
     if fragments then
         owner._fragments = { envelope = fragments.envelope, typeId = fragments.typeId,
             registry = fragments.registry, output = fragments.output, reader = fragments.reader,
-            writer = fragments.writer, timeout = fragments.timeout, description = {
+            writer = fragments.writer, timeout = fragments.timeout, progressType = fragments.progressType, description = {
                 block = 0, parentType = 0, mode = "reliable", id = 0, totalBytes = 1, fragmentBytes = 1,
                 fragmentCount = 1, now = 0, deadline = 1,
             } }
+        if fragments.progressType then owner._fragmentProgress = 0 end
     end
     local admitted = Budget.reserve(budget, {
-        items = 1 + count * 5 + options.maximumFrames + (fragments and 19 or 0),
+        items = 1 + count * 5 + options.maximumFrames + (fragments and 19 or 0)
+            + (fragments and fragments.progressType and 2 or 0),
         bytes = Limits.bootstrap():get("bootstrapDatagramBytes"),
     })
     assert(admitted.ok, "packet_capacity_unavailable")
@@ -210,6 +222,44 @@ function PacketReceiver:new(options)
         error("packet_initialization_failed", 2)
     end
     return owner
+end
+
+--- Commits an exclusive authenticated fragment-progress control after validating its complete range.
+--- @param reader SyncByteReader Packet body positioned after the reserved control type.
+--- @return boolean accepted Whether the packet and progress observation were committed.
+--- @return string? reason Stable malformed, inconsistent or admission refusal.
+function PacketReceiver:_parseFragmentProgress(reader)
+    local version, last = reader:readUnsigned(1), reader:readUnsigned(6)
+    if not reader:ok() then return false, reader:getError() end
+    local finished = reader:finish()
+    if not finished.ok then return false, finished.error end
+    local registry = self._fragments.registry
+    if version ~= 1 or last > registry._maximumBlockId then return false, "invalid_fragment_progress" end
+    local floor = last + 1
+    if floor > registry._floor then
+        local expected = floor - registry._floor
+        if expected > registry._capacity then return false, "invalid_fragment_progress" end
+        local retained = 0
+        for index = 1, registry._capacity do
+            local block = registry._records[index].block
+            if block ~= nil and block >= registry._floor and block < floor then retained = retained + 1 end
+        end
+        if retained ~= expected then return false, "invalid_fragment_progress" end
+    end
+    local committed, reason = self._admission:commit()
+    if not committed then return false, reason end
+    self._fragmentProgress = math.max(self._fragmentProgress, floor)
+    return true
+end
+
+--- Reads the highest authenticated fragment retirement floor retained by this receiver.
+--- @return integer? floor Monotonic peer floor, or nil on refusal.
+--- @return string? reason Closed, busy or disabled-progress status.
+function PacketReceiver:getFragmentProgress()
+    if self._closed or self._failed then return nil, "packet_receiver_closed" end
+    if self._busy or self._pending then return nil, "packet_receiver_in_use" end
+    if not self._fragments or self._fragments.progressType == nil then return nil, "fragment_progress_disabled" end
+    return self._fragmentProgress
 end
 
 --- Copies the validated mapping fields and derives the dedicated diagnostic handle.
@@ -368,6 +418,10 @@ function PacketReceiver:_parse(reader, now)
         if self._fragments and typeId == self._fragments.typeId then
             if count ~= 1 then return false, "packet_fragment_mixed" end
             return self:_parseFragment(reader, now)
+        end
+        if self._fragments and typeId == self._fragments.progressType then
+            if count ~= 1 then return false, "packet_fragment_mixed" end
+            return self:_parseFragmentProgress(reader)
         end
         local entry = self._bindings[typeId]
         if not entry then return false, "packet_unknown_type" end

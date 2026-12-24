@@ -36,6 +36,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field fragmentEnvelope SyncFragmentEnvelope? Exclusively borrowed selected fragment codec; defaults to disabled.
 --- @field fragmentType integer? Reserved outer fragment message type; required with fragmentEnvelope.
 --- @field fragmentWindow integer? Maximum outstanding block-ID span, 1 through 256; defaults to disabled.
+--- @field fragmentProgressType integer? Reserved outgoing fragment-progress control type; defaults to disabled.
 --- @field cleanupReceive boolean? Whether terminal failure also clears borrowed receive obligations; defaults to false.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
@@ -63,6 +64,10 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _fragmentWindow integer? Maximum tracked outgoing block-ID span.
 --- @field private _fragmentFloor integer Lowest outgoing block ID not yet fully acknowledged.
 --- @field private _fragmentCompleted table<integer, boolean>? Completed IDs in the bounded tracking window.
+--- @field private _fragmentProgressType integer? Reserved outgoing progress-control type.
+--- @field private _fragmentProgressSent integer? Most recently sent retirement floor.
+--- @field private _fragmentProgressConfirmed integer? Highest floor confirmed by a packet acknowledgement.
+--- @field private _fragmentProgressDue number? Earliest retransmission observation for the last floor.
 --- @field private _endpoint SyncEstablishedEndpoint? Endpoint exclusively routing this connection.
 --- @field private _pendingOutcome string? Tracker outcome not yet accepted by packet references.
 --- @field private _pendingSequence integer? Packet sequence for the pending outcome.
@@ -80,6 +85,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _busy boolean Whether an operation or cleanup is active.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local EstablishedConnection = Class.define("SyncEstablishedConnection")
+EstablishedConnection._progressOwner = Limits.bootstrap():get("sequenceValue")
 
 --- Validates and counts bounded type mappings without retaining caller tables.
 --- @param bindings any Candidate dense array.
@@ -155,7 +161,8 @@ function EstablishedConnection:new(options)
     for key in next, options do
         assert(key == "budget" or key == "sender" or key == "receiver" or key == "reader" or key == "writer"
             or key == "header" or key == "estimator" or key == "bindings" or key == "fragmentEnvelope"
-            or key == "fragmentType" or key == "fragmentWindow" or key == "cleanupReceive" or key == "logger",
+            or key == "fragmentType" or key == "fragmentWindow" or key == "fragmentProgressType"
+            or key == "cleanupReceive" or key == "logger",
             "invalid_established_connection_option")
     end
     local budget, sender, receiver, header = options.budget, options.sender, options.receiver, options.header
@@ -191,8 +198,23 @@ function EstablishedConnection:new(options)
         end
         assert(options.fragmentWindow == nil or MessageHeader._inRange(options.fragmentWindow, 1, 256),
             "invalid_established_fragment_window")
+        if options.fragmentProgressType ~= nil then
+            assert(options.fragmentWindow and MessageHeader._inRange(options.fragmentProgressType, 0, header._typeMaximum)
+                and options.fragmentProgressType ~= options.fragmentType, "invalid_fragment_progress_type")
+            local frameBytes = math.ceil(header._typeBits / 8) + 7
+            local datagramBytes = 1 + #sender._token + math.ceil(sender._header._bitCount / 8)
+                + sender._tagBytes + frameBytes
+            assert(frameBytes <= options.writer._capacity and datagramBytes <= sender._maximumBytes,
+                "invalid_fragment_progress_type")
+            for index = 1, count do
+                assert(options.bindings[index].typeId ~= options.fragmentProgressType
+                    and options.bindings[index].owner ~= EstablishedConnection._progressOwner,
+                    "invalid_fragment_progress_type")
+            end
+        end
     else
-        assert(options.fragmentType == nil and options.fragmentWindow == nil, "invalid_established_fragment_profile")
+        assert(options.fragmentType == nil and options.fragmentWindow == nil and options.fragmentProgressType == nil,
+            "invalid_established_fragment_profile")
     end
     local parent = options.logger
     if parent == nil then parent = budget.logger end
@@ -206,11 +228,16 @@ function EstablishedConnection:new(options)
         _fragmentEnvelope = options.fragmentEnvelope, _fragmentType = options.fragmentType, _nextBlock = 0,
         _fragmentWindow = options.fragmentWindow, _fragmentFloor = 0,
         _fragmentCompleted = options.fragmentWindow and {} or nil,
+        _fragmentProgressType = options.fragmentProgressType,
         _time = 0, _ackDue = false, _failOwner = 1, _cleanupReceive = options.cleanupReceive or false,
         _failed = false, _closed = false, _busy = false,
     }, EstablishedConnection)
+    if options.fragmentProgressType then
+        owner._fragmentProgressSent, owner._fragmentProgressConfirmed, owner._fragmentProgressDue = 0, 0, 0
+    end
     local admitted = Budget.reserve(budget, {
-        items = 4 + 8 * count + (options.fragmentWindow or 0), bytes = sender._maximumBytes,
+        items = 4 + 8 * count + (options.fragmentWindow or 0) + (options.fragmentProgressType and 4 or 0),
+        bytes = sender._maximumBytes,
     })
     assert(admitted.ok, "established_connection_capacity_unavailable")
     owner._reservation = admitted.value
@@ -606,11 +633,18 @@ function EstablishedConnection:_outcomes(now, maximumWork)
         else
             local outcome, _, owner, message, fragment, reason = references:poll()
             if outcome then
-                if not self:_findOwner(owner) then
+                if self._fragmentProgressType and owner == EstablishedConnection._progressOwner then
+                    if fragment ~= nil or message >= self._fragmentFloor then
+                        self._failed = true
+                        return false, "fragment_progress_invariant"
+                    end
+                    if outcome == "acked" then
+                        self._fragmentProgressConfirmed = math.max(self._fragmentProgressConfirmed, message + 1)
+                    end
+                elseif not self:_findOwner(owner) then
                     self._failed = true
                     return false, "established_connection_reference_invariant"
-                end
-                if outcome == "acked" then
+                elseif outcome == "acked" then
                     self._pendingOwner, self._pendingMessage, self._pendingFragment = owner, message, fragment
                 end
                 work = work + 1
@@ -631,6 +665,37 @@ function EstablishedConnection:_outcomes(now, maximumWork)
         end
     end
     return true, work
+end
+
+--- Sends one authenticated progress control and retains its packet association until resolved.
+--- @param now number Current active-time observation.
+--- @param timeout number Current retransmission timeout.
+--- @return boolean accepted Whether the complete datagram was accepted.
+--- @return string? reason Stable construction, timing or submission refusal.
+function EstablishedConnection:_sendFragmentProgress(now, timeout)
+    if now + timeout > Limits.bootstrap():get("clockSeconds") or now + timeout <= now then
+        self._failed = true
+        return false, "invalid_fragment_progress_deadline"
+    end
+    local writer = self._writer
+    local written, reason = writer:reset()
+    if written then written, reason = self._header:write(writer, "unreliable", self._fragmentProgressType, nil, nil) end
+    if written then written, reason = writer:writeUnsigned(1, 1) end
+    if written then written, reason = writer:writeUnsigned(self._fragmentFloor - 1, 6) end
+    if not written then self._failed = true; return false, reason or "fragment_progress_encoding_failed" end
+    local frame = writer:finish()
+    local reference = self._reference[1]
+    reference.owner, reference.message, reference.fragment =
+        EstablishedConnection._progressOwner, self._fragmentFloor - 1, nil
+    local accepted
+    accepted, reason = self._sender:send(frame, self._reference, now)
+    if not accepted then
+        if self._sender._failed then self._failed = true end
+        return false, reason
+    end
+    self._fragmentProgressSent, self._fragmentProgressDue = self._fragmentFloor, now + timeout
+    self._ackDue = false
+    return true
 end
 
 --- Fences the path and incrementally releases reliable sends with unknown delivery outcomes.
@@ -810,6 +875,10 @@ function EstablishedConnection:_update(now, maximumWork)
         local registry = packets._fragments.registry
         local healthy, failure = registry:completeTaken(1)
         if not healthy then return false, failure end
+        if packets._fragmentProgress and packets._fragmentProgress > registry._floor then
+            healthy, failure = registry:retireBefore(packets._fragmentProgress)
+            if not healthy and failure ~= "fragment_block_in_use" then return false, failure end
+        end
         healthy, failure = registry:checkTimeouts(now, 1)
         if not healthy then
             if registry._failed then self._failed = true end
@@ -846,6 +915,13 @@ function EstablishedConnection:_update(now, maximumWork)
     if not processed then return false, reason end
     work = work + reason
     if work == maximumWork then return true, work end
+    if self._fragmentProgressType and self._fragmentFloor > self._fragmentProgressConfirmed
+        and (self._fragmentFloor > self._fragmentProgressSent or now >= self._fragmentProgressDue) then
+        local sent, failure = self:_sendFragmentProgress(now, timeout)
+        if not sent then return false, failure end
+        work = work + 1
+        if work == maximumWork then return true, work end
+    end
     local visited = 0
     while visited < self._ownerCount and work < maximumWork do
         local index = self._cursor
