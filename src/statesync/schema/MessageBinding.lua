@@ -89,10 +89,8 @@ function MessageBinding:new(options)
         "invalid_reliable_body_maximum")
     assert(options.includeServiceEvents == nil or type(options.includeServiceEvents) == "boolean",
         "invalid_generated_message_option")
-    local count = schema._count
+    local count = schema:_bindingCountFor(options.includeServiceEvents == true)
     if options.includeServiceEvents then
-        count = count + schema._eventCount
-        for index = 1, schema._serviceCount do count = count + schema._services[index]._operationCount end
         assert(count <= Limits.bootstrap():get("schemaMessages"), "generated_message_capacity_exceeded")
     end
     assert(count <= options.maximumTypeId - 15, "message_type_capacity_exceeded")
@@ -114,37 +112,6 @@ function MessageBinding:new(options)
         error("message_binding_initialization_failed", 2)
     end
     return owner
-end
-
---- Resolves one frozen explicit or generated declaration in stable binding order.
---- @param index integer One-based message position.
---- @return string origin Declaration kind.
---- @return SyncMessageType|SyncOperation|SyncEventType definition Frozen declaration.
---- @return string? owner Semantic service name for a service operation.
---- @return SyncDeliveryMode mode Frozen delivery mode.
---- @return string? stream Named selector, entity selector or nil.
---- @return SyncFormat format Borrowed positional payload format.
-function MessageBinding:_definitionAt(index)
-    if index <= self._schema._count then
-        local definition = assert(self._schema:getMessageAt(index))
-        local mode, stream = definition:getDelivery()
-        return "message", definition, nil, mode, stream, assert(definition:getFormat())
-    end
-    assert(self._includeServiceEvents, "generated_message_index_invariant")
-    index = index - self._schema._count
-    for serviceIndex = 1, self._schema._serviceCount do
-        local service = self._schema._services[serviceIndex]
-        if index <= service._operationCount then
-            local operation = service._operations[index]
-            local _, _, _, mode, stream = operation:getPolicy()
-            return "service_operation", operation, service:getName(), mode, stream,
-                assert(operation:getFormat())
-        end
-        index = index - service._operationCount
-    end
-    local event = assert(self._schema._events[index], "generated_message_index_invariant")
-    local _, mode, stream = event:getPolicy()
-    return "event", event, nil, mode, stream, assert(event:getFormat())
 end
 
 --- Compiles at most the requested number of definitions without publishing partial bindings.
@@ -179,7 +146,8 @@ function MessageBinding:_compile(maximumWork)
     local processed = 0
     while self._compiled < self._count and processed < maximumWork do
         local index = self._compiled + 1
-        local origin, definition, owner, mode, stream, format = self:_definitionAt(index)
+        local origin, definition, owner, mode, stream, format =
+            self._schema:_bindingDefinitionAt(index, self._includeServiceEvents)
         local _, maximum = format:getSizeBounds()
         local maximumBody = (mode == "unreliable" or mode == "sequenced")
             and self._maximumUnreliableBytes or self._maximumReliableBytes

@@ -150,6 +150,107 @@ describe("Message catalog", function()
         assert.equals(serverBinding:getStreamId(16), clientBinding:getStreamId(16))
     end)
 
+    --- Version-three payload catalogs preserve generated origins without conflating semantic names.
+    --- @return nil
+    it("binds remote service and event payloads with independent namespaces", function()
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 1,
+            maximumServices = 2, maximumEvents = 1, maximumBytes = 2048 })
+        schema:message("Shared", "unreliable"):field("value", T.uint8)
+        schema:service("First"):operation("Shared"):runsOn("clients"):param("value", T.uint16)
+        schema:service("Second"):operation("Shared"):runsOn("server"):delivery("reliable"):param("flag", T.bool)
+        schema:event("Shared"):attribute("number", T.uint8):publishedBy("server")
+        assert.is_true(schema:freeze())
+        output = ByteWriter:new({ budget = budget, capacity = 2048 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget, includeServiceEvents = true })
+        local bytes = encode()
+        assert.equals(3, bytes:byte(4))
+        for size = 0, #bytes - 1 do
+            local incomplete = CatalogReader:new({ bytes = bytes:sub(1, size), budget = budget })
+            local decoded, reason = decode(incomplete)
+            assert.is_nil(decoded)
+            assert.same({ nil, reason }, { incomplete:getOrigin(16) })
+            incomplete:dispose()
+        end
+        serverBinding = MessageBinding:new({ schema = schema, budget = budget, includeServiceEvents = true,
+            maximumTypeId = 19, maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.equals("ready", serverBinding:step(4))
+        remoteBinding = RemoteMessageBinding:new({ bytes = bytes, budget = budget, maximumTypeId = 19,
+            maximumUnreliableBytes = 8, maximumReliableBytes = 8 })
+        assert.same({ nil, "remote_message_binding_pending" }, { remoteBinding:getEventId("Shared") })
+        local state = "pending"
+        while state == "pending" do state = assert(remoteBinding:step(32)) end
+        assert.equals("ready", state)
+        assert.equals(16, remoteBinding:getId("Shared"))
+        assert.equals(17, remoteBinding:getServiceOperationId("First", "Shared"))
+        assert.equals(18, remoteBinding:getServiceOperationId("Second", "Shared"))
+        assert.equals(19, remoteBinding:getEventId("Shared"))
+        assert.same({ "service_operation", "First", "Shared" }, { remoteBinding:getOrigin(17) })
+        assert.same({ "event", nil, "Shared" }, { remoteBinding:getOrigin(19) })
+        assert.same({ nil, "service_operation_not_found" }, { remoteBinding:getServiceOperationId("Other", "Shared") })
+        assert.same({ nil, "invalid_schema_identifier" }, { remoteBinding:getServiceOperationId(nil, "Shared") })
+        assert.equals(serverBinding:getStreamId(17), remoteBinding:getStreamId(17))
+        local _, mode, name = remoteBinding:get(17)
+        assert.equals("ordered", mode)
+        assert.equals("Shared", name)
+        local payload = ByteWriter:new({ budget = budget, capacity = 8 })
+        local input = ByteReader:new({ budget = budget, maximumBytes = 8 })
+        assert.is_true(serverBinding:get(17):write(payload, 513))
+        assert.is_true(input:reset(payload:finish()))
+        assert.equals(513, remoteBinding:get(17):readExact(input))
+        assert.is_true(payload:reset())
+        assert.is_true(serverBinding:get(19):write(payload, 73))
+        assert.is_true(input:reset(payload:finish()))
+        assert.equals(73, remoteBinding:get(19):readExact(input))
+        input:dispose()
+        payload:dispose()
+    end)
+
+    --- Version three has a fixed origin-and-owner prefix ahead of each payload declaration.
+    --- @return nil
+    it("writes canonical version-three payload identities", function()
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumServices = 1,
+            maximumEvents = 1, maximumFields = 0, maximumBytes = 512 })
+        schema:message("A", "unreliable")
+        schema:service("S"):operation("B"):runsOn("clients"):delivery("unreliable")
+        schema:event("E"):publishedBy("server"):delivery("unreliable")
+        assert.is_true(schema:freeze())
+        output = ByteWriter:new({ budget = budget, capacity = 512 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget, includeServiceEvents = true })
+        assert.equals("SMC\3\0\0\0\3\0\0\0" .. "\0\0\1A\0\0\0"
+            .. "\1\1S\1B\0\0\0" .. "\2\0\1E\0\0\0", encode())
+    end)
+
+    --- Generated payload origins are canonical, unique and inaccessible before complete reconstruction.
+    --- @return nil
+    it("rejects malformed or duplicate version-three payload identities", function()
+        local header = "SMC\3\0\0\0\2\0\0\0"
+        local message = "\0\0\1A\2\0\0"
+        local event = "\2\0\1A\2\0\0"
+        local service = "\1\1S\1A\2\0\0"
+        local cases = {
+            { header .. message .. message, "duplicate_message_catalog_message" },
+            { header .. event .. message, "invalid_message_catalog_origin" },
+            { header .. "\1\0\1A\2\0\0" .. message, "invalid_message_catalog_origin" },
+            { header .. "\0\1S\1A\2\0\0" .. message, "invalid_message_catalog_origin" },
+            { header .. "\3\0\1A\2\0\0" .. message, "invalid_message_catalog_origin" },
+            { header .. service .. service, "duplicate_message_catalog_message" },
+            { "SMC\3\0\0\0\3\0\0\0" .. service .. "\1\1T\1A\2\0\0" .. "\1\1S\1B\2\0\0",
+                "invalid_message_catalog_origin" },
+        }
+        for _, case in ipairs(cases) do
+            local reader = CatalogReader:new({ bytes = case[1], budget = budget })
+            assert.same({ nil, case[2] }, { decode(reader) })
+            assert.same({ nil, case[2] }, { reader:getOrigin(16) })
+            reader:dispose()
+        end
+    end)
+
     --- Version two has fixed little-endian counts and byte-sorted stream names.
     --- @return nil
     it("writes the exact version-two catalog bytes", function()
@@ -316,6 +417,8 @@ describe("Message catalog", function()
         assert.equals("ready", state)
         assert.same({ "ready", 0 }, { remoteBinding:step(1) })
         assert.equals(17, remoteBinding:getId("Second"))
+        assert.same({ "message", nil, "Second" }, { remoteBinding:getOrigin(17) })
+        assert.same({ nil, "event_message_not_found" }, { remoteBinding:getEventId("Second") })
         assert.equals(2, remoteBinding:getStreamId(18, 0))
         local codec, mode, name = remoteBinding:get(17)
         assert.is_not_nil(codec)

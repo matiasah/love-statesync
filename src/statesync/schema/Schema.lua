@@ -504,6 +504,49 @@ function Schema:getEventCount()
     return self._eventCount
 end
 
+--- Counts explicit messages and, when selected, service-operation and event payloads.
+--- @param includeServiceEvents boolean Whether generated payload declarations are included.
+--- @return integer count Number of selected payload definitions.
+function Schema:_bindingCountFor(includeServiceEvents)
+    local count = self._count
+    if includeServiceEvents then
+        count = count + self._eventCount
+        for index = 1, self._serviceCount do count = count + self._services[index]._operationCount end
+    end
+    return count
+end
+
+--- Resolves one frozen explicit or generated payload definition in stable binding order.
+--- @param index integer One-based selected payload position.
+--- @param includeServiceEvents boolean Whether generated payload declarations are included.
+--- @return "message"|"service_operation"|"event" origin Declaration kind.
+--- @return SyncMessageType|SyncOperation|SyncEventType definition Frozen declaration.
+--- @return string? owner Semantic service name for a service operation.
+--- @return SyncDeliveryMode mode Frozen delivery mode.
+--- @return string? stream Named selector, entity selector or nil.
+--- @return SyncFormat format Borrowed positional payload format.
+function Schema:_bindingDefinitionAt(index, includeServiceEvents)
+    if index <= self._count then
+        local definition = assert(self:getMessageAt(index))
+        local mode, stream = definition:getDelivery()
+        return "message", definition, nil, mode, stream, assert(definition:getFormat())
+    end
+    assert(includeServiceEvents, "generated_message_index_invariant")
+    index = index - self._count
+    for serviceIndex = 1, self._serviceCount do
+        local service = self._services[serviceIndex]
+        if index <= service._operationCount then
+            local operation = service._operations[index]
+            local _, _, _, mode, stream = operation:getPolicy()
+            return "service_operation", operation, service:getName(), mode, stream, assert(operation:getFormat())
+        end
+        index = index - service._operationCount
+    end
+    local event = assert(self._events[index], "generated_message_index_invariant")
+    local _, mode, stream = event:getPolicy()
+    return "event", event, nil, mode, stream, assert(event:getFormat())
+end
+
 --- Interns a qualified named wire type within this schema.
 --- @param name string ASCII type identifier of at most 64 bytes.
 --- @param inner SyncWireType Qualified immutable underlying wire type.

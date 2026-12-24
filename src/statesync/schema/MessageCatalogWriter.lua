@@ -1,4 +1,4 @@
---- Incrementally writes the version-two message catalog with its complete stream map.
+--- Incrementally writes message payload catalogs with their complete stream maps.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -12,6 +12,7 @@ local Schema = require("statesync.schema.Schema")
 --- @field schema SyncSchema Frozen declaration owner retained while writing.
 --- @field writer SyncByteWriter Exclusively borrowed byte-aligned writer.
 --- @field budget SyncBudget Borrowed metadata accounting scope.
+--- @field includeServiceEvents boolean? Include service and event payloads in version three; defaults to false.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncMessageCatalogWriter
@@ -21,6 +22,7 @@ local Schema = require("statesync.schema.Schema")
 --- @field private _writer SyncByteWriter? Exclusively borrowed output writer.
 --- @field private _reservation SyncReservation? Owned metadata admission.
 --- @field private _count integer Number of messages.
+--- @field private _includeServiceEvents boolean Whether generated service and event payloads are included.
 --- @field private _stream integer One-based named stream being written.
 --- @field private _streamCount integer Number of named streams in the frozen schema.
 --- @field private _message integer One-based message being written.
@@ -29,9 +31,11 @@ local Schema = require("statesync.schema.Schema")
 --- @field private _failure string? Stable failure after writer refusal.
 --- @field private _busy boolean Whether progress or disposal is active.
 --- @field private _modes table<SyncDeliveryMode, integer> Fixed version-one delivery codes.
+--- @field private _origins table<string, integer> Fixed version-three payload origin codes.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local MessageCatalogWriter = Class.define("SyncMessageCatalogWriter")
 MessageCatalogWriter._modes = { unreliable = 0, sequenced = 1, reliable = 2, ordered = 3 }
+MessageCatalogWriter._origins = { message = 0, service_operation = 1, event = 2 }
 
 --- Initializes diagnostics and retains the schema against premature disposal.
 --- @param parent SyncLogger Validated diagnostic parent.
@@ -50,7 +54,8 @@ function MessageCatalogWriter:new(options)
     assert(self == MessageCatalogWriter, "invalid_message_catalog_writer_class")
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_message_catalog_writer_options")
     for key in next, options do
-        assert(key == "schema" or key == "writer" or key == "budget" or key == "logger",
+        assert(key == "schema" or key == "writer" or key == "budget" or key == "includeServiceEvents"
+            or key == "logger",
             "invalid_message_catalog_writer_option")
     end
     local schema, writer, budget = options.schema, options.writer, options.budget
@@ -60,11 +65,16 @@ function MessageCatalogWriter:new(options)
         and writer:ok() and writer:getBitOffset() == 0, "invalid_message_catalog_writer")
     assert(Class.isInstance(budget, Budget) and not budget._disposed and budget:getLimits():has("items"),
         "invalid_message_catalog_budget")
+    assert(options.includeServiceEvents == nil or type(options.includeServiceEvents) == "boolean",
+        "invalid_generated_message_option")
+    local count = schema:_bindingCountFor(options.includeServiceEvents == true)
+    assert(count <= Limits.bootstrap():get("schemaMessages"), "generated_message_capacity_exceeded")
     local parent = options.logger
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _schema = schema, _writer = writer, _retained = false, _count = schema._count,
+        _schema = schema, _writer = writer, _retained = false, _count = count,
+        _includeServiceEvents = options.includeServiceEvents == true,
         _stream = 1, _streamCount = schema._streamMap:getCounts(),
         _message = 1, _field = 1, _phase = "header", _busy = false,
     }, MessageCatalogWriter)
@@ -86,7 +96,7 @@ function MessageCatalogWriter:_advance()
     if self._phase == "header" then
         local ok, reason = writer:checkCapacity(11)
         if not ok then return reason end
-        assert(writer:writeBytes("SMC\2"))
+        assert(writer:writeBytes(self._includeServiceEvents and "SMC\3" or "SMC\2"))
         assert(writer:writeUnsigned(self._schema._poolSize, 3))
         assert(writer:writeUnsigned(self._count, 2))
         assert(writer:writeUnsigned(self._streamCount, 2))
@@ -105,26 +115,41 @@ function MessageCatalogWriter:_advance()
     end
     if self._phase == "message" then
         if self._message > self._count then self._phase = "ready"; return end
-        local definition = assert(self._schema:getMessageAt(self._message))
-        local name, mode, stream = definition:getName(), definition:getDelivery()
+        local origin, definition, owner, mode, stream =
+            self._schema:_bindingDefinitionAt(self._message, self._includeServiceEvents)
+        local name = definition:getName()
         local streamLength = stream and #stream or 0
-        local ok, reason = writer:checkCapacity(4 + #name + streamLength)
+        local ownerLength = owner and #owner or 0
+        local extra = self._includeServiceEvents and 2 + ownerLength or 0
+        local ok, reason = writer:checkCapacity(4 + #name + streamLength + extra)
         if not ok then return reason end
+        if self._includeServiceEvents then
+            assert(writer:writeUnsigned(MessageCatalogWriter._origins[origin], 1))
+            assert(writer:writeUnsigned(ownerLength, 1))
+            if owner then assert(writer:writeBytes(owner)) end
+        end
         assert(writer:writeUnsigned(#name, 1))
         assert(writer:writeBytes(name))
         assert(writer:writeUnsigned(assert(MessageCatalogWriter._modes[mode]), 1))
         assert(writer:writeUnsigned(streamLength, 1))
         if stream then assert(writer:writeBytes(stream)) end
-        assert(writer:writeUnsigned(definition:getFieldCount(), 1))
+        local fields = origin == "message" and definition:getFieldCount()
+            or origin == "event" and definition:getAttributeCount() or definition:getParameterCount()
+        assert(writer:writeUnsigned(fields, 1))
         self._field, self._phase = 1, "field"
         return
     end
-    local definition = assert(self._schema:getMessageAt(self._message))
-    if self._field > definition:getFieldCount() then
+    local origin, definition = self._schema:_bindingDefinitionAt(self._message, self._includeServiceEvents)
+    local fields = origin == "message" and definition:getFieldCount()
+        or origin == "event" and definition:getAttributeCount() or definition:getParameterCount()
+    if self._field > fields then
         self._message, self._phase = self._message + 1, "message"
         return
     end
-    local name, wireType = definition:getField(self._field)
+    local name, wireType
+    if origin == "message" then name, wireType = definition:getField(self._field)
+    elseif origin == "event" then name, wireType = definition:getAttribute(self._field)
+    else name, wireType = definition:getParameter(self._field) end
     local signature = wireType:getSignature()
     local ok, reason = writer:checkCapacity(3 + #name + #signature)
     if not ok then return reason end

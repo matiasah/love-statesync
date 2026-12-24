@@ -271,11 +271,12 @@ these separate namespaces. `getOrigin(id)` returns the origin (`message`,
 `service_operation`, or `event`), optional service name and semantic name. `get(id)`
 returns the operation or event name, which can coincide with another origin's name.
 
-These are positional parameter or payload codecs only. Their IDs and metadata are not
-included in the standalone message catalog; do not pair this opt-in binding with a
-message-only remote catalog binding. This option does not generate entity operations,
-replication or session-state messages and does not provide authorization, dispatch,
-events, a complete manifest or remote compatibility. The default remains message-only.
+These are positional parameter or payload codecs only. The optional version-three
+standalone message catalog can transfer their IDs, origins, routing and field types to
+`RemoteMessageBinding`; versions one and two remain message-only and cannot be paired
+with this opt-in binding. This option does not generate entity operations, replication
+or session-state messages and does not provide authorization, dispatch, events, a
+complete manifest or remote compatibility. The default remains message-only.
 
 This is a binding from the **same local frozen declarations**, not a manifest-based
 client binder or a negotiated connection. Matching local IDs alone do not prove schema,
@@ -322,9 +323,10 @@ compatibility, bind names, or install a schema. Those remain separate required g
 
 `statesync.schema.MessageCatalogWriter` and `MessageCatalogReader` transfer the current
 message-declaration subset without requiring matching local declarations. This standalone
-catalog is **not the complete manifest or its wire protocol**: it does not carry origins,
-custom-type registries, components, classes, services, events, or hashes. It is not
-connected to the handshake. Integrating a complete manifest may require a new format.
+catalog is **not the complete manifest or its wire protocol**: it does not carry
+custom-type registries, components, classes, complete service or event declarations,
+or hashes. It is not connected to the handshake. Integrating a complete manifest may
+require a new format.
 
 The writer emits version two: `"SMC"` and version byte 2, a three-byte little-endian
 entity-pool size, a two-byte message count and a two-byte named-stream count, followed
@@ -340,6 +342,18 @@ IDs are still assigned by `MessageBinding`, starting at 16.
 The reader also accepts version one, which lacks the stream list and can reconstruct only
 streams referenced by its messages; a version-one catalog cannot preserve IDs affected
 by other omitted declarations. Version-one-only readers cannot read version two.
+
+Set `includeServiceEvents = true` on the writer to emit version three instead. It uses
+the version-two header and stream list, then prefixes every payload declaration with
+an origin byte (`0` message, `1` service operation, `2` event) and a one-byte-length
+service name, which is nonempty only for service operations. The remaining name, mode,
+stream and field encoding is unchanged. Entries are ordered as in the corresponding
+local `MessageBinding`: explicit messages, service operations grouped by service in
+declaration order, and events. Names are unique within each origin and, for service
+operations, owner; names may coincide across origins or services. The combined count
+cannot exceed 256. Version three preserves payload codecs and routing, **not** operation
+direction, authorization, audience, rate limits, event publisher or default values. It
+must not be treated as a full service/event manifest or authorization source.
 
 Create a writer with `MessageCatalogWriter:new({ schema = frozenSchema, writer = byteWriter,
 budget = budget })`. It retains the schema and exclusively borrows the byte-aligned writer.
@@ -357,7 +371,9 @@ schema; call `dispose()` even after failure. Cleanup failures are fenced and ret
 The defaults allow 32 messages, 16 fields per message, 65,536 catalog/declaration bytes,
 256 nodes per type and 4,096 total streams; the constructor permits bounded overrides.
 Schema, type-decoder and stream-map reservations are additional to the catalog input and
-slot reservation. Version-two reconstruction also makes one schema reservation per
+slot reservation. Version three additionally reserves `3 * maximumMessages` metadata
+items and another full input length in bytes for semantic identity copies. Version-two
+and version-three reconstruction also makes one schema reservation per
 named stream, so callers must budget enough reservation handles. A stream transition
 can compare against up to 4,095 previously declared names; a transition can also copy or compare a descriptor up to 65,535 bytes,
 and final schema freeze is a bounded but synchronous operation over all declarations;
@@ -368,6 +384,10 @@ delivery/stream combinations, canonical type
 descriptors, limits, truncation and trailing bytes. It does **not** authenticate its input,
 verify a schema hash or negotiate compatibility. A higher layer must perform those gates
 before trusting the resulting schema or accepting application traffic.
+For version three, `getOrigin(id)` exposes a published origin, optional service owner,
+and semantic name. `getSchema()` returns an internal positional carrier with synthetic
+message names, not reconstructed service/event declarations; use `RemoteMessageBinding`
+for semantic lookups. Versions one and two retain their original message names.
 
 `statesync.schema.CatalogHashVerifier` checks a standalone catalog against a separately
 obtained raw 32-byte SHA-256 digest. Supply `bytes`, `expectedDigest`, `budget`, and a
@@ -392,7 +412,8 @@ This checks a message catalog, not the complete schema manifest.
 maximumTypeId = maxTypeId, maximumUnreliableBytes = maxUnreliable,
 maximumReliableBytes = maxReliable })` composes that reader with `MessageBinding`.
 Its `step(work)` reconstructs the catalog and compiles the codecs incrementally. The
-`getId(name)`, `get(id)` and `getStreamId(id, entitySlot?)` methods expose no results
+`getId(name)`, `getServiceOperationId(service, name)`, `getEventId(name)`, `getOrigin(id)`,
+`get(id)` and `getStreamId(id, entitySlot?)` methods expose no results
 until the complete binding succeeds. Profile and body-size failures fence the whole
 binding. The owner disposes compiled codecs before their reconstructed types; failed
 cleanup remains retryable. Reader capacity overrides are also accepted. This class

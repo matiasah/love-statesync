@@ -1,4 +1,4 @@
---- Incrementally reconstructs a bounded message schema from a version-one or version-two catalog.
+--- Incrementally reconstructs bounded message payload catalogs.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -39,6 +39,11 @@ local TypeDecoder = require("statesync.schema.TypeDecoder")
 --- @field private _position integer Next input byte.
 --- @field private _count integer Advertised message count.
 --- @field private _version integer Parsed catalog version.
+--- @field private _origins table<integer, string|false>? Version-three semantic origin slots.
+--- @field private _owners table<integer, string|false>? Version-three service owner slots.
+--- @field private _names table<integer, string|false>? Version-three semantic payload names.
+--- @field private _lastOrigin integer Last version-three origin code.
+--- @field private _lastService string? Last version-three service owner.
 --- @field private _streamCount integer Advertised version-two named-stream count.
 --- @field private _stream integer One-based stream being read.
 --- @field private _previousStream string? Last canonical stream name.
@@ -51,15 +56,22 @@ local TypeDecoder = require("statesync.schema.TypeDecoder")
 --- @field private _failure string? Stable failure after input or capacity refusal.
 --- @field private _busy boolean Whether progress or cleanup is active.
 --- @field private _modes table<integer, SyncDeliveryMode> Fixed version-one delivery modes.
+--- @field private _originCodes table<integer, string> Fixed version-three payload origins.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local MessageCatalogReader = Class.define("SyncMessageCatalogReader")
 MessageCatalogReader._modes = { [0] = "unreliable", "sequenced", "reliable", "ordered" }
+MessageCatalogReader._originCodes = { [0] = "message", "service_operation", "event" }
 
 --- Initializes fixed slots, diagnostics and the owned descriptor decoder.
 --- @param parent SyncLogger Validated diagnostic parent.
 --- @return nil
 function MessageCatalogReader:_initialize(parent)
     for index = 1, self._maximumMessages * self._maximumFields do self._leases[index] = false end
+    if self._origins then
+        for index = 1, self._maximumMessages do
+            self._origins[index], self._owners[index], self._names[index] = false, false, false
+        end
+    end
     self.logger = LoggerFactory.derive(parent, "MessageCatalogReader")
     local created, decoder = pcall(TypeDecoder.new, TypeDecoder, {
         budget = self._budget, maximumNodes = self._maximumNodes, logger = self.logger,
@@ -115,9 +127,14 @@ function MessageCatalogReader:new(options)
         _maximumBytes = maximumBytes, _maximumNodes = maximumNodes, _maxStreams = maxStreams,
         _position = 1, _count = 0, _version = 0, _streamCount = 0, _stream = 1,
         _message = 1, _field = 1, _fieldCount = 0,
-        _phase = "header", _busy = false,
+        _phase = "header", _busy = false, _lastOrigin = 0,
     }, MessageCatalogReader)
-    local admitted = Budget.reserve(budget, { items = 1 + maximumMessages * maximumFields, bytes = #bytes })
+    local generated = bytes:byte(4) == 3
+    if generated then owner._origins, owner._owners, owner._names = {}, {}, {} end
+    local admitted = Budget.reserve(budget, {
+        items = 1 + maximumMessages * maximumFields + (generated and 3 * maximumMessages or 0),
+        bytes = #bytes * (generated and 2 or 1),
+    })
     assert(admitted.ok, "message_catalog_capacity_unavailable")
     owner._reservation = admitted.value
     local initialized = pcall(MessageCatalogReader._initialize, owner, parent)
@@ -158,11 +175,11 @@ end
 function MessageCatalogReader:_header()
     if #self._input < 9 or self._input:sub(1, 3) ~= "SMC" then return "invalid_message_catalog_header" end
     local version = self._input:byte(4)
-    if version ~= 1 and version ~= 2 then return "invalid_message_catalog_header" end
-    if version == 2 and #self._input < 11 then return "invalid_message_catalog_header" end
+    if version ~= 1 and version ~= 2 and version ~= 3 then return "invalid_message_catalog_header" end
+    if version >= 2 and #self._input < 11 then return "invalid_message_catalog_header" end
     self._position = 5
     local pool, count = self:_unsigned(3), self:_unsigned(2)
-    local streamCount = version == 2 and self:_unsigned(2) or 0
+    local streamCount = version >= 2 and self:_unsigned(2) or 0
     if count > self._maximumMessages or pool >= self._maxStreams
         or streamCount > Limits.bootstrap():get("schemaNamedStreams")
         or streamCount > self._maxStreams - pool - 1 then return "message_catalog_capacity_exceeded" end
@@ -175,7 +192,7 @@ function MessageCatalogReader:_header()
         return "message_catalog_schema_unavailable"
     end
     self._schema, self._count, self._version, self._streamCount = schema, count, version, streamCount
-    self._phase = version == 2 and "stream" or "message"
+    self._phase = version >= 2 and "stream" or "message"
 end
 
 --- Reads one canonical named stream before processing version-two messages.
@@ -202,11 +219,22 @@ function MessageCatalogReader:_messageHeader()
             if Class.isInstance(result, StreamMap) then self._partialStream = result end
             return "message_catalog_freeze_failed"
         end
-        if self._version == 2 and self._schema._streamMap:getCounts() ~= self._streamCount then
+        if self._version >= 2 and self._schema._streamMap:getCounts() ~= self._streamCount then
             return "message_catalog_stream_mismatch"
         end
         self._phase = "ready"
         return
+    end
+    local code, origin, owner
+    if self._version == 3 then
+        code = self:_unsigned(1)
+        origin = MessageCatalogReader._originCodes[code]
+        local validOwner
+        owner, validOwner = self:_name(true)
+        if not origin or not validOwner or code < self._lastOrigin
+            or ((origin == "service_operation") ~= (owner ~= nil)) then
+            return "invalid_message_catalog_origin"
+        end
     end
     local name, valid = self:_name(false)
     if not valid then return "invalid_message_catalog_message" end
@@ -216,10 +244,40 @@ function MessageCatalogReader:_messageHeader()
     local mode = MessageCatalogReader._modes[modeCode]
     if not validStream or not modeCode or not mode or not fieldCount
         or fieldCount > self._maximumFields then return "invalid_message_catalog_message" end
-    if self._schema:getMessage(name) then return "duplicate_message_catalog_message" end
-    local created, definition = pcall(Schema.message, self._schema, name, mode, stream)
+    local schemaName = name
+    if self._version == 3 then
+        for index = 1, self._message - 1 do
+            if self._origins[index] == origin and self._owners[index] == (owner or false)
+                and self._names[index] == name then return "duplicate_message_catalog_message" end
+            if origin == "service_operation" and self._owners[index] == owner
+                and self._lastService ~= owner then return "invalid_message_catalog_origin" end
+        end
+        self._origins[self._message], self._owners[self._message], self._names[self._message] =
+            origin, owner or false, name
+        self._lastOrigin = code
+        if owner then self._lastService = owner end
+        schemaName = "m" .. self._message
+    elseif self._schema:getMessage(name) then
+        return "duplicate_message_catalog_message"
+    end
+    local created, definition = pcall(Schema.message, self._schema, schemaName, mode, stream)
     if not created then return "message_catalog_declaration_refused" end
     self._definition, self._fieldCount, self._field, self._phase = definition, fieldCount, 1, "field"
+end
+
+--- Reads one published payload's semantic origin without exposing tentative metadata.
+--- @param id any Selected wire message ID.
+--- @return string? origin Message, service operation or event, absent on failure.
+--- @return string? owner Service owner, or a stable failure reason.
+--- @return string? name Semantic payload name.
+function MessageCatalogReader:getOrigin(id)
+    if self._phase == "closed" then return nil, "message_catalog_reader_closed" end
+    if self._failure then return nil, self._failure end
+    if self._phase ~= "ready" then return nil, "message_catalog_pending" end
+    if not Schema._inRange(id, 16, 15 + self._count) then return nil, "invalid_message_type_id" end
+    local index = id - 15
+    if self._version == 3 then return self._origins[index], self._owners[index] or nil, self._names[index] end
+    return "message", nil, self._schema:getMessageAt(index):getName()
 end
 
 --- Starts one descriptor directly from its bounded slice in the accounted input.
@@ -317,6 +375,7 @@ function MessageCatalogReader:_retire()
         self._leases = nil
     end
     self._input, self._definition, self._fieldName, self._previousStream = nil, nil, nil, nil
+    self._origins, self._owners, self._names, self._lastService = nil, nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then
         assert(self._reservation:release().ok, "message_catalog_reservation_release_failed")

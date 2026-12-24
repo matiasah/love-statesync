@@ -6,6 +6,7 @@ local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
 local Schema = require("statesync.schema.Schema")
+local Identifier = require("statesync.schema.Identifier")
 local MessageCatalogReader = require("statesync.schema.MessageCatalogReader")
 local MessageBinding = require("statesync.schema.MessageBinding")
 
@@ -163,7 +164,62 @@ end
 function RemoteMessageBinding:getId(name)
     local ready, reason = self:_available()
     if not ready then return nil, reason end
-    return self._binding:getId(name)
+    return self:_findOrigin("message", nil, name, "message_not_found")
+end
+
+--- Resolves one semantic payload identity within the fully published catalog.
+--- @param origin string Selected payload origin.
+--- @param owner string? Required service owner, absent for other origins.
+--- @param name any Candidate semantic name.
+--- @param missing string Stable missing-identity reason.
+--- @return integer? id Message-type ID, absent on failure.
+--- @return string? reason Invalid name or missing identity.
+function RemoteMessageBinding:_findOrigin(origin, owner, name, missing)
+    local maximum = Limits.bootstrap():get("schemaIdentifierBytes")
+    if not Identifier.valid(name, maximum) or (owner ~= nil and not Identifier.valid(owner, maximum)) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._reader._count do
+        local id = index + 15
+        local candidate, candidateOwner, candidateName = self._reader:getOrigin(id)
+        if candidate == origin and candidateOwner == owner and candidateName == name then return id end
+    end
+    return nil, missing
+end
+
+--- Resolves a fully bound remote service-operation payload by owner and operation.
+--- @param owner any Candidate service name.
+--- @param name any Candidate operation name.
+--- @return integer? id Message-type ID, absent on failure.
+--- @return string? reason Pending, failed, closed, invalid or unknown identity.
+function RemoteMessageBinding:getServiceOperationId(owner, name)
+    local ready, reason = self:_available()
+    if not ready then return nil, reason end
+    if not Identifier.valid(owner, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    return self:_findOrigin("service_operation", owner, name, "service_operation_not_found")
+end
+
+--- Resolves a fully bound remote event payload by its semantic name.
+--- @param name any Candidate event name.
+--- @return integer? id Message-type ID, absent on failure.
+--- @return string? reason Pending, failed, closed, invalid or unknown identity.
+function RemoteMessageBinding:getEventId(name)
+    local ready, reason = self:_available()
+    if not ready then return nil, reason end
+    return self:_findOrigin("event", nil, name, "event_message_not_found")
+end
+
+--- Reads one fully bound remote payload's semantic origin.
+--- @param id any Selected wire message ID.
+--- @return string? origin Declaration kind, absent on failure.
+--- @return string? owner Service owner or stable refusal.
+--- @return string? name Semantic payload name.
+function RemoteMessageBinding:getOrigin(id)
+    local ready, reason = self:_available()
+    if not ready then return nil, reason end
+    return self._reader:getOrigin(id)
 end
 
 --- Borrows one complete remote codec and routing declaration.
@@ -174,7 +230,11 @@ end
 function RemoteMessageBinding:get(id)
     local ready, reason = self:_available()
     if not ready then return nil, reason end
-    return self._binding:get(id)
+    local codec, mode = self._binding:get(id)
+    if not codec then return nil, mode end
+    local origin, _, name = self._reader:getOrigin(id)
+    if not origin then return nil, "remote_message_binding_invariant" end
+    return codec, mode, name
 end
 
 --- Resolves a fully bound remote message's named or entity-pool stream.
