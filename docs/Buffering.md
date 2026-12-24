@@ -20,6 +20,8 @@ The local [message declaration registry](Schema.md#implemented-local-message-dec
 uses fixed message, field and logical-byte reservations; its frozen stream map has separate
 admission. Bootstrap ceilings are 256 messages, 64 fields per message, 64 bytes per
 identifier and 262,144 logical declaration bytes.
+Each local component declaration separately reserves `2 + 4 * maximumFields` items,
+while its names and type signatures consume the schema's existing declaration-byte limit.
 Local message binding pre-admits one item plus five per declared message, then owns
 separately budgeted codec plans. Each progress call compiles at most `schemaBindWork=32`
 definitions; incomplete or failed bindings do not publish their staged plans.

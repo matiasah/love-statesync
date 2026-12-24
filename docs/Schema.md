@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message and component-attribute declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -44,8 +44,8 @@ format is data, owned by the server.
 
 ### Implemented local message declarations
 
-`statesync.schema.Schema` currently supports independent local **message** definitions,
-not the complete entity, operation, service or event declaration model. It has no facade,
+`statesync.schema.Schema` currently supports independent local **message** and component
+attribute definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,8 +70,8 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
-Defaults are 32 messages, 16 fields per message, 65,536 logical bytes, zero entity-pool
+`maximumFields`, `maximumComponents`, `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`.
+Defaults are 32 messages, 32 components, 16 fields or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
 The registry reserves `1 + maximumMessages * (7 + 8 * maximumFields)` items and the
@@ -82,7 +82,7 @@ measurement; the frozen stream map makes its own additional budget admission.
 | --- | --- |
 | `message(name, mode, stream?)` | Intern a schema-local message by exact UTF-8 bytes. Repeating an identical declaration returns the same object; changing its delivery configuration is an error. Ordered and sequenced messages require a stream name or the `"entity"` selector; other modes require no stream. |
 | `message:field(name, wireType)` | Append a distinct UTF-8 field and a qualified immutable wire type. Returns the message for chaining. Duplicate, invalid, over-capacity and post-freeze edits raise errors without adding the field. |
-| `freeze()` | Validate all message formats and construct the canonical stream mapping before publishing either. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
+| `freeze()` | Validate all message and component formats and construct the canonical stream mapping before publishing them. An entity selector requires a nonzero pool. Failure leaves definitions unfrozen; calling it again after success is harmless. |
 | `getMessage(name)` / `getMessageAt(index)` | Look up a definition by name or one-based declaration position. The position is **not** a wire ID. `getStatus()` returns count, logical bytes and freeze state. |
 | `message:getName()`, `getDelivery()`, `getFieldCount()`, `getField(index)` | Read the declaration's semantic names and qualified types without exposing mutable indexes. |
 | `message:getFormat()` | Borrow its immutable frozen positional `Format`; before freeze it returns `nil, "schema_not_frozen"`. Format diagnostic fields use ASCII `f1`, `f2`, and so on; semantic field names remain on the definition. Each binding must independently compile and own its codec. |
@@ -95,6 +95,25 @@ succeeded. If map construction and its rollback both fail, the error is the fenc
 `StreamMap`; the caller must dispose it before retrying. Do not retain borrowed formats
 after disposing the schema. Identifiers use exact UTF-8 byte identity; no normalization
 or locale folding is performed.
+
+### Implemented local component attributes
+
+`schema:component(name)` interns a component by exact semantic name. Existing names
+remain retrievable after freeze. `maximumComponents` ranges from 0 to 256; each component
+separately reserves `2 + 4 * maximumFields` items and charges its names and type
+signatures to the schema's configured declaration bytes.
+
+| Method | Implemented contract |
+| --- | --- |
+| `component:attribute(name, wireType, options?)` | Append a distinct qualified typed attribute. `audience` accepts `all`, `owner`, `others`, or `server` and defaults to `all`; `send` accepts `onChange` or `initial` and defaults to `onChange`. Other options are explicitly rejected. |
+| `getComponent(name)` / `getComponentAt(index)` / `getComponentCount()` | Inspect interned definitions by name or declaration order. Positions are not wire IDs. |
+| `component:getName()` / `getAttributeCount()` / `getAttribute(index)` | Read semantic name, ordered fields, qualified types and captured scalar policies. |
+| `component:getFormat()` | Borrow its positional `Format` after the entire schema freezes. It includes all local attributes, including server-only ones; it is not a client manifest. |
+
+These are local declarations only. Component operations, attribute defaults and other
+policies, entity composition, generated replication messages and manifest/binder
+integration remain unimplemented; unsupported options fail rather than being ignored.
+The schema owns and retires its components, and a failed reservation release is retryable.
 
 ### Implemented local message bindings
 
