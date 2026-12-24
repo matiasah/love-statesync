@@ -157,9 +157,9 @@ function PacketAdmission:stage(owner, id, payload)
     return accepted, status
 end
 
---- Stages an ordered fragmented-parent claim in the packet transaction.
---- @param owner any Ordered receive window for the parent stream.
---- @param id any Parent ordered message ID.
+--- Stages a reliable or ordered fragmented-parent claim in the packet transaction.
+--- @param owner any Reliable receiver or ordered receive window for the parent.
+--- @param id any Parent message ID.
 --- @param block any Non-reused fragment block ID.
 --- @param totalBytes any Complete parent byte length.
 --- @return boolean accepted Whether the claim was staged or already retained.
@@ -170,14 +170,17 @@ function PacketAdmission:stageFragmentParent(owner, id, block, totalBytes)
     if self._sequence == nil then return false, "packet_admission_not_started" end
     if self._rejected then return false, "packet_admission_rejected" end
     if not self:_queuesValid() then self._failed = true; return false, "packet_admission_queue_changed" end
-    if not Class.isInstance(owner, OrderedWindow) then
+    local class
+    if Class.isInstance(owner, OrderedWindow) then class = OrderedWindow
+    elseif Class.isInstance(owner, ReliableReceiver) then class = ReliableReceiver end
+    if not class then
         self._rejected = true
         return false, "invalid_packet_admission_owner"
     end
-    local opened, reason = self:_enlist(owner, OrderedWindow)
+    local opened, reason = self:_enlist(owner, class)
     if not opened then return false, reason end
     self._busy = true
-    local called, accepted, status = pcall(OrderedWindow.stageFragment, owner, id, block, totalBytes)
+    local called, accepted, status = pcall(class.stageFragment, owner, id, block, totalBytes)
     self._busy = false
     if not called then self._rejected = true; error(accepted, 0) end
     if not accepted then self._rejected = true end

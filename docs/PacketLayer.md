@@ -1363,18 +1363,22 @@ authentication, an endpoint or a reliable-delivery implementation.
 #### Implemented reliable-unordered receive retention
 
 `statesync.connection.ReliableReceiver:new({ budget = budget, capacity = count,
-maximumBytes = bytes, maximumSequence = maximum })` tracks one reliable-unordered ID
+maximumBytes = bytes, maximumSequence = maximum, enableFragmentation = true })` tracks one reliable-unordered ID
 space beginning at zero. It reserves `8 * count + 1` metadata items for at most 256
-identities and delivery slots, and borrows an `items`/`bytes` budget. Each staged payload
+identities and delivery slots, or `15 * count + 1` with optional fragmentation enabled
+(disabled by default), and borrows an `items`/`bytes` budget. Each staged payload
 reserves one additional item and its actual byte length, up to 262,144 aggregate bytes.
 
 | Method | Contract |
 | --- | --- |
 | `beginPacket()` / `stage(id, payload)` | Open a transaction and retain a complete immutable frame, or recognize an already accepted ID. A bad frame, conflicting staged duplicate or exhausted horizon, delivery queue, bytes or budget rejects the transaction until aborted. |
+| `stageFragment(id, block, totalBytes)` | Claim an incomplete parent ID, its logical capacity and a future delivery slot without charging unreceived payload bytes. |
+| `fulfillFragment(id, block, receiver)` | Queue a validated completed receiver in its reserved delivery slot. It remains registry-owned and exclusively borrowed until transfer or failure. |
 | `commitPacket()` | Publish the whole staged set and advance the deduplication floor across contiguous accepted IDs. Acceptance does not wait for missing IDs; delivery follows packet/frame admission order rather than ID order. |
 | `abortPacket()` | Roll back staged payloads without changing accepted IDs. Failed releases retain ownership and fence the transaction for retry. |
-| `pop()` | Transfer a queued ID, payload and reservation to an already-admitted consumer. The receiver remembers accepted IDs independently of whether payloads have been popped. |
+| `pop()` | Transfer a queued ID, payload and reservation to an already-admitted consumer. A reassembled parent returns its block ID as the fifth result; retire that block after transfer. |
 | `getStatus()` | Read the deduplication floor, committed delivery count, retained bytes and staged count. |
+| `getFragmentReservedBytes()` | Read logical capacity reserved for staged, incomplete and queued fragment parents. |
 | `fail()` / `dispose()` | Release retained payloads only after terminal connection failure; ordinary disposal refuses live messages. Failed cleanup remains retryable. |
 
 IDs below the floor but no more than `capacity` behind it, or still recorded above it,
@@ -1397,8 +1401,8 @@ participating receiver exclusively until the transaction ends.
 transaction. After authenticating the packet, the caller validates its complete framing
 and uses `stage(owner, id, payload)` for each unfragmented reliable or ordered frame;
 for a sequenced frame, pass `nil` for payload and separately admit new output.
-For an ordered fragment, `stageFragmentParent(window, id, block, totalBytes)` enlists
-the ordered window in the same transaction before staging its fragment receiver.
+For a reliable or ordered fragment, `stageFragmentParent(owner, id, block, totalBytes)`
+enlists its parent receiver in the same transaction before staging the fragment receiver.
 For a fragment, pass its zero-based index and bytes to its `FragmentReceiver`. Before
 committing a packet completing a block, call `prepareFragment(receiver, queue)` with a
 bounded `RingBuffer`. It assembles the output and reserves a queue slot holding the
@@ -1406,10 +1410,10 @@ receiver. The queue is exclusively borrowed until commit or abort; consumers mus
 inspect or modify it during that transaction. A full queue rejects preparation without
 acknowledging the packet. `commit()` refuses a final fragment without assembled output
 and a reserved queue slot, and `abort()` removes staged queue slots as well as fragments.
-After commit, pop the receiver. For an ordered parent, attach it with
-`window:fulfillFragment(id, block, receiver)`; after `window:pop()` transfers it, call
-`registry:complete(block)` and release the returned payload lease. For an unordered
-parent, call `take()` directly and release its lease.
+After commit, pop the receiver and attach it with `owner:fulfillFragment(id, block,
+receiver)`; after `owner:pop()` transfers it, call `registry:complete(block)` and release
+the returned payload lease. Reliable-unordered delivery may transfer later complete
+messages while an earlier fragmented parent remains incomplete.
 Before commit, use the receiver's borrowed `peekCompletion()` bytes to validate the
 complete parent against the selected message codec and abort on invalid input.
 Repeated use of an owner consumes only one participant slot. Any refusal fences the
