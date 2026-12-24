@@ -208,6 +208,29 @@ function FragmentRegistry:open(description)
     return receiver, "new"
 end
 
+--- Resolves the wire identity of a currently owned completion-queue receiver.
+--- @param receiver any Borrowed fragment receiver returned by this registry.
+--- @return integer? block Block ID, absent on refusal.
+--- @return integer? parentType Original message type.
+--- @return "reliable"|"ordered"|nil mode Parent delivery mode.
+--- @return integer? stream Ordered stream, absent for reliable delivery.
+--- @return integer? id Parent message ID.
+--- @return string? reason Closed, busy, invalid or unknown receiver.
+function FragmentRegistry:getIdentity(receiver)
+    if self._closed or self._failed then return nil, nil, nil, nil, nil, "fragment_registry_closed" end
+    if self._busy then return nil, nil, nil, nil, nil, "fragment_registry_in_use" end
+    if not Class.isInstance(receiver, FragmentReceiver) then
+        return nil, nil, nil, nil, nil, "invalid_fragment_receiver"
+    end
+    for index = 1, self._capacity do
+        local record = self._records[index]
+        if record.receiver == receiver and not record.done then
+            return record.block, record.parentType, record.mode, record.stream, record.id
+        end
+    end
+    return nil, nil, nil, nil, nil, "fragment_receiver_not_found"
+end
+
 --- Checks a bounded rotating set of blocks for delivery expiry.
 --- @param now any Finite nondecreasing compensated active-time observation.
 --- @param maximumWork any Maximum identity slots visited, 1 through registry capacity.

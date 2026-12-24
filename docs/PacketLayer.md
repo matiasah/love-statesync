@@ -1708,6 +1708,8 @@ the registry; the registry owns their retirement.
 
 After an aborted packet, `discardEmpty(block)` removes a block only if no fragment was
 retained and no transaction or completed output remains. After the completion queue
+consumer pops a receiver, `getIdentity(receiver)` resolves its block, parent type, mode,
+stream and message ID without allocating an identity object. After that
 consumer calls `take()`, `complete(block)` retires that receiver and retains its identity
 as a tombstone. `retireBefore(floor)` advances a monotonic block-ID floor and removes
 completed tombstones below it, refusing the entire operation if any such block is live.
