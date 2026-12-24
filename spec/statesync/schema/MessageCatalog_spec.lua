@@ -150,6 +150,22 @@ describe("Message catalog", function()
         assert.equals(serverBinding:getStreamId(16), clientBinding:getStreamId(16))
     end)
 
+    --- Version two has fixed little-endian counts and byte-sorted stream names.
+    --- @return nil
+    it("writes the exact version-two catalog bytes", function()
+        encoder:dispose()
+        output:dispose()
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumFields = 0,
+            maximumBytes = 512, poolSize = 2 })
+        schema:message("M", "ordered", "updates")
+        schema:event("alpha"):publishedBy("server")
+        assert.is_true(schema:freeze())
+        output = ByteWriter:new({ budget = budget, capacity = 512 })
+        encoder = CatalogWriter:new({ schema = schema, writer = output, budget = budget })
+        assert.equals("SMC\2\2\0\0\1\0\2\0\5alpha\7updates\1M\3\7updates\0", encode())
+    end)
+
     --- Every strict truncation and trailing byte is rejected without publishing a schema.
     --- @return nil
     it("rejects every truncated prefix and noncanonical trailing bytes", function()
