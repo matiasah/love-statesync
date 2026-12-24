@@ -140,6 +140,9 @@ entity cleanup and reserved attribute names. It does not test live entities, gen
 `spec/statesync/schema/Operation_spec.lua` checks typed component and entity operations,
 access, stream validation, inherited operation/attribute collision refusal and retryable
 cleanup. It does not exercise operation dispatch, message generation or a manifest.
+`spec/statesync/schema/Service_spec.lua` checks service-local operation rules, canonical
+service stream selection, entity-stream refusal and retryable service cleanup. It does not
+test service bindings, handler authorization or network dispatch.
 `spec/statesync/schema/MessageBinding_spec.lua` checks bounded incremental binding,
 declaration-order IDs, independent codecs, profile refusal, atomic publication and
 cleanup retry. It does not test binding from remote manifests.

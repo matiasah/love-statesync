@@ -1,4 +1,4 @@
---- Owns bounded message, component and entity declarations and freezes their formats atomically.
+--- Owns bounded schema declarations and freezes their formats atomically.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -10,6 +10,7 @@ local Identifier = require("statesync.schema.Identifier")
 local MessageType = require("statesync.schema.MessageType")
 local Component = require("statesync.schema.Component")
 local EntityClass = require("statesync.schema.EntityClass")
+local Service = require("statesync.schema.Service")
 local StreamMap = require("statesync.schema.StreamMap")
 
 --- @class SyncSchemaOptions
@@ -18,6 +19,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field maximumFields integer? Maximum fields or attributes per declaration, 0 through 64; defaults to 16.
 --- @field maximumComponents integer? Maximum component definitions, 0 through 256; defaults to 32.
 --- @field maximumEntityClasses integer? Maximum entity definitions, 0 through 256; defaults to 32.
+--- @field maximumServices integer? Maximum service definitions, 0 through 256; defaults to 32.
 --- @field maximumOperations integer? Maximum operations per owner and resolved entity, 0 through 64; defaults to 16.
 --- @field maximumBytes integer? Logical declaration/format byte capacity, at most 262144; defaults to 65536.
 --- @field poolSize integer? Entity ordering-stream pool slots; defaults to zero.
@@ -32,10 +34,12 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _messages table<integer, SyncMessageType|false>? Insertion-order definition slots.
 --- @field private _components table<integer, SyncComponent>? Insertion-order component definitions.
 --- @field private _entities table<integer, SyncEntityClass>? Insertion-order entity definitions.
+--- @field private _services table<integer, SyncService>? Insertion-order service definitions.
 --- @field private _maximumMessages integer Maximum number of message declarations.
 --- @field private _maximumFields integer Maximum field or attribute count per definition.
 --- @field private _maximumComponents integer Maximum number of component declarations.
 --- @field private _maximumEntityClasses integer Maximum number of entity declarations.
+--- @field private _maximumServices integer Maximum number of service declarations.
 --- @field private _maximumOperations integer Maximum direct or resolved operations per declaration.
 --- @field private _maximumBytes integer Reserved logical declaration/format bytes.
 --- @field private _usedBytes integer Logical name and format bytes currently declared.
@@ -44,6 +48,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _count integer Number of committed message declarations.
 --- @field private _componentCount integer Number of retained component declarations.
 --- @field private _entityCount integer Number of retained entity declarations.
+--- @field private _serviceCount integer Number of retained service declarations.
 --- @field private _bindingCount integer Number of live per-owner message bindings.
 --- @field private _streamMap SyncStreamMap? Owned frozen named-stream mapping.
 --- @field private _frozen boolean Whether all declarations have been frozen.
@@ -78,7 +83,8 @@ function Schema:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_schema_options")
     for key in next, options do
         assert(key == "budget" or key == "maximumMessages" or key == "maximumFields"
-            or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumOperations"
+            or key == "maximumComponents" or key == "maximumEntityClasses" or key == "maximumServices"
+            or key == "maximumOperations"
             or key == "maximumBytes" or key == "poolSize"
             or key == "maxStreams" or key == "logger",
             "invalid_schema_option")
@@ -91,6 +97,7 @@ function Schema:new(options)
     local maximumFields = options.maximumFields
     local maximumComponents = options.maximumComponents
     local maximumEntityClasses = options.maximumEntityClasses
+    local maximumServices = options.maximumServices
     local maximumOperations = options.maximumOperations
     local maximumBytes = options.maximumBytes
     local poolSize, maxStreams = options.poolSize, options.maxStreams
@@ -98,6 +105,7 @@ function Schema:new(options)
     if maximumFields == nil then maximumFields = 16 end
     if maximumComponents == nil then maximumComponents = 32 end
     if maximumEntityClasses == nil then maximumEntityClasses = 32 end
+    if maximumServices == nil then maximumServices = 32 end
     if maximumOperations == nil then maximumOperations = 16 end
     if maximumBytes == nil then maximumBytes = 65536 end
     if poolSize == nil then poolSize = 0 end
@@ -110,6 +118,8 @@ function Schema:new(options)
         "invalid_schema_component_capacity")
     assert(Schema._inRange(maximumEntityClasses, 0, Limits.bootstrap():get("schemaMessages")),
         "invalid_schema_entity_capacity")
+    assert(Schema._inRange(maximumServices, 0, Limits.bootstrap():get("schemaMessages")),
+        "invalid_schema_service_capacity")
     assert(Schema._inRange(maximumOperations, 0, Limits.bootstrap():get("formatFields")),
         "invalid_schema_operation_capacity")
     assert(Schema._inRange(maximumBytes, 0, Limits.bootstrap():get("schemaDeclarationBytes")),
@@ -120,11 +130,13 @@ function Schema:new(options)
     if parent == nil then parent = budget.logger end
     Logger.validate(parent)
     local owner = setmetatable({
-        _budget = budget, _messages = {}, _components = {}, _entities = {}, _maximumMessages = maximumMessages,
+        _budget = budget, _messages = {}, _components = {}, _entities = {}, _services = {},
+        _maximumMessages = maximumMessages,
         _maximumFields = maximumFields, _maximumComponents = maximumComponents,
-        _maximumEntityClasses = maximumEntityClasses, _maximumOperations = maximumOperations,
+        _maximumEntityClasses = maximumEntityClasses, _maximumServices = maximumServices,
+        _maximumOperations = maximumOperations,
         _maximumBytes = maximumBytes, _usedBytes = 0, _poolSize = poolSize, _maxStreams = maxStreams,
-        _count = 0, _componentCount = 0, _entityCount = 0, _bindingCount = 0,
+        _count = 0, _componentCount = 0, _entityCount = 0, _serviceCount = 0, _bindingCount = 0,
         _frozen = false, _closed = false, _busy = false,
     }, Schema)
     local admitted = Budget.reserve(budget, {
@@ -340,8 +352,72 @@ function Schema:getEntityClassCount()
     return self._entityCount
 end
 
+--- Interns a bounded service declaration within this schema.
+--- @param name string Nonempty bounded UTF-8 service name.
+--- @return SyncService service Shared schema-local declaration.
+function Schema:service(name)
+    assert(not self._closed, "schema_closed")
+    assert(not self._busy, "schema_in_use")
+    assert(Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")), "invalid_schema_identifier")
+    for index = 1, self._serviceCount do
+        local service = self._services[index]
+        if service._name == name then return service end
+    end
+    assert(not self._frozen, "schema_frozen")
+    assert(self._serviceCount < self._maximumServices, "schema_service_capacity")
+    local addedBytes = #name + 1
+    assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
+    local service = Service._create(self, name)
+    local admitted = Budget.reserve(self._budget, { items = 2 })
+    assert(admitted.ok, "service_capacity_unavailable")
+    service._reservation = admitted.value
+    self._serviceCount = self._serviceCount + 1
+    self._services[self._serviceCount] = service
+    if not pcall(Service._initialize, service) then
+        if not pcall(Service._retire, service) then self._closed = true; error(self, 0) end
+        self._services[self._serviceCount] = nil
+        self._serviceCount = self._serviceCount - 1
+        error("service_initialization_failed", 2)
+    end
+    self._usedBytes = self._usedBytes + addedBytes
+    return service
+end
+
+--- Resolves one service by name without creating declarations.
+--- @param name any Candidate semantic name.
+--- @return SyncService? service Existing declaration, absent on failure.
+--- @return string? reason Closed, invalid identifier or missing name.
+function Schema:getService(name)
+    if self._closed then return nil, "schema_closed" end
+    if not Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")) then
+        return nil, "invalid_schema_identifier"
+    end
+    for index = 1, self._serviceCount do
+        if self._services[index]._name == name then return self._services[index] end
+    end
+    return nil, "service_not_found"
+end
+
+--- Reads one service in stable schema-local declaration order.
+--- @param index any One-based declaration position.
+--- @return SyncService? service Existing declaration, absent on failure.
+--- @return string? reason Closed or invalid position.
+function Schema:getServiceAt(index)
+    if self._closed then return nil, "schema_closed" end
+    if not Schema._inRange(index, 1, self._serviceCount) then return nil, "invalid_service_index" end
+    return self._services[index]
+end
+
+--- Reads the number of schema-local service declarations.
+--- @return integer? count Number of services, absent after retirement begins.
+--- @return string? reason schema_closed after retirement begins.
+function Schema:getServiceCount()
+    if self._closed then return nil, "schema_closed" end
+    return self._serviceCount
+end
+
 --- Prepares direct operation formats and collects their canonical stream names.
---- @param owner SyncComponent|SyncEntityClass Declaration containing direct operations.
+--- @param owner SyncComponent|SyncEntityClass|SyncService Declaration containing direct operations.
 --- @param formats table<SyncOperation, SyncFormat> Tentative operation format map.
 --- @param names string[] Tentative unique named streams.
 --- @param seen table<string, boolean> Tentative stream-name index.
@@ -376,6 +452,9 @@ function Schema:_prepareFreeze()
         local component = self._components[index]
         componentFormats[index] = component:_prepareFormat()
         if Schema._prepareOperations(component, operationFormats, names, seen) then usesEntity = true end
+    end
+    for index = 1, self._serviceCount do
+        if Schema._prepareOperations(self._services[index], operationFormats, names, seen) then usesEntity = true end
     end
     for index = 1, self._entityCount do
         local entityClass = self._entities[index]
@@ -475,6 +554,10 @@ end
 function Schema:_retire()
     if self._pendingWriter then self._pendingWriter:dispose(); self._pendingWriter = nil end
     if self._streamMap then self._streamMap:dispose(); self._streamMap = nil end
+    if self._services then
+        for index = 1, self._serviceCount do self._services[index]:_retire() end
+        self._services = nil
+    end
     if self._entities then
         for index = 1, self._entityCount do self._entities[index]:_retire() end
         self._entities = nil

@@ -1,6 +1,6 @@
 # Schema
 
-> **Status: local message, component, entity and operation declarations, freeze, per-owner message binding, type-descriptor reconstruction
+> **Status: local message, component, entity, service and operation declarations, freeze, per-owner message binding, type-descriptor reconstruction
 > and canonical named-stream mapping implemented;
 > full schema runtime and manifest planned.**
 
@@ -45,7 +45,7 @@ format is data, owned by the server.
 ### Implemented local message declarations
 
 `statesync.schema.Schema` currently supports local **message**, component attribute and
-entity-composition and operation definitions, not the complete entity, operation, service or event declaration model. It has no facade,
+entity-composition, service and operation definitions, not the complete entity, operation, service or event declaration model. It has no facade,
 manifest, schema digest or remote-manifest binder. For example:
 
 ```lua
@@ -70,9 +70,9 @@ assert(budget:dispose().ok)
 ```
 
 `Schema:new` requires an `items`/`bytes` budget and accepts finite `maximumMessages`,
-`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumOperations`,
+`maximumFields`, `maximumComponents`, `maximumEntityClasses`, `maximumServices`, `maximumOperations`,
 `maximumBytes`, `poolSize`, `maxStreams` and optional `logger`. Defaults are 32 messages,
-32 components, 32 entity classes, 16 operations per owner and resolved entity, 16 fields
+32 components, 32 entity classes, 32 services, 16 operations per owner and resolved entity, 16 fields
 or attributes per definition, 65,536 logical bytes, zero entity-pool
 slots and 4,096 total streams. Immutable bootstrap limits are `schemaMessages=256`,
 `formatFields=64`, `schemaDeclarationBytes=262144` and `schemaIdentifierBytes=64`.
@@ -148,16 +148,16 @@ attributes and must not be sent as a client-visible manifest.
 
 ### Implemented local operation declarations
 
-`component:operation(name)` and `entity:operation(name)` create owner-local operations;
+`component:operation(name)`, `entity:operation(name)` and `service:operation(name)` create owner-local operations;
 duplicate names are errors. Each reserves `2 + 4 * maximumFields` items. Names, explicit
 stream names and parameter signatures consume schema declaration bytes. Parameter and
 operation capacities use `maximumFields` and `maximumOperations` respectively.
 
 | Method | Implemented contract |
 | --- | --- |
-| `operation:runsOn(side)` / `from(access)` | Select `clients` or `server`; server-run entity operations require explicit `controller`, `owner` or `scope` access, while client-run operations reject `from`. |
+| `operation:runsOn(side)` / `from(access)` | Select `clients` or `server`; server-run entity operations require explicit `controller`, `owner` or `scope` access, while client-run and service operations reject `from`. |
 | `operation:audience(value)` / `rateLimit(rate)` | Select client audience `scope`, `owner`, or `others`, or a positive finite server-side per-peer rate. Direction-inapplicable settings fail freeze. |
-| `operation:delivery(mode)` / `stream(name)` | Select a delivery mode and optional named/entity stream. Ordered and sequenced default to `entity`; unreliable/reliable reject explicit streams. |
+| `operation:delivery(mode)` / `stream(name)` | Select a delivery mode and optional stream. Ordered/sequenced entity operations default to `entity`; service operations default to the service name. Unreliable/reliable reject explicit streams. |
 | `operation:param(name, wireType)` | Append a distinct qualified positional parameter. |
 | `owner:getOperationCount()` / `getOperation(index)` | Inspect direct declarations in order. |
 | `operation:getName()` / `getParameterCount()` / `getParameter(index)` / `getPolicy()` / `getFormat()` | Inspect captured properties and borrow the positional parameter format after successful freeze. |
@@ -170,6 +170,18 @@ only: it does not generate messages, check handlers, enforce access/rates, dispa
 calls, serialize operations into a manifest, or implement other operation options.
 Passing `nil` to `from`, `audience`, `rateLimit`, or `stream` clears that selection or
 restores its documented default, allowing a failed freeze to be corrected.
+
+### Implemented local service declarations
+
+`schema:service(name)` interns a bounded service declaration; `maximumServices` ranges
+from 0 to 256. `getService(name)`, `getServiceAt(index)` and `getServiceCount()` inspect
+the registry. A service reserves two items; its operations make separate admissions.
+Existing services remain retrievable after freeze. A service operation's default
+ordered/sequenced stream is the service's exact name and therefore shares ordering with
+any other operation or message explicitly using that same named stream. A service named
+`entity` must select another stream explicitly for streamed delivery; service operations
+cannot use the entity-pool selector. Service declarations do not establish authorization,
+instantiate services, bind handlers or dispatch calls.
 
 ### Implemented local message bindings
 

@@ -9,7 +9,7 @@ local Identifier = require("statesync.schema.Identifier")
 local StreamMap = require("statesync.schema.StreamMap")
 
 --- @class SyncOperation
---- @field private _owner SyncComponent|SyncEntityClass Owning component or entity declaration.
+--- @field private _owner SyncComponent|SyncEntityClass|SyncService Owning declaration.
 --- @field private _schema SyncSchema Owning declaration registry.
 --- @field private _reservation SyncReservation? Owned parameter-slot admission.
 --- @field private _name string? Semantic operation name until retirement.
@@ -28,7 +28,7 @@ local StreamMap = require("statesync.schema.StreamMap")
 local Operation = Class.define("SyncOperation")
 
 --- Registers an operation after bounded admission and initialization.
---- @param owner SyncComponent|SyncEntityClass Same-schema declaring owner.
+--- @param owner SyncComponent|SyncEntityClass|SyncService Same-schema declaring owner.
 --- @param name string Nonempty bounded UTF-8 operation name.
 --- @return SyncOperation operation New owner-local declaration.
 function Operation._declare(owner, name)
@@ -200,8 +200,9 @@ end
 function Operation:getPolicy()
     if self._schema._closed then return nil, nil, "schema_closed" end
     local streamed = self._mode == "ordered" or self._mode == "sequenced"
+    local defaultStream = self._owner._kind == "service" and self._owner._name or "entity"
     return self._runsOn, self._from, self._audience, self._mode,
-        streamed and (self._stream or "entity") or self._stream, self._rate
+        streamed and (self._stream or defaultStream) or self._stream, self._rate
 end
 
 --- Validates routing/access and builds a tentative positional parameter format.
@@ -209,15 +210,20 @@ end
 --- @return string? stream Validated stream selector or nil for unstreamed delivery.
 function Operation:_prepare()
     assert(self._runsOn ~= nil, "operation_direction_required")
-    assert(self._runsOn ~= "server" or self._from ~= nil, "operation_access_required")
-    assert(self._runsOn ~= "clients" or self._from == nil, "operation_access_not_applicable")
+    local service = self._owner._kind == "service"
+    assert(service or self._runsOn ~= "server" or self._from ~= nil, "operation_access_required")
+    assert((not service and self._runsOn == "server") or self._from == nil, "operation_access_not_applicable")
     assert(self._runsOn ~= "server" or not self._audienceExplicit, "operation_audience_not_applicable")
     assert(self._runsOn ~= "clients" or self._rate == nil, "operation_rate_not_applicable")
     local streamed = self._mode == "ordered" or self._mode == "sequenced"
     assert(streamed or self._stream == nil, "operation_stream_not_applicable")
+    assert(not service or self._stream ~= "entity", "operation_stream_not_applicable")
     local fields = {}
     for index = 1, self._count do fields[index] = { "f" .. index, self._types[index] } end
-    return Format:new(fields), streamed and (self._stream or "entity") or nil
+    local defaultStream = service and self._owner._name or "entity"
+    assert(not service or not streamed or self._stream ~= nil or defaultStream ~= "entity",
+        "operation_stream_not_applicable")
+    return Format:new(fields), streamed and (self._stream or defaultStream) or nil
 end
 
 --- Borrows the immutable positional format after whole-schema freeze.
