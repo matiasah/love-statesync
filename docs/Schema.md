@@ -148,14 +148,20 @@ schema. `maximumEntityClasses` ranges from 0 to 256.
 | `getEntityClass(name)` / `getEntityClassAt(index)` / `getEntityClassCount()` | Inspect declarations by name or local declaration order; positions are not wire IDs. |
 | `entity:getName()` / `getBase()` / `getAttributeCount()` / `getAttribute(index)` | Inspect the declaration and its directly declared attributes. |
 | `entity:getResolvedAttributeCount()` / `getResolvedAttribute(index)` / `getFormat()` | Inspect inherited, component and direct attributes and borrow their positional format after successful whole-schema freeze. |
+| `entity:getClientAttributeCount()` / `getClientAttribute(index)` / `getClientFormat()` | Inspect the ordered projection excluding all `server`-audience attributes and borrow its positional format after successful whole-schema freeze. |
 | `entity:getResolvedOperationCount()` / `getResolvedOperation(index)` | Inspect inherited, component and direct operations after whole-schema freeze. |
 
 Freeze resolves base attributes first, followed by direct components in `with` order and
 direct attributes in declaration order. Duplicate names and more than `maximumFields`
 resolved attributes reject the whole freeze. Operations resolve in the same order and
 must have unique names distinct from all attributes and reserved entity members. Each entity reserves
-`2 + 16 * maximumFields + min(maximumComponents, 64) + maximumOperations` items; every resolved format is
+`3 + 20 * maximumFields + min(maximumComponents, 64) + maximumOperations` items; every resolved format is
 also charged against the schema's declaration-byte capacity, including inherited fields.
+When server-only fields exist, the separate client format is also charged before freeze;
+otherwise it shares the local format. The projection preserves visible declaration order
+and includes `all`, `owner` and `others` fields. It is the union of possible client-visible
+fields, not authorization to send every field to every client: per-recipient filtering
+remains mandatory. It does not construct a manifest or replication message.
 These are local declarations, not live entities, runtime method inheritance, operation
 bindings, generated replication messages or a manifest. Local formats include server-only
 attributes and must not be sent as a client-visible manifest.

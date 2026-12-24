@@ -151,7 +151,7 @@ acknowledgement-window, reliable sender/block retention, transactional reliable-
 bounded four-mode unfragmented established delivery with host-authenticator send/receive paths,
 bounded routing of pre-established connections,
 bounded fragment reassembly and sequenced-filter primitives,
-local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, freeze,
+local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible entity projections, freeze,
 per-owner message bindings, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
 and canonical named-stream mapping,

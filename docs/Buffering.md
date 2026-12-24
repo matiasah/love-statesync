@@ -25,9 +25,10 @@ while its names, type signatures and encoded explicit defaults consume the schem
 existing declaration-byte limit. Encoding a default also borrows a separately admitted
 temporary writer, whose failed retirement remains retryable through the schema.
 Each local entity declaration reserves
-`2 + 16 * maximumFields + min(maximumComponents, 64) + maximumOperations`
+`3 + 20 * maximumFields + min(maximumComponents, 64) + maximumOperations`
 items. Its resolved positional format, including inherited type signatures, is charged
-against the same byte limit before any schema freeze is published.
+against the same byte limit before any schema freeze is published. A distinct client-visible
+projection format, needed when server-only fields exist, is also charged before publication.
 Each local operation separately reserves `2 + 4 * maximumFields` items and charges its
 semantic names, explicit stream and parameter signatures to the declaration-byte limit.
 Each local service reserves two items; its operations have separate admissions.

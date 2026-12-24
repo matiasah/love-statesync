@@ -54,6 +54,59 @@ describe("Schema entity declarations", function()
         assert.has_error(function() child:attribute("late", T.bool) end, "schema_frozen")
     end)
 
+    --- Server-only fields never appear in the client projection, even through inheritance.
+    --- @return nil
+    it("projects client-visible fields without exposing server-only attributes", function()
+        local part = schema:component("Part")
+            :attribute("secret", T.uint16, { audience = "server" })
+            :attribute("shared", T.uint8, { default = 5 })
+        local base = schema:entityClass("Base"):with(part)
+        local child = base:extend("Child")
+            :attribute("private", T.bool, { audience = "owner" })
+            :attribute("hidden", T.bool, { audience = "server" })
+        assert.same({ nil, "schema_not_frozen" }, { child:getClientFormat() })
+        assert.is_true(schema:freeze())
+        assert.equals(4, child:getFormat():getFieldCount())
+        assert.equals(2, child:getClientAttributeCount())
+        assert.equals(2, child:getClientFormat():getFieldCount())
+        assert.same({ "f1", T.uint8 }, { child:getClientFormat():getField(1) })
+        assert.same({ "f2", T.bool }, { child:getClientFormat():getField(2) })
+        assert.same({ "shared", T.uint8, "all", "onChange", "\5" }, { child:getClientAttribute(1) })
+        assert.same({ "private", T.bool, "owner", "onChange" }, { child:getClientAttribute(2) })
+        assert.same({ nil, "invalid_client_entity_attribute_index" }, { child:getClientAttribute(3) })
+        assert.equals(1, base:getClientFormat():getFieldCount())
+        schema:dispose()
+        assert.same({ nil, "schema_closed" }, { child:getClientFormat() })
+        assert.same({ nil, "schema_closed" }, { child:getClientAttribute(1) })
+    end)
+
+    --- An entirely server-only entity projects an empty positional format.
+    --- @return nil
+    it("supports an empty client projection", function()
+        local entityClass = schema:entityClass("Example"):attribute("secret", T.bool, { audience = "server" })
+        assert.is_true(schema:freeze())
+        assert.equals(0, entityClass:getClientAttributeCount())
+        assert.equals(0, entityClass:getClientFormat():getFieldCount())
+        assert.same({ nil, "invalid_client_entity_attribute_index" }, { entityClass:getClientAttribute(1) })
+    end)
+
+    --- A projected format must fit before any entity format becomes visible.
+    --- @return nil
+    it("charges client projection bytes atomically", function()
+        schema:dispose()
+        local signatureBytes = #T.bool:getSignature()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumEntityClasses = 1,
+            maximumFields = 1, maximumBytes = 2 * signatureBytes + 14 })
+        local entityClass = schema:entityClass("A"):attribute("s", T.bool, { audience = "server" })
+        local _, before = schema:getStatus()
+        assert.equals(signatureBytes + 7, before)
+        assert.has_error(function() schema:freeze() end, "schema_declaration_bytes_full")
+        local _, after, frozen = schema:getStatus()
+        assert.equals(before, after)
+        assert.is_false(frozen)
+        assert.same({ nil, "schema_not_frozen" }, { entityClass:getClientFormat() })
+    end)
+
     --- Duplicate resolved fields fail the whole freeze without publishing any formats.
     --- @return nil
     it("rejects collisions across inherited, component and direct attributes", function()

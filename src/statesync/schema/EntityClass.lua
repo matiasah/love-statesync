@@ -14,6 +14,8 @@ local Operation = require("statesync.schema.Operation")
 --- @field count integer Number of resolved attributes.
 --- @field bytes integer Logical bytes reserved for the positional format.
 --- @field format SyncFormat Immutable positional format.
+--- @field clientCount integer Number of attributes visible to at least one client audience.
+--- @field clientFormat SyncFormat Positional format excluding server-only attributes.
 --- @field operations SyncOperation[] Ordered resolved operation declarations.
 --- @field operationCount integer Number of resolved operations.
 
@@ -229,9 +231,27 @@ function EntityClass:_prepare(prepared, remaining)
     for name in next, seenOperations do
         assert(not seen[name], "entity_attribute_operation_collision")
     end
-    local fields = {}
-    for index = 1, resolved.count do fields[index] = { "f" .. index, resolved.types[index] } end
+    local fields, clientFields = {}, {}
+    for index = 1, resolved.count do
+        fields[index] = { "f" .. index, resolved.types[index] }
+        if resolved.audiences[index] ~= "server" then
+            local clientIndex = #clientFields + 1
+            clientFields[clientIndex] = { "f" .. clientIndex, resolved.types[index] }
+        end
+    end
     resolved.format = Format:new(fields)
+    resolved.clientCount = #clientFields
+    if resolved.clientCount == resolved.count then
+        resolved.clientFormat = resolved.format
+    else
+        local clientBytes = 2
+        for index = 1, resolved.clientCount do
+            clientBytes = clientBytes + #clientFields[index][2]:getSignature() + 2 + #("f" .. index)
+        end
+        assert(clientBytes <= remaining - resolved.bytes, "schema_declaration_bytes_full")
+        resolved.bytes = resolved.bytes + clientBytes
+        resolved.clientFormat = Format:new(clientFields)
+    end
     return resolved
 end
 
@@ -296,6 +316,52 @@ function EntityClass:getResolvedAttribute(index)
     end
     return resolved.names[index], resolved.types[index], resolved.audiences[index], resolved.sends[index],
         resolved.defaults[index] or nil
+end
+
+--- Reads the frozen number of attributes potentially visible to clients.
+--- @return integer? count Visible attribute count, absent on failure.
+--- @return string? reason schema_closed or schema_not_frozen.
+function EntityClass:getClientAttributeCount()
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    return self._resolved.clientCount
+end
+
+--- Reads one visible attribute in the client projection's declaration order.
+--- @param index any One-based visible attribute position.
+--- @return string? name Semantic name, absent on failure.
+--- @return SyncWireType|string wireType Qualified type or stable failure reason.
+--- @return string? audience Captured visibility audience.
+--- @return string? send Captured send policy.
+--- @return string? defaultBytes Canonical explicit default, or nil when omitted.
+function EntityClass:getClientAttribute(index)
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    local resolved = self._resolved
+    if type(index) ~= "number" or index < 1 or index > resolved.clientCount or index % 1 ~= 0 then
+        return nil, "invalid_client_entity_attribute_index"
+    end
+    local visible = 0
+    for source = 1, resolved.count do
+        if resolved.audiences[source] ~= "server" then
+            visible = visible + 1
+            if visible == index then
+                return resolved.names[source], resolved.types[source], resolved.audiences[source],
+                    resolved.sends[source], resolved.defaults[source] or nil
+            end
+        end
+    end
+    error("client_entity_projection_invariant")
+end
+
+--- Borrows the client-visible positional format after whole-schema freeze.
+--- This projection does not authorize delivery to an individual client.
+--- @return SyncFormat? format Borrowed format, valid while the schema remains live.
+--- @return string? reason schema_not_frozen or schema_closed.
+function EntityClass:getClientFormat()
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    return self._resolved.clientFormat
 end
 
 --- Borrows the immutable resolved positional format after whole-schema freeze.

@@ -324,7 +324,7 @@ function Schema:entityClass(name, base)
     assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
     local entityClass = EntityClass._create(self, name, self._entityCount + 1, base)
     local admitted = Budget.reserve(self._budget, {
-        items = 2 + 16 * self._maximumFields + entityClass._componentLimit + self._maximumOperations,
+        items = 3 + 20 * self._maximumFields + entityClass._componentLimit + self._maximumOperations,
     })
     assert(admitted.ok, "entity_capacity_unavailable")
     entityClass._reservation = admitted.value
