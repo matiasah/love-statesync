@@ -1,7 +1,7 @@
 # Game-defined session state
 
-> **Status: plan.** The classes, APIs, replication protocol and tests described here do not
-> exist yet.
+> **Status: implemented for the standalone release profile.** Sequenced snapshot application,
+> privacy views and bounded retained state exist; distributed replay remains separate.
 
 A game may define typed attributes associated with a client session: for example a display
 name, score or balance. The state belongs to the **session**, not the networking `Client`

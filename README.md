@@ -150,6 +150,13 @@ adaptive send-budget, explicit liveness tracking, receive-side
 acknowledgement-window, reliable sender/block retention with shared parent IDs, transactional reliable-message receive,
 bounded four-mode established delivery, opt-in fragment scheduling, authenticated acknowledged-block progress and receive admission with bounded completion dispatch, timeout checks, optional terminal receive cleanup and a 256-KiB complete-frame limit, and explicit keep-alive sends with host-authenticator send/receive paths,
 bounded routing of pre-established connections with explicit receive-drain observations,
+bounded connection and handshake state owners with explicit transcript, profile and terminal
+state transitions, and a transport-composing established endpoint,
+bounded standalone session and world composition owners with peers, fixed ticks, isolated
+dispatch, typed entities, checked attributes, snapshot-safe despawn and local operation routing,
+systems with server/world phases and generation-fenced removal, behaviours with authority/
+presentation contexts, revisioned entity control grants, atomic world mutations, typed event
+dispatch, session-state privacy, fixed multi-session groups and a manual-punch coordinator,
 bounded fragment identity tracking and completion lookup, incremental deadline checks and reassembly with pre-ACK validation and optional bounded frame prefixing, packet-level fragment and completion-queue admission coordination, opt-in ordered and reliable-unordered fragment parent claims with identity-checked completion and reserved delivery capacity, and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible component and entity projections, freeze,
 per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction
@@ -166,6 +173,46 @@ Several core, codec and logging owners retain failed cleanup reservations
 for retry; failed memory-adapter admission preserves any already-created handle.
 These are building blocks, not a working networked game runtime. Consult their feature
 documents for supported APIs and lifecycle requirements:
+
+## L3 demo
+
+The launchable local L3 chat/entity demo prints visible server, client, world, event,
+control, atomic and cleanup output:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1
+```
+
+For a terminal-only smoke verification:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run.ps1 -SmokeTest
+```
+
+VS Code launch entries are provided for the interactive demo, smoke test, L3 world/session
+selectors and full LÖVE suite.
+Use `-Verbose` with `spec\run.ps1` to print individual test names instead of only progress dots:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\run.ps1 -Spec spec\statesync\world -Verbose
+```
+
+The standalone L3 release gate covers authenticated provider interfaces, fixed groups,
+session state, operations and receipts, world provisioning, systems, behaviours, control,
+atomic mutations, deferred despawn, events and reconnect/time-sync primitives. Real external
+providers, NAT topologies and network transport conformance remain support-profile
+integrations rather than bundled implementations.
+
+The L3-to-L1 integration matrix runs the world/session/reliability primitives across
+conditioned in-memory transports:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\run.ps1 -Spec spec\statesync\integration\L3L1Integration_spec.lua -Verbose
+```
+
+It covers fixed latency and seeded jitter, seeded random loss, duplicate/reorder
+conditioning, reliable retry and acknowledgement, partition/resume, full packet/reliable
+windows, queue backpressure, idle/progress stalls and bounded RTT retry deadlines.
 
 - [L1 datagram transports](docs/PacketLayer.md#transport): bounded deterministic
   `MemoryNetwork`/`MemoryTransport` endpoints and a nonblocking IPv4 `UdpTransport`.

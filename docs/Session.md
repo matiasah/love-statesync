@@ -1,6 +1,11 @@
 # Session
 
-> **Status: plan.** Names in the examples (`Player`, `Chat`) are demo code.
+> **Status: implemented for the standalone release profile.** Names in the examples (`Player`, `Chat`) are demo code.
+> Bounded `Peer`, `Session`, `Dispatcher`, `TickClock`, `Server`, and `Client` state owners
+> exist for the standalone vertical slice. Negotiation, fixed group admission, session state,
+> typed event dispatch, reconnect credentials, time sync, confirmed operations and memory
+> transport composition are implemented. Provider-backed authentication and real network profile
+> exchange remain support-profile integrations, not local correctness gaps.
 
 The session layer turns connections into participants. It negotiates the schema, gives each
 remote participant an identity that can outlive its connection, runs the fixed tick, keeps

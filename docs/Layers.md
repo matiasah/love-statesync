@@ -14,6 +14,13 @@
 > bounded type-descriptor reconstruction, standalone message-catalog transfer,
 > provider-backed hash verification and remote binding
 > and canonical named-stream mapping primitives exist.
+> Bounded handshake, connection-state, and established-endpoint runtime owners exist around
+> the packet primitives; authenticated bootstrap wire negotiation and session composition remain
+> separate responsibilities.
+> Initial bounded Session/Server/Client and World/EntityStore runtime owners exist for the
+> standalone vertical slice, including systems, behaviours, control, atomic mutation, typed
+> events, session state and fixed groups. World replication, multi-world cluster authority,
+> real NAT provider fixtures and external authentication/handshake providers remain separate support-profile integrations.
 > The stack below describes the target architecture, not an end-to-end runtime.
 > See [README](../README.md#what-exists-today) and [Testing](Testing.md) for current
 > implementation and evidence; unimplemented responsibilities remain plans.

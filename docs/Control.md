@@ -1,6 +1,6 @@
 # Server-authorized entity control
 
-> **Status: plan.** The library and APIs shown here are not implemented. Game entities,
+> **Status: implemented for the standalone release profile.** Game entities,
 > attributes and operations in examples are not bundled library classes.
 
 A server can authorize one client session to control multiple entities, and can revoke

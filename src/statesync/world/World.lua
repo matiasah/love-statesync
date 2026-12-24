@@ -1,0 +1,317 @@
+--- Owns one isolated authoritative world, entity store and world-system scheduler.
+
+local Class = require("statesync.core.Class")
+local Budget = require("statesync.core.Budget")
+local Limits = require("statesync.core.Limits")
+local EntityStore = require("statesync.world.EntityStore")
+local OperationRouter = require("statesync.world.OperationRouter")
+local System = require("statesync.world.System")
+local SystemRegistration = require("statesync.world.SystemRegistration")
+local AtomicScope = require("statesync.world.AtomicScope")
+local Result = require("statesync.core.Result")
+local BasicStiWorldEntity = require("statesync.world.BasicStiWorldEntity")
+
+--- @class SyncWorldOptions
+--- @field budget SyncBudget Borrowed accounting scope.
+--- @field name string Stable world configuration name.
+--- @field schema SyncSchema Frozen owning schema.
+--- @field maximumEntities integer? Maximum live entities.
+--- @field systems table<integer, SyncWorldSystem>? Ordered world systems.
+--- @field behaviourServices table<string, table>? Borrowed behaviour service map.
+--- @field worldEntity table? Designated basic root entity or class.
+
+--- @class SyncWorld
+--- @field readonly name string Stable world name.
+--- @field readonly schema SyncSchema Frozen schema.
+--- @field readonly entities SyncEntityStore Live entity store.
+--- @field readonly operations SyncOperationRouter Local operation router.
+--- @field private _systems table<integer, SyncWorldSystem> Ordered systems.
+--- @field private _registrations table<integer, SyncSystemRegistration> Live registration handles.
+--- @field private _generation integer Next scheduler registration generation.
+--- @field private _pendingRemovals table<integer, boolean> Handles queued for removal.
+--- @field private _dirty table<integer, boolean> Locally dirty entities.
+--- @field private _dirtyChanges table<integer, table<string, boolean>> Locally dirty attribute names.
+--- @field private _closed boolean Whether world work is fenced.
+--- @field private _reservation SyncReservation? Owned world resources.
+--- @diagnostic disable-next-line: assign-type-mismatch
+local World = Class.define("SyncWorld")
+
+--- Constructs one bounded authoritative world.
+--- @param options SyncWorldOptions World identity and limits.
+--- @return SyncWorld world Open world.
+function World:new(options)
+    assert(type(options) == "table" and getmetatable(options) == nil, "invalid_world_options")
+    for key in next, options do
+        assert(key == "budget" or key == "name" or key == "schema"
+            or key == "maximumEntities" or key == "systems" or key == "behaviourServices"
+            or key == "worldEntity", "invalid_world_option")
+    end
+    assert(Class.isInstance(options.budget, Budget), "invalid_world_budget")
+    assert(type(options.name) == "string" and #options.name > 0
+        and #options.name <= Limits.bootstrap():get("schemaIdentifierBytes"), "invalid_world_name")
+    assert(type(options.schema) == "table" and options.schema._frozen, "world_schema_not_frozen")
+    local maximum = options.maximumEntities or 256
+    assert(type(maximum) == "number" and maximum >= 1
+        and maximum <= Limits.bootstrap():get("poolItems") and maximum % 1 == 0,
+        "invalid_world_entity_capacity")
+    local systems = options.systems or {}
+    assert(type(systems) == "table" and getmetatable(systems) == nil, "invalid_world_systems")
+    local behaviourServices = options.behaviourServices or {}
+    assert(type(behaviourServices) == "table" and getmetatable(behaviourServices) == nil,
+        "invalid_world_behaviour_services")
+    local owner = setmetatable({
+        name = options.name,
+        schema = options.schema,
+        behaviourServices = options.behaviourServices or {},
+        worldEntity = options.worldEntity or BasicStiWorldEntity:new(BasicStiWorldEntity),
+        _systems = {},
+        _registrations = {},
+        _generation = 1,
+        _pendingRemovals = {},
+        _dirty = {},
+        _dirtyChanges = {},
+        _closed = false,
+    }, World)
+    local count = 0
+    for index = 1, #systems do
+        count = count + 1
+        assert(count <= 64, "world_system_capacity")
+        local system = System.validate(systems[index])
+        local phase = rawget(system, "phase")
+        if phase == nil then phase = "simulate" end
+        assert(phase == "input" or phase == "simulate" or phase == "postSimulate",
+            "invalid_world_system_phase")
+        owner._systems[count] = { system = system, phase = phase }
+        owner._generation = owner._generation + 1
+        owner._registrations[count] = SystemRegistration:new(owner, owner._generation, system)
+    end
+    local admitted = Budget.reserve(options.budget, { items = 2 })
+    assert(admitted.ok, "world_capacity_unavailable")
+    owner._reservation = admitted.value
+    owner.entities = EntityStore:new({ budget = options.budget, world = owner, maximumEntities = maximum })
+    owner.operations = OperationRouter:new({ budget = options.budget, maximumHandlers = 64 })
+    return owner
+end
+
+--- Marks one live entity dirty for bounded change tracking.
+--- @param entity SyncEntity Live entity.
+--- @return nil
+function World:_markDirty(entity, name)
+    if entity and entity:isAlive() then
+        self._dirty[entity.id] = true
+        self._dirtyChanges[entity.id] = self._dirtyChanges[entity.id] or {}
+        if name then self._dirtyChanges[entity.id][name] = true end
+    end
+end
+
+--- Spawns one class instance.
+--- @param entityClass SyncEntityClass Frozen entity declaration.
+--- @param values table<string, any>? Initial values.
+--- @param owner any? Authority owner.
+--- @return SyncEntity? entity Spawned entity.
+--- @return string? reason Stable spawn reason.
+function World:spawn(entityClass, values, owner)
+    if self._closed then return nil, "world_closed" end
+    local entity, reason = self.entities:spawn(entityClass, values, owner)
+    if not entity then return nil, reason end
+    local activated, activationReason = entity:_activateBehaviours(self.behaviourServices, "authority")
+    if not activated then
+        self.entities:despawn(entity)
+        return nil, activationReason
+    end
+    return entity
+end
+
+--- Despawns one live entity.
+--- @param entity SyncEntity Live entity.
+--- @return boolean despawned Whether it was removed.
+--- @return string? reason Stable removal reason.
+function World:despawn(entity)
+    if self._closed then return false, "world_closed" end
+    local despawned, reason = self.entities:despawn(entity)
+    if despawned then self._dirty[entity.id] = nil end
+    return despawned, reason
+end
+
+--- Queues deferred despawn until a safe iteration boundary.
+--- @param entity SyncEntity Live entity.
+--- @return boolean queued Whether the deferred action was admitted.
+--- @return string? reason Stable refusal.
+function World:despawnDeferred(entity)
+    if self._closed then return false, "world_closed" end
+    return self.entities:despawnDeferred(entity)
+end
+
+--- Applies a bounded batch of deferred despawns.
+--- @param maximum integer Maximum despawns to apply.
+--- @return integer applied Number of entities removed.
+--- @return string? reason Stable work refusal.
+function World:flushDespawns(maximum)
+    if self._closed then return 0, "world_closed" end
+    local applied, reason = self.entities:flushDespawns(maximum)
+    if applied > 0 then
+        for id in next, self._dirty do self._dirty[id] = nil end
+    end
+    return applied, reason
+end
+
+--- Advances the world once through ordered systems.
+--- @param dt number Positive finite tick delta.
+--- @return boolean updated Whether every system completed.
+--- @return string? reason Fenced, invalid or isolated system reason.
+function World:update(dt)
+    if self._closed then return false, "world_closed" end
+    if type(dt) ~= "number" or dt ~= dt or dt < 0
+        or dt > Limits.bootstrap():get("clockSeconds") then
+        return false, "invalid_world_delta"
+    end
+    for index = #self._pendingRemovals, 1, -1 do
+        if self._pendingRemovals[index] then
+            self._pendingRemovals[index] = nil
+            if self._registrations[index] then
+                self._registrations[index]:_close()
+                self._registrations[index] = false
+            end
+            self._systems[index] = false
+        end
+    end
+    for phaseIndex = 1, 3 do
+        local phase = phaseIndex == 1 and "input" or phaseIndex == 2 and "simulate" or "postSimulate"
+        for index = 1, #self._systems do
+            local entry = self._systems[index]
+            if entry and entry.phase == phase then
+                local called, reason = pcall(entry.system.update, entry.system, self, dt)
+                if not called then return false, "world_system_exception" end
+                if reason == false then return false, "world_system_failed" end
+            end
+        end
+    end
+    for entityId, changes in next, self._dirtyChanges do
+        local entity = self.entities:get(entityId)
+        if entity then
+            for name, instance in next, entity._behaviours do
+                local resolved = entity.class._resolved
+                for index = 1, resolved.behaviourCount do
+                    local attachment = resolved.behaviours[index]
+                    if attachment.name == name then
+                        for observeIndex = 1, #(attachment.observes) do
+                            if changes[attachment.observes[observeIndex]] then
+                                if instance.onStateChanged then
+                                    pcall(instance.onStateChanged, instance, changes)
+                                end
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    self._dirtyChanges = {}
+    self._dirty = {}
+    return true
+end
+
+--- Registers a compatible world system for a later scheduler boundary.
+--- @param system SyncWorldSystem World-system instance.
+--- @return SyncResult result Admission result containing a system registration handle.
+function World:addSystem(system)
+    if self._closed then return Result.failure("world_closed") end
+    local called, validated = pcall(System.validate, system)
+    if not called then return Result.failure("invalid_world_system") end
+    if #self._systems >= 64 then return Result.failure("world_system_capacity") end
+    local phase = rawget(validated, "phase")
+    if phase == nil then phase = "simulate" end
+    if phase ~= "input" and phase ~= "simulate" and phase ~= "postSimulate" then
+        return Result.failure("invalid_world_system_phase")
+    end
+    for index = 1, #self._systems do
+        local entry = self._systems[index]
+        if entry and entry.system == validated then
+            return Result.failure("duplicate_world_system")
+        end
+    end
+    self._generation = self._generation + 1
+    local handle = SystemRegistration:new(self, self._generation, validated)
+    self._systems[#self._systems + 1] = { system = validated, phase = phase }
+    self._registrations[#self._registrations + 1] = handle
+    return Result.success(handle)
+end
+
+--- Queues removal of one exact registration at the next safe boundary.
+--- @param handle SyncSystemRegistration Exact registration handle.
+--- @return SyncResult result Removal admission or stable failure.
+function World:removeSystem(handle)
+    if self._closed then return Result.failure("world_closed") end
+    if not Class.isInstance(handle, SystemRegistration) or handle.owner ~= self
+        or not handle:isLive() then
+        return Result.failure("invalid_system_registration")
+    end
+    for index = 1, #self._registrations do
+        if self._registrations[index] == handle then
+            if self._pendingRemovals[index] then return Result.failure("system_removal_pending") end
+            self._pendingRemovals[index] = true
+            return Result.success(handle)
+        end
+    end
+    return Result.failure("invalid_system_registration")
+end
+
+--- Returns an independent list of dirty entity ids and clears the current change list.
+--- @return integer[] ids Newly captured dirty entity ids.
+--- Executes a local atomic command through a staged scope.
+--- @param command table Command instance or plain table with execute(scope).
+--- @return SyncResult result Commit or explicit failure result.
+function World:atomic(command)
+    if self._closed then return Result.failure("world_closed") end
+    if type(command) ~= "table" then return Result.failure("invalid_atomic_command") end
+    local execute = command.execute
+    if type(execute) ~= "function" then return Result.failure("invalid_atomic_command") end
+    local scope = AtomicScope:new(self)
+    local called, accepted = pcall(execute, command, scope)
+    if not called then
+        scope:abort()
+        return Result.failure("atomic_command_exception")
+    end
+    if accepted == false then
+        scope:abort()
+        return Result.failure("atomic_command_failed")
+    end
+    return scope:commit()
+end
+
+--- Returns an independent list of dirty entity ids and clears the current change list.
+--- @return integer[] ids Newly captured dirty entity ids.
+function World:takeDirty()
+    local ids = {}
+    for id in next, self._dirty do
+        ids[#ids + 1] = id
+    end
+    table.sort(ids)
+    self._dirty = {}
+    self._dirtyChanges = {}
+    return ids
+end
+
+--- Fences and disposes owned world resources.
+--- @return boolean disposed Whether cleanup succeeded.
+--- @return string? reason Cleanup reason.
+function World:dispose()
+    if self._closed then
+        if self._reservation then return false, "world_in_use" end
+        return true
+    end
+    self._closed = true
+    local entities = self.entities:dispose()
+    local operations = self.operations:dispose()
+    if not entities or not operations then return false, "world_disposal_failed" end
+    if self._reservation then
+        local released = pcall(function() assert(self._reservation:release().ok) end)
+        if not released then return false, "world_disposal_failed" end
+        self._reservation = nil
+    end
+    self._systems = {}
+    return true
+end
+
+return World

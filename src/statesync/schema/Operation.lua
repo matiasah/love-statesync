@@ -24,6 +24,9 @@ local StreamMap = require("statesync.schema.StreamMap")
 --- @field private _stream string? Explicit named stream or entity-pool selector.
 --- @field private _rate number? Explicit positive per-peer rate.
 --- @field private _format SyncFormat? Borrowed positional parameter format after schema freeze.
+--- @field private _returns SyncFormat? Declared confirmed-result positional format.
+--- @field private _coalesceKey string|nil Optional latest-value coalesce key.
+--- @field private _overflow "drop"|"resync"|"disconnect"|nil Overflow policy.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Operation = Class.define("SyncOperation")
 
@@ -162,6 +165,54 @@ function Operation:rateLimit(rate)
     return self
 end
 
+--- Declares a bounded positional confirmed-result schema.
+--- @param ... SyncWireType Result field types.
+--- @return SyncOperation operation This declaration for chaining.
+function Operation:returns(...)
+    self:_assertMutable()
+    local count = select("#", ...)
+    assert(count >= 0 and count <= self._schema._maximumFields, "operation_result_capacity")
+    local fields = {}
+    for index = 1, count do
+        local wireType = select(index, ...)
+        assert(WireType.isQualified(wireType), "unqualified_operation_result_type")
+        fields[index] = { "r" .. index, wireType }
+    end
+    self._returns = Format:new(fields)
+    return self
+end
+
+--- Selects a latest-value coalesce key for unsent ordinary traffic.
+--- @param key string|nil Optional bounded key; nil disables coalescing.
+--- @return SyncOperation operation This declaration for chaining.
+function Operation:coalesce(key)
+    self:_assertMutable()
+    assert(key == nil or (type(key) == "string" and #key <= 64),
+        "invalid_operation_coalesce")
+    self._coalesceKey = key
+    return self
+end
+
+--- Selects the ordinary queue overflow policy.
+--- @param policy "drop"|"resync"|"disconnect" Explicit overflow policy.
+--- @return SyncOperation operation This declaration for chaining.
+function Operation:overflow(policy)
+    self:_assertMutable()
+    assert(policy == "drop" or policy == "resync" or policy == "disconnect",
+        "invalid_operation_overflow")
+    self._overflow = policy
+    return self
+end
+
+--- Reads confirmed result, coalesce and overflow declarations.
+--- @return SyncFormat? resultFormat Declared confirmed-result format.
+--- @return string? coalesceKey Latest-value key.
+--- @return string? overflow Overflow policy.
+function Operation:getDeliveryPolicy()
+    if self._schema._closed then return nil, nil, "schema_closed" end
+    return self._returns, self._coalesceKey, self._overflow
+end
+
 --- Reads the exact semantic name while the owner remains live.
 --- @return string? name Declared operation name, absent after schema retirement.
 --- @return string? reason schema_closed after retirement begins.
@@ -238,7 +289,9 @@ end
 --- Retires declaration storage and admission after the parent fences access.
 --- @return nil
 function Operation:_retire()
-    self._name, self._names, self._types, self._stream, self._format = nil, nil, nil, nil, nil
+    self._name, self._names, self._types, self._stream, self._format =
+        nil, nil, nil, nil, nil
+    self._returns, self._coalesceKey, self._overflow = nil, nil, nil
     if self._reservation then
         assert(self._reservation:release().ok, "operation_reservation_release_failed")
         self._reservation = nil

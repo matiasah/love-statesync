@@ -6,6 +6,20 @@
 > A toolchain container fixture exists; external-service suites and the state-sync runtime
 > do not exist yet.
 
+## L3-to-L1 integration matrix
+
+Run the standalone critical-path matrix with visible test names:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File spec\run.ps1 -Spec spec\statesync\integration\L3L1Integration_spec.lua -Verbose
+```
+
+The matrix uses the real `NetworkConditioner`, `MemoryTransport`, packet tracker,
+reliable sender, liveness and RTT primitives. It verifies fixed latency and seeded jitter,
+seeded random loss, duplicate/reorder delivery, retransmission after loss, partition/resume,
+packet and reliable-window exhaustion, queue backpressure, stall boundaries and bounded
+RTT retry deadlines. This is deterministic in-process evidence, not a real UDP or NAT fixture.
+
 Network code fails in ways that are hard to reproduce: a packet lost at the wrong moment, two
 events in an unexpected order. The L1 `NetworkConditioner` uses a caller clock and private
 seeded generator to replay bounded delay, jitter, loss, duplication and reordering cases, and

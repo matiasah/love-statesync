@@ -5,6 +5,7 @@ param(
     [string]$Love,
     [ValidateSet("None", "AssertionFailure", "StartupFailure", "ArchitectureFailure", "TimeoutFailure")]
     [string]$Probe = "None",
+    [switch]$Verbose,
     [ValidateRange(1, 3600)][int]$TimeoutSeconds = 120
 )
 
@@ -44,7 +45,7 @@ elseif ($env:XDG_DATA_HOME) {
 else {
     $saveDirectory = Join-Path $HOME (".local/share/love/" + $identity)
 }
-$keys = @("LUA_PATH", "LUA_CPATH", "STATESYNC_TEST_IDENTITY", "STATESYNC_RUNNER_PROBE")
+$keys = @("LUA_PATH", "LUA_CPATH", "STATESYNC_TEST_IDENTITY", "STATESYNC_RUNNER_PROBE", "STATESYNC_TEST_VERBOSE")
 $previous = @{}
 foreach ($key in $keys) { $previous[$key] = [Environment]::GetEnvironmentVariable($key) }
 $process = $null
@@ -68,6 +69,7 @@ try {
     ) -join ";"
     $env:STATESYNC_TEST_IDENTITY = $identity
     $env:STATESYNC_RUNNER_PROBE = $Probe
+    $env:STATESYNC_TEST_VERBOSE = if ($Verbose) { "1" } else { "0" }
     if ($Probe -eq "AssertionFailure") {
         Set-Content -LiteralPath (Join-Path $application "probe_spec.lua") -Encoding ASCII -Value 'describe("intentional failure", function() it("fails", function() assert.equals(1, 2) end) end)'
         $Spec = @("probe_spec.lua")

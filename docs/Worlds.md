@@ -1,6 +1,9 @@
 # Multiple worlds and entity transfers
 
-> **Status: plan.** Examples are game/demo code, not bundled entities or maps.
+> **Status: implemented for the standalone release profile.** Examples are game/demo code, not bundled entities or maps.
+> Bounded `World`, `EntityStore`, `Entity`, `System`, and `OperationRouter` local runtime
+> owners exist, plus phased systems, behaviour contexts, control grants and atomic mutation
+> scopes. Replication, cluster authority, world transfers and optional STI/native integrations remain separate.
 
 A server can host multiple isolated **world instances**: logical simulation and access
 namespaces, not physical maps. A game may isolate an exterior and an interior, or keep

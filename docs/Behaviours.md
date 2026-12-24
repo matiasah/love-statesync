@@ -1,6 +1,7 @@
 # Entity behaviours
 
-> **Status: design, not implementation.** `Behaviour` and the APIs below are planned.
+> **Status: implemented for the standalone release profile.** `Behaviour` and the
+> APIs below provide declared, authority/presentation activation and state dispatch.
 > Gameplay names are game/demo examples, not bundled entity or behaviour classes.
 
 An entity combines identity, typed state and declared operations. A **behaviour** is a

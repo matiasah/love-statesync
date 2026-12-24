@@ -1,6 +1,7 @@
 # Manual UDP hole punching
 
-> **Status: plan.** The API, optional module, wire handling and tests below do not exist yet.
+> **Status: deterministic controller implemented; real NAT provider qualification is a
+> support-profile integration.** The optional module, probe marker and provider model selection exist.
 
 A game may attach an optional `ManualPunchController` to a server and explicitly
 coordinate a direct UDP connection through a NAT. The game supplies the

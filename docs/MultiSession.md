@@ -1,7 +1,8 @@
 # Multiple sessions per connection
 
-> **Status: plan.** Group authentication, session multiplexing, APIs and tests below do
-> not exist yet. The default remains one session per client connection.
+> **Status: implemented for the standalone release fixed-group profile.** Fixed group authentication
+> and independent local session handles exist; versioned connection multiplexing remains provider/runtime work.
+> The default remains one session per client connection.
 
 One `Client` can optionally carry a fixed group of independently authenticated local
 sessions over one UDP connection. Each session has its own server-side `Peer`, identity,

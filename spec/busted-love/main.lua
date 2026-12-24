@@ -17,6 +17,10 @@ function love.load(arguments)
     for _, path in ipairs(arguments) do
         arg[#arg + 1] = path:gsub("\\", "/")
     end
+    if os.getenv("STATESYNC_TEST_VERBOSE") == "1" then
+        arg[#arg + 1] = "--output=TAP"
+        arg[#arg + 1] = "--verbose"
+    end
     if #arguments == 0 then
         arg[1] = "spec/statesync"
         arg[2] = "spec/love"

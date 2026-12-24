@@ -1,6 +1,6 @@
 # Operations
 
-> **Status: plan.** `Player`, `Chat`, and every operation name below are demo examples.
+> **Status: implemented for the standalone release profile.** `Player`, `Chat`, and every operation name below are demo examples.
 
 An operation is a declared remote call. The declaring side lists its name, typed parameters,
 direction, audience, and delivery mode. From that declaration the library derives a message

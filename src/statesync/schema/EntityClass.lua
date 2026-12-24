@@ -37,6 +37,8 @@ local Operation = require("statesync.schema.Operation")
 --- @field private _resolved SyncEntityResolvedAttributes? Published resolved attributes after freeze.
 --- @field private _operations table<integer, SyncOperation>? Direct operation declarations.
 --- @field private _operationCount integer Number of direct operations.
+--- @field private _behaviours table<integer, table>? Direct behaviour attachments.
+--- @field private _behaviourCount integer Number of direct behaviour attachments.
 --- @field private _reserved table<string, boolean> Entity members reserved by the runtime contract.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local EntityClass = Class.define("SyncEntityClass")
@@ -52,6 +54,7 @@ function EntityClass._create(schema, name, index, base)
     return setmetatable({
         _schema = schema, _name = name, _index = index, _base = base, _count = 0,
         _componentCount = 0, _componentLimit = math.min(schema._maximumComponents, 64), _operationCount = 0,
+        _behaviourCount = 0,
     }, EntityClass)
 end
 
@@ -61,6 +64,7 @@ function EntityClass:_initialize()
     Component._initialize(self)
     self._components = {}
     for index = 1, self._componentLimit do self._components[index] = false end
+    self._behaviours = {}
 end
 
 --- Appends one direct typed attribute before schema freeze.
@@ -120,6 +124,72 @@ function EntityClass:with(...)
     end
     for index = 1, count do self._components[self._componentCount + index] = pending[index] end
     self._componentCount = self._componentCount + count
+    return self
+end
+
+--- Declares one named, immutable authority or presentation behaviour attachment.
+--- @param name string Bounded attachment name.
+--- @param behaviourClass table Behaviour subclass.
+--- @param options table? Role, config, enabledBy and observes.
+--- @return SyncEntityClass entityClass This declaration for chaining.
+function EntityClass:behaviour(name, behaviourClass, options)
+    local schema = self._schema
+    assert(not schema._closed and not schema._busy and not schema._frozen,
+        schema._frozen and "schema_frozen" or "schema_closed")
+    assert(type(name) == "string" and name:match("^[A-Za-z_][A-Za-z0-9_]*$")
+        and #name <= 64, "invalid_behaviour_name")
+    assert(type(behaviourClass) == "table" and getmetatable(behaviourClass) ~= nil,
+        "invalid_behaviour_class")
+    if options == nil then options = {} end
+    assert(type(options) == "table" and getmetatable(options) == nil,
+        "invalid_behaviour_options")
+    local role = options.role
+    assert(role == "authority" or role == "presentation", "invalid_behaviour_role")
+    local config = options.config or {}
+    assert(type(config) == "table" and getmetatable(config) == nil,
+        "invalid_behaviour_config")
+    local observes = options.observes or {}
+    assert(type(observes) == "table" and getmetatable(observes) == nil,
+        "invalid_behaviour_observes")
+    local seen = {}
+    for index = 1, #observes do
+        assert(type(observes[index]) == "string" and not seen[observes[index]],
+            "invalid_behaviour_observes")
+        seen[observes[index]] = true
+    end
+    assert(self._behaviourCount < 64, "behaviour_capacity")
+    for index = 1, self._behaviourCount do
+        assert(self._behaviours[index].name ~= name, "duplicate_behaviour")
+    end
+    self._behaviourCount = self._behaviourCount + 1
+    self._behaviours[self._behaviourCount] = {
+        name = name,
+        class = behaviourClass,
+        role = role,
+        config = config,
+        enabledBy = options.enabledBy,
+        observes = observes,
+    }
+    return self
+end
+
+--- Explicitly replaces an inherited behaviour attachment before freeze.
+--- @param name string Existing inherited attachment name.
+--- @param behaviourClass table Replacement Behaviour subclass.
+--- @param options table Complete replacement options.
+--- @return SyncEntityClass entityClass This declaration for chaining.
+function EntityClass:replaceBehaviour(name, behaviourClass, options)
+    assert(self._base ~= nil, "behaviour_replace_requires_inheritance")
+    local found = false
+    for index = 1, self._behaviourCount do
+        if self._behaviours[index].name == name then found = true; break end
+    end
+    assert(not found, "behaviour_replace_not_inherited")
+    for index = 1, self._base._behaviourCount do
+        if self._base._behaviours[index].name == name then found = true; break end
+    end
+    assert(found, "unknown_behaviour")
+    self:behaviour(name, behaviourClass, options)
     return self
 end
 
@@ -201,10 +271,14 @@ end
 function EntityClass:_prepare(prepared, remaining)
     assert(remaining >= 2, "schema_declaration_bytes_full")
     local resolved = { names = {}, types = {}, audiences = {}, sends = {}, defaults = {}, count = 0, bytes = 2,
-        operations = {}, operationCount = 0 }
+        operations = {}, operationCount = 0, behaviours = {}, behaviourCount = 0 }
     local seen, seenOperations = {}, {}
     if self._base then
         local base = assert(prepared[self._base._index], "entity_base_invariant")
+        for index = 1, base.behaviourCount do
+            resolved.behaviours[index] = base.behaviours[index]
+        end
+        resolved.behaviourCount = base.behaviourCount
         for index = 1, base.count do
             self:_appendResolved(resolved, seen, base.names[index], base.types[index],
                 base.audiences[index], base.sends[index], base.defaults[index], remaining)
@@ -227,6 +301,21 @@ function EntityClass:_prepare(prepared, remaining)
     end
     for index = 1, self._operationCount do
         self:_appendOperation(resolved, seenOperations, self._operations[index])
+    end
+    for index = 1, self._behaviourCount do
+        local attachment = self._behaviours[index]
+        local replaced = false
+        for existing = 1, resolved.behaviourCount do
+            if resolved.behaviours[existing].name == attachment.name then
+                resolved.behaviours[existing] = attachment
+                replaced = true
+                break
+            end
+        end
+        if not replaced then
+            resolved.behaviourCount = resolved.behaviourCount + 1
+            resolved.behaviours[resolved.behaviourCount] = attachment
+        end
     end
     for name in next, seenOperations do
         assert(not seen[name], "entity_attribute_operation_collision")

@@ -1,7 +1,8 @@
 # Server-wide, world and root-contributed systems
 
-> **Status: design, not implementation.** Systems are class instances. No scheduler or API
-> below exists yet. The default server provisioning contract is in [Worlds](Worlds.md).
+> **Status: implemented for the standalone release profile.** Systems are class instances
+> with phased server/world schedulers and generation-fenced registration removal.
+> The default server provisioning contract is in [Worlds](Worlds.md).
 
 Systems have explicit scheduling scopes. A server-wide system runs once per local server
 fixed tick, not once per world. A world system runs once for its world. An extensible

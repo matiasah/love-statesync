@@ -5,9 +5,9 @@
 > numeric bootstrap offers and profile-width/vector/fragment selection,
 > packet-outcome and message-association, round-trip estimator,
 > adaptive send-budget, explicit liveness tracking, reliable send/block retention,
-> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers, a preselected four-mode established-message path and opt-in fragment send and receive admission implemented; complete connection runtime planned.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
-> datagrams. Bootstrap bodies, negotiation, complete packet framing and end-to-end connected
-> delivery do not exist yet. Profiled layouts and endpoint examples below remain design
+> ordered and reliable-unordered receive-retention, fragment reassembly, sequenced filtering, acknowledgement-window helpers, a preselected four-mode established-message path and opt-in fragment send and receive admission implemented; bounded handshake, connection and established-endpoint state owners exist, while bootstrap wire bodies and provider-backed key establishment remain outside L2 primitives.** Bounded in-memory and nonblocking IPv4 UDP transports move opaque
+> datagrams. Complete authenticated bootstrap wire negotiation and end-to-end session/runtime
+> composition remain planned. Profiled layouts and endpoint examples below remain design
 > targets.
 
 The packet layer is two layers working together:
