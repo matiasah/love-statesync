@@ -1617,7 +1617,7 @@ connection.
 | Method | Implemented contract |
 | --- | --- |
 | `enqueue(typeId, body, now, deadline)` | Validate a canonical encoded reliable/ordered body, construct its complete frame, and admit it to the correct bounded send window. Returns the contiguous message ID or `nil, reason`. |
-| `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. Failed admission leaves the block with its caller. |
+| `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. The body plus its encoded message header must fit the 262,144-byte complete-frame limit. Failed admission leaves the block with its caller. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |

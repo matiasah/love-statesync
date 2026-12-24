@@ -287,6 +287,11 @@ function EstablishedConnection:_enqueueFragmented(entry, block, now)
         or block._count > envelope._maximumFragments or block._count > fragmentHeader._countMaximum
         or block._count - 1 > fragmentHeader._indexMaximum then return nil, "invalid_established_fragment" end
     local bits, _, hasStream = header:_delivery(entry.mode)
+    local frameHeaderBytes = math.ceil(header._typeBits / 8)
+        + math.ceil((bits + (hasStream and header._streamBits or 0)) / 8)
+    if #block._payload + frameHeaderBytes > Limits.bootstrap():get("codecBufferBytes") then
+        return nil, "established_fragment_frame_too_large"
+    end
     local overhead = 1 + #sender._token + math.ceil(sender._header._bitCount / 8) + sender._tagBytes
         + math.ceil(header._typeBits / 8) * 2
         + math.ceil((fragmentHeader._blockBits + fragmentHeader._indexBits + fragmentHeader._countBits) / 8)

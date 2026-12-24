@@ -101,12 +101,17 @@ describe("EstablishedConnection", function()
     --- @param peer SyncAddress Remote endpoint.
     --- @param token string? Selected routing token; defaults to "test".
     --- @param fragmentEnabled boolean? Whether to enable fragment profiles; defaults to false.
+    --- @param large boolean? Whether to use maximum-sized fragment bodies; defaults to false.
     --- @return table side Test-owned complete receive/send composition.
-    local function side(transport, peer, token, fragmentEnabled)
+    local function side(transport, peer, token, fragmentEnabled, large)
         token = token or "test"
         local value = {}
-        value.reader = Reader:new({ budget = budget, maximumBytes = 128 })
-        value.writer = Writer:new({ budget = budget, capacity = 128 })
+        local datagramBytes = large and 400 or 128
+        local fragmentBytes = large and 256 or 32
+        local fragmentLimit = large and 1024 or 8
+        local bodyLimit = large and 262144 or 64
+        value.reader = Reader:new({ budget = budget, maximumBytes = large and 262144 or 128 })
+        value.writer = Writer:new({ budget = budget, capacity = datagramBytes })
         value.packetHeader = PacketHeader:new({ budget = budget, kindBits = 2, flagBits = 2,
             packetBits = 8, ackBits = 8, ackValidBit = 0 })
         value.messageHeader = MessageHeader:new({
@@ -119,7 +124,7 @@ describe("EstablishedConnection", function()
         value.references = PacketReferences:new({ budget = budget, capacity = 8,
             referencesPerPacket = 1, maximumSequence = 255 })
         value.congestion = Congestion:new({ budget = budget, minimumRate = 100, maximumRate = 10000,
-            initialRate = 1000, recoveryStep = 100, burst = 128, feedbackInterval = 1, now = 0 })
+            initialRate = 1000, recoveryStep = 100, burst = datagramBytes, feedbackInterval = 1, now = 0 })
         value.estimator = RttEstimator:new({ budget = budget, minimumTimeout = 1, maximumTimeout = 4,
             initialTimeout = 1 })
         value.orderedSend = ReliableSender:new({ budget = budget, capacity = 4, maximumBytes = 128,
@@ -136,13 +141,15 @@ describe("EstablishedConnection", function()
         local fragments
         if fragmentEnabled then
             value.fragmentHeader = FragmentHeader:new({ budget = budget, blockBits = 8, blockMaximum = 255,
-                indexBits = 4, indexMaximum = 15, countBits = 4, countMaximum = 15 })
+                indexBits = large and 10 or 4, indexMaximum = large and 1023 or 15,
+                countBits = large and 11 or 4, countMaximum = large and 1024 or 15 })
             value.fragmentEnvelope = FragmentEnvelope:new({ budget = budget, fragments = value.fragmentHeader,
-                messages = value.messageHeader, maximumBytes = 64, maximumFragments = 8, maximumFragmentBytes = 32 })
-            value.fragmentRegistry = FragmentRegistry:new({ budget = budget, capacity = 4, maximumBytes = 64,
-                maximumFragmentBytes = 32, maximumFragments = 8, maximumBlockId = 255 })
+                messages = value.messageHeader, maximumBytes = bodyLimit, maximumFragments = fragmentLimit,
+                maximumFragmentBytes = fragmentBytes })
+            value.fragmentRegistry = FragmentRegistry:new({ budget = budget, capacity = 4, maximumBytes = bodyLimit,
+                maximumFragmentBytes = fragmentBytes, maximumFragments = fragmentLimit, maximumBlockId = 255 })
             value.fragmentOutput = RingBuffer:new({ budget = budget, capacity = 2, maximumBytes = 0 })
-            value.fragmentReader = Reader:new({ budget = budget, maximumBytes = 64 })
+            value.fragmentReader = Reader:new({ budget = budget, maximumBytes = bodyLimit })
             value.fragmentWriter = Writer:new({ budget = budget, capacity = 16 })
             fragments = { envelope = value.fragmentEnvelope, typeId = 0, registry = value.fragmentRegistry,
                 output = value.fragmentOutput, reader = value.fragmentReader, writer = value.fragmentWriter, timeout = 10 }
@@ -161,10 +168,10 @@ describe("EstablishedConnection", function()
         value.sender = ConnectionSender:new({ budget = budget, signer = value.signer, transport = transport,
             peer = peer, token = token, writer = value.writer, header = value.packetHeader,
             acknowledgements = value.acks, tracker = value.tracker, references = value.references,
-            congestion = value.congestion, dataKind = 1, maximumDatagramBytes = 128 })
+            congestion = value.congestion, dataKind = 1, maximumDatagramBytes = datagramBytes })
         value.receiver = ConnectionReceiver:new({ budget = budget, verifier = value.verifier, peer = peer,
             token = token, reader = value.reader, header = value.packetHeader, packets = value.packets,
-            tracker = value.tracker, dataKind = 1, maximumDatagramBytes = 128 })
+            tracker = value.tracker, dataKind = 1, maximumDatagramBytes = datagramBytes })
         value.connection = EstablishedConnection:new({
             budget = budget, sender = value.sender, receiver = value.receiver, reader = value.reader,
             writer = value.writer, header = value.messageHeader, estimator = value.estimator,
@@ -183,7 +190,7 @@ describe("EstablishedConnection", function()
     --- Creates shared immutable codecs and two independently owned connection directions.
     --- @return nil
     before_each(function()
-        budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 65536 }) })
+        budget = Budget:new({ limits = Limits:new({ items = 16384, bytes = 2097152 }) })
         originalRelease = Reservation.release
         originalAbort = PacketAdmission.abort
         udpOwners, fragmentSide, receiveSide, fragmentSchema, fragmentBinding = {}, nil, nil, nil, nil
@@ -462,6 +469,25 @@ describe("EstablishedConnection", function()
         assert.same({ 0, 0, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
         assert.is_true(block:fail())
         assert.is_true(block:dispose())
+    end)
+
+    --- Sender admission includes the eventual complete message header in the frame limit.
+    --- @return nil
+    it("rejects fragment bodies whose reconstructed frame exceeds the codec limit", function()
+        fragmentSide = side(leftTransport, rightTransport:getLocalAddress(), nil, true, true)
+        local tooLarge = ReliableBlock:new({ budget = budget, payload = string.rep("x", 262142),
+            fragmentBytes = 256, maximumFragments = 1024, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.same({ nil, "established_fragment_frame_too_large" },
+            { fragmentSide.connection:enqueueFragmented(16, tooLarge, 0) })
+        assert.is_true(tooLarge:fail())
+        assert.is_true(tooLarge:dispose())
+
+        local boundary = ReliableBlock:new({ budget = budget, payload = string.rep("x", 262141),
+            fragmentBytes = 256, maximumFragments = 1024, maximumRetries = 3, now = 0, deadline = 10 })
+        assert.same({ nil, "trailing_input" }, { fragmentSide.connection:enqueueFragmented(16, boundary, 0) })
+        assert.is_true(boundary:fail())
+        assert.is_true(boundary:dispose())
+        assert.same({ 0, 0, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
     end)
 
     --- ACKs are generated automatically and retire the correct retained message.
