@@ -161,8 +161,15 @@ describe("PacketReceiver", function()
         assert.is_nil(fragmentOutput:pop())
         assert.is_true(reader:reset(fragmentBody(0, "\97\98")))
         assert.same({ true, "new" }, { receiver:receive(reader, 1, 2) })
-        local block = assert(fragmentOutput:pop())
-        assert.is_true(reliable:fulfillFragment(0, 0, block))
+        local block = assert(fragmentOutput:peek())
+        local fulfill = ReliableReceiver.fulfillFragment
+        ReliableReceiver.fulfillFragment = function() return false, "injected_dispatch_failure" end
+        local dispatched, status = receiver:dispatchFragment()
+        ReliableReceiver.fulfillFragment = fulfill
+        assert.same({ false, "injected_dispatch_failure" }, { dispatched, status })
+        assert.equals(block, fragmentOutput:peek())
+        assert.same({ true, "dispatched" }, { receiver:dispatchFragment() })
+        assert.same({ true, "empty" }, { receiver:dispatchFragment() })
         assert.is_true(reader:reset(fragmentBody(0, "\99\98")))
         assert.same({ false, "conflicting_fragment" }, { receiver:receive(reader, 2, 3) })
         assert.same({ true, 1 }, { acks:getAck() })

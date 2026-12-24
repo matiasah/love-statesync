@@ -486,6 +486,53 @@ function PacketReceiver:abort()
     return true
 end
 
+--- Attaches one queued completed fragment to its identity-checked receive owner.
+--- The queue entry remains retained if the owner refuses the attachment.
+--- @return boolean dispatched Whether the queue was empty or one completion was attached.
+--- @return string status empty, dispatched, or a stable refusal.
+function PacketReceiver:dispatchFragment()
+    if self._closed or self._failed then return false, "packet_receiver_closed" end
+    if self._busy or self._pending then return false, "packet_receiver_in_use" end
+    self._busy = true
+    local called, dispatched, status = pcall(PacketReceiver._dispatchFragment, self)
+    self._busy = false
+    if not called then self._failed = true; return false, "packet_fragment_dispatch_failed" end
+    return dispatched, status
+end
+
+--- Resolves and attaches one completion while the receiver is exclusively busy.
+--- @return boolean dispatched Whether the queue was empty or one completion was attached.
+--- @return string status empty, dispatched, or a stable refusal.
+function PacketReceiver:_dispatchFragment()
+    local profile = self._fragments
+    if not profile then return false, "packet_fragmentation_disabled" end
+    local fragment, _, reason = profile.output:peek()
+    if fragment == nil then
+        if reason then return false, reason end
+        return true, "empty"
+    end
+    local block, parentType, mode, stream, id
+    block, parentType, mode, stream, id, reason = profile.registry:getIdentity(fragment)
+    if block == nil then
+        if reason == "invalid_fragment_receiver" or reason == "fragment_receiver_not_found" then self._failed = true end
+        return false, reason
+    end
+    local entry = self._bindings[parentType]
+    if not entry or entry.mode ~= mode or entry.stream ~= stream then
+        self._failed = true
+        return false, "packet_fragment_identity_invariant"
+    end
+    local accepted
+    accepted, reason = entry.receiver:fulfillFragment(id, block, fragment)
+    if not accepted then return false, reason end
+    local popped = profile.output:pop()
+    if popped ~= fragment then
+        self._failed = true
+        return false, "packet_fragment_queue_invariant"
+    end
+    return true, "dispatched"
+end
+
 --- Fences the receiver after pending rollback is resolved.
 --- @return nil
 function PacketReceiver:dispose()

@@ -91,6 +91,29 @@ describe("FragmentRegistry", function()
         assert.is_true(lease:release().ok)
     end)
 
+    --- Rotating cleanup retries the same slot without discarding the retained identity.
+    --- @return nil
+    it("retries bounded cleanup of transferred fragment receivers", function()
+        local first = assert(registry:open(description(0, 0)))
+        assert.is_true(first:beginPacket())
+        assert.is_true(first:stage(0, "ab"))
+        assert.is_true(first:stage(1, "cd"))
+        assert.is_true(first:prepareCompletion())
+        assert.is_true(first:commitPacket())
+        local _, lease = first:take()
+        local target = first._reservation
+        Reservation.release = function(value)
+            if value == target then error("injected_release_failure") end
+            return release(value)
+        end
+        local progressed, reason = registry:completeTaken(1)
+        Reservation.release = release
+        assert.same({ false, "fragment_receiver_disposal_failed" }, { progressed, reason })
+        assert.same({ true, 1 }, { registry:completeTaken(1) })
+        assert.same({ nil, "fragment_parent_completed" }, { registry:open(description(0, 0)) })
+        assert.is_true(lease:release().ok)
+    end)
+
     --- Packet transactions and completion delivery retain one parent identity throughout.
     --- @return nil
     it("coordinates tracked fragments with packet admission and completion delivery", function()

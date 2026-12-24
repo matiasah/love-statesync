@@ -52,6 +52,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _ownerCount integer Number of distinct reliable ID owners.
 --- @field private _sequenced table<integer, integer>? Next sequenced-message ID per stream.
 --- @field private _cursor integer Next owner to scan for due transmissions.
+--- @field private _dispatchTurn boolean Whether the next update prioritizes one fragment completion.
 --- @field private _reference SyncConnectionSendReference[]? Reused single-reference transaction.
 --- @field private _emptyReferences table? Reused empty reference list.
 --- @field private _fragmentEnvelope SyncFragmentEnvelope? Borrowed selected fragment codec.
@@ -188,7 +189,8 @@ function EstablishedConnection:new(options)
     local owner = setmetatable({
         _sender = sender, _receiver = receiver, _reader = options.reader, _writer = options.writer,
         _header = header, _estimator = options.estimator, _bindings = {}, _owners = {}, _ownerIds = {},
-        _ownerCount = 0, _cursor = 1, _sequenced = {}, _reference = { { owner = 0, message = 0 } },
+        _ownerCount = 0, _cursor = 1, _dispatchTurn = true, _sequenced = {},
+        _reference = { { owner = 0, message = 0 } },
         _emptyReferences = {},
         _fragmentEnvelope = options.fragmentEnvelope, _fragmentType = options.fragmentType, _nextBlock = 0,
         _time = 0, _ackDue = false, _failOwner = 1, _failed = false, _closed = false, _busy = false,
@@ -739,8 +741,31 @@ function EstablishedConnection:_update(now, maximumWork)
     local congestion = self._sender._congestion
     local credited, reason = congestion:update(now)
     if not credited then return false, reason end
-    local processed, work = self:_outcomes(now, maximumWork)
-    if not processed then return false, work end
+    local work = 0
+    local packets = self._receiver._packets
+    if packets._fragments then
+        local registry = packets._fragments.registry
+        local healthy, failure = registry:completeTaken(1)
+        if not healthy then return false, failure end
+        healthy, failure = registry:checkTimeouts(now, 1)
+        if not healthy then
+            if registry._failed then self._failed = true end
+            return false, failure
+        end
+        if self._dispatchTurn then
+            local dispatched, status = packets:dispatchFragment()
+            if not dispatched then
+                if packets._failed then self._failed = true end
+                return false, status
+            end
+            if status == "dispatched" then work = work + 1 end
+        end
+        self._dispatchTurn = not self._dispatchTurn
+    end
+    if work == maximumWork then return true, work end
+    local processed, outcomeWork = self:_outcomes(now, maximumWork - work)
+    if not processed then return false, outcomeWork end
+    work = work + outcomeWork
     if work == maximumWork then return true, work end
     local _, _, timeout = self._estimator:get()
     if timeout == nil then self._failed = true; return false, "rtt_estimator_closed" end

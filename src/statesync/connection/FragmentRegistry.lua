@@ -53,6 +53,7 @@ local FragmentReceiver = require("statesync.connection.FragmentReceiver")
 --- @field private _floor integer Lowest block ID not explicitly retired.
 --- @field private _count integer Number of live and completed retained identities.
 --- @field private _cursor integer Next identity slot considered for timeout.
+--- @field private _completionCursor integer Next identity slot considered for completed cleanup.
 --- @field private _time number Last accepted nondecreasing active-time observation.
 --- @field private _failed boolean Whether terminal cleanup has fenced admission.
 --- @field private _closed boolean Whether final retirement has begun.
@@ -97,7 +98,7 @@ function FragmentRegistry:new(options)
     local owner = setmetatable({
         _budget = budget, _records = {}, _capacity = options.capacity, _maximumBytes = options.maximumBytes,
         _maximumFragmentBytes = options.maximumFragmentBytes, _maximumFragments = options.maximumFragments,
-        _maximumBlockId = options.maximumBlockId, _floor = 0, _count = 0, _cursor = 1, _time = 0,
+        _maximumBlockId = options.maximumBlockId, _floor = 0, _count = 0, _cursor = 1, _completionCursor = 1, _time = 0,
         _failed = false, _closed = false, _busy = false,
     }, FragmentRegistry)
     local admitted = Budget.reserve(budget, { items = 1 + 10 * options.capacity })
@@ -352,6 +353,32 @@ function FragmentRegistry:complete(block)
         end
     end
     return false, "fragment_block_not_found"
+end
+
+--- Retires transferred receivers in a bounded rotating scan, retaining identity tombstones.
+--- Failed receiver cleanup leaves its slot selected for retry.
+--- @param maximumWork any Maximum identity slots visited, 1 through registry capacity.
+--- @return boolean progressed Whether the selected cleanup scan succeeded.
+--- @return integer|string visited Number of slots checked or stable cleanup refusal.
+function FragmentRegistry:completeTaken(maximumWork)
+    if self._closed or self._failed then return false, "fragment_registry_closed" end
+    if self._busy then return false, "fragment_registry_in_use" end
+    if not FragmentReceiver._integer(maximumWork, 1, self._capacity) then return false, "invalid_fragment_registry_work" end
+    self._busy = true
+    for _ = 1, maximumWork do
+        local record = self._records[self._completionCursor]
+        if record.receiver and record.receiver._taken then
+            local called, disposed, reason = pcall(FragmentReceiver.dispose, record.receiver)
+            if not called or not disposed then
+                self._busy = false
+                return false, reason or "fragment_receiver_cleanup_failed"
+            end
+            record.receiver, record.done = nil, true
+        end
+        self._completionCursor = self._completionCursor % self._capacity + 1
+    end
+    self._busy = false
+    return true, maximumWork
 end
 
 --- Retires completed tombstones below an externally established replay-safe block floor.

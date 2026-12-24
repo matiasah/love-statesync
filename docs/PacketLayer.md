@@ -1492,20 +1492,20 @@ mixing it with other frames is rejected.
 
 `receive(reader, sequence, now)` defaults `now` to the last observed active time.
 The caller must supply nondecreasing compensated active time, authenticate the packet
-first, and schedule registry timeout checks. The receiver checks the envelope, bound
+first, and schedule registry timeout checks when used without the established coordinator. The receiver checks the envelope, bound
 type and stream, stages the parent claim and fragment together, validates the assembled
 body against its codec, and reserves completion queue space before the final ACK. The
 queued receiver contains a complete encoded message frame, matching unfragmented
-delivery; the frame including its header is limited to 262,144 bytes. Consumers must
-drain the completion queue, resolve its identity with the registry, call the matching
-owner's `fulfillFragment`, and after delivery call `complete(block)`. They must also
-establish a replay-safe floor before retiring tombstones, schedule timeouts and drive
-terminal receive cleanup. Until these steps are automated, this is not a complete
-fragment lifecycle. An empty newly opened block is rolled back on rejection; cleanup
+delivery; the frame including its header is limited to 262,144 bytes. For standalone
+use, `dispatchFragment()` resolves and attaches one queue entry to its matching owner,
+retaining it if attachment fails. After delivery, use `complete(block)` or bounded
+`completeTaken()` scans. The established coordinator runs those scans and dispatches
+automatically. The caller must still establish a replay-safe floor before retiring
+tombstones and drive terminal receive cleanup. An empty newly opened block is rolled back on rejection; cleanup
 failure requires `abort()` retry. Do not retain the validation reader's old input.
 
 This receiver does not authenticate, route, parse packet headers, apply peer ACKs,
-allocate streams, retransmit, automatically dispatch completions, or create an endpoint. Its
+allocate streams, retransmit, or create an endpoint. Its
 static mapping allows only one stream per type, so entity-pooled types require a
 future dynamic stream resolver rather than this receiver.
 Unknown/control types are rejected unless explicitly bound or reserved by the fragment profile.
@@ -1621,7 +1621,7 @@ connection.
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
-| `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. `maximumWork` is 1–32 outcome transitions, losses or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
+| `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. With a receive fragment profile, scan one registry slot each for timeouts and transferred completions, and prioritize at most one completion on alternate updates. `maximumWork` is 1–32 outcome transitions, losses, dispatches or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
 | `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and clean receive owners. |
 | `dispose()` | Release coordination resources only after retained packet/reference/send obligations and pending ACK work are drained; borrowed owners stay open. Cleanup is retryable. |
@@ -1640,8 +1640,7 @@ coordinator frames one selected fragment per packet and retries it on loss.
 This is not a complete connection endpoint: the caller still selects and authenticates
 the profile and providers, drives the update clock and timeout
 policy, and consumes receive owners. It has static type-to-stream mappings, sends one
-message or fragment per data packet, does not automatically fragment messages, dispatch
-completed fragments or provide dynamic
+message or fragment per data packet, does not automatically fragment messages or provide dynamic
 entity streams, and does not implement bootstrap, handshake, negotiation, liveness
 progress, encryption, or disconnect.
 
@@ -1748,8 +1747,10 @@ retained and no transaction or completed output remains. After the completion qu
 consumer pops a receiver, `getIdentity(receiver)` resolves its block, parent type, mode,
 stream and message ID without allocating an identity object. After that
 consumer calls `take()`, `complete(block)` retires that receiver and retains its identity
-as a tombstone. `inspect(description)` checks a matching or conflicting retained identity
-without creating a block or advancing time. `retireBefore(floor)` advances a monotonic block-ID floor and removes
+as a tombstone. `completeTaken(maximumWork)` incrementally retires transferred receivers
+in a rotating scan and retries failed cleanup without dropping their identities.
+`inspect(description)` checks a matching or conflicting retained identity without
+creating a block or advancing time. `retireBefore(floor)` advances a monotonic block-ID floor and removes
 completed tombstones below it, refusing the entire operation if any such block is live.
 The connection must independently establish that this floor is replay-safe; the registry
 cannot infer that from packet ACKs. Blocks below it are rejected as stale, not recreated.

@@ -282,19 +282,39 @@ describe("EstablishedConnection", function()
         assert.is_true(fragmentSide.connection:update(0, 32))
         local datagram, address = rightTransport:receive()
         assert.same({ true, "new", 0 }, { receiveSide.connection:receive(datagram, address, 0.5) })
-        local completed = assert(receiveSide.fragmentOutput:pop())
-        assert.is_true(receiveSide.orderedReceive:fulfillFragment(0, 0, completed))
+        assert.same({ true, 1 }, { receiveSide.connection:update(0.5, 1) })
         local id, payload, lease = receiveSide.orderedReceive:pop()
         assert.equals(0, id)
         assert.equals("\16\1\0\42", payload)
         assert.is_true(lease:release().ok)
-        assert.is_true(receiveSide.fragmentRegistry:complete(0))
-        assert.is_true(receiveSide.connection:update(0.5, 32))
+        assert.same({ true, 1 }, { receiveSide.connection:update(0.5, 1) })
         local ack, peer = leftTransport:receive()
         assert.is_true(fragmentSide.connection:receive(ack, peer, 0.5))
         assert.is_true(fragmentSide.connection:update(0.5, 32))
         assert.same({ 1, 1, 0, 0 }, { fragmentSide.orderedSend:getStatus() })
+        for _ = 1, 3 do assert.is_true(receiveSide.connection:update(0.5, 32)) end
+        assert.same({ nil, "fragment_parent_completed" }, { receiveSide.fragmentRegistry:open({
+            block = 0, parentType = 16, mode = "ordered", stream = 1, id = 0,
+            totalBytes = 1, fragmentBytes = 1, fragmentCount = 1, now = 0.5, deadline = 10.5,
+        }) })
         assert.is_true(receiveSide.connection:update(2, 32))
+    end)
+
+    --- Incremental timeout scans fence the connection without discarding acknowledged fragments.
+    --- @return nil
+    it("fails an established connection when an incomplete fragment block expires", function()
+        receiveSide = side(rightTransport, leftTransport:getLocalAddress(), nil, true)
+        local block = assert(receiveSide.fragmentRegistry:open({
+            block = 0, parentType = 16, mode = "ordered", stream = 1, id = 0,
+            totalBytes = 2, fragmentBytes = 1, fragmentCount = 2, now = 0, deadline = 10,
+        }))
+        assert.is_true(block:beginPacket())
+        assert.is_true(block:stage(0, "\42"))
+        assert.is_true(block:commitPacket())
+        assert.is_true(receiveSide.connection:update(0, 32))
+        for _ = 1, 3 do assert.is_true(receiveSide.connection:update(10, 32)) end
+        assert.same({ false, "delivery_timeout" }, { receiveSide.connection:update(10, 32) })
+        assert.equals(1, block._bytes)
     end)
 
     --- Resolved packet references retire fragmented parents only after all ACKs.
