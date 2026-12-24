@@ -47,9 +47,55 @@ describe("Schema component declarations", function()
         assert.same({ nil, "schema_not_frozen" }, { component:getFormat() })
         assert.is_true(schema:freeze())
         assert.equals("f1", component:getFormat():getField(1))
+        assert.equals(component:getFormat(), component:getClientFormat())
         assert.equals(component, schema:component("État"))
         assert.has_error(function() component:attribute("late", T.bool) end, "schema_frozen")
         assert.has_error(function() schema:component("Late") end, "schema_frozen")
+    end)
+
+    --- Client projections exclude server-only fields while preserving visible policies and defaults.
+    --- @return nil
+    it("publishes client-visible component attributes and formats", function()
+        local component = schema:component("Part")
+            :attribute("secret", T.uint16, { audience = "server" })
+            :attribute("shared", T.uint8, { audience = "owner", default = 5 })
+        local empty = schema:component("Hidden"):attribute("secret", T.bool, { audience = "server" })
+        assert.same({ nil, "schema_not_frozen" }, { component:getClientAttributeCount() })
+        assert.same({ nil, "schema_not_frozen" }, { component:getClientAttribute(1) })
+        assert.same({ nil, "schema_not_frozen" }, { component:getClientFormat() })
+        assert.is_true(schema:freeze())
+        assert.equals(2, component:getFormat():getFieldCount())
+        assert.equals(1, component:getClientAttributeCount())
+        assert.same({ "shared", T.uint8, "owner", "onChange", "\5" }, { component:getClientAttribute(1) })
+        assert.same({ "f1", T.uint8 }, { component:getClientFormat():getField(1) })
+        assert.same({ nil, "invalid_client_component_attribute_index" }, { component:getClientAttribute(2) })
+        assert.equals(0, empty:getClientAttributeCount())
+        assert.equals(0, empty:getClientFormat():getFieldCount())
+        schema:dispose()
+        assert.same({ nil, "schema_closed" }, { component:getClientFormat() })
+        assert.same({ nil, "schema_closed" }, { component:getClientAttribute(1) })
+    end)
+
+    --- A distinct projected format is charged before any part of freeze is published.
+    --- @return nil
+    it("charges component projection bytes atomically", function()
+        schema:dispose()
+        local bytes = #T.bool:getSignature() + 8
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumComponents = 1,
+            maximumFields = 1, maximumBytes = bytes })
+        local component = schema:component("A"):attribute("s", T.bool, { audience = "server" })
+        local _, before = schema:getStatus()
+        assert.has_error(function() schema:freeze() end, "schema_declaration_bytes_full")
+        local _, after, frozen = schema:getStatus()
+        assert.equals(before, after)
+        assert.is_false(frozen)
+        assert.same({ nil, "schema_not_frozen" }, { component:getClientFormat() })
+        schema:dispose()
+        schema = Schema:new({ budget = budget, maximumMessages = 1, maximumComponents = 1,
+            maximumFields = 1, maximumBytes = bytes + 1 })
+        component = schema:component("A"):attribute("s", T.bool, { audience = "server" })
+        assert.is_true(schema:freeze())
+        assert.equals(0, component:getClientFormat():getFieldCount())
     end)
 
     --- Invalid policies and bounded capacity must not modify existing declarations.

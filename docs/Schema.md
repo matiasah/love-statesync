@@ -123,7 +123,7 @@ not yet a complete custom-type manifest or a remote binding.
 
 `schema:component(name)` interns a component by exact semantic name. Existing names
 remain retrievable after freeze. `maximumComponents` ranges from 0 to 256; each component
-separately reserves `2 + 5 * maximumFields` items and charges its names, type
+separately reserves `4 + 5 * maximumFields` items and charges its names, type
 signatures and explicitly encoded defaults to the schema's configured declaration bytes.
 
 | Method | Implemented contract |
@@ -132,11 +132,17 @@ signatures and explicitly encoded defaults to the schema's configured declaratio
 | `getComponent(name)` / `getComponentAt(index)` / `getComponentCount()` | Inspect interned definitions by name or declaration order. Positions are not wire IDs. |
 | `component:getName()` / `getAttributeCount()` / `getAttribute(index)` | Read semantic name, qualified type, captured policies and optional encoded default as five returns. An omitted default returns nil. |
 | `component:getFormat()` | Borrow its positional `Format` after the entire schema freezes. It includes all local attributes, including server-only ones; it is not a client manifest. |
+| `component:getClientAttributeCount()` / `getClientAttribute(index)` / `getClientFormat()` | After freeze, inspect the ordered projection excluding `server`-audience attributes and borrow its positional format. |
 
 The default is measured and encoded by its qualified wire type during declaration;
 mutable inputs are not retained. The temporary writer needs separate budget admission.
 If its retirement fails, the schema is fenced and thrown as the error value for explicit
 `dispose()` retry. No implicit default value is materialized by this declaration API.
+The client projection is the union of attributes potentially visible to clients, not
+authorization to send every projected field to every client. It preserves declaration order
+and reuses the local format when all fields are visible; otherwise the additional format
+is charged against the schema's declaration-byte limit before atomic freeze. A fully
+server-only component projects an empty format.
 These are local declarations only. Other attribute policies, generated replication messages and manifest/binder
 integration remain unimplemented; unsupported options fail rather than being ignored.
 The schema owns and retires its components, and a failed reservation release is retryable.

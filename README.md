@@ -151,7 +151,7 @@ acknowledgement-window, reliable sender/block retention with shared parent IDs, 
 bounded four-mode established delivery, opt-in fragment scheduling, authenticated acknowledged-block progress and receive admission with bounded completion dispatch, timeout checks, optional terminal receive cleanup and a 256-KiB complete-frame limit, and explicit keep-alive sends with host-authenticator send/receive paths,
 bounded routing of pre-established connections with explicit receive-drain observations,
 bounded fragment identity tracking and completion lookup, incremental deadline checks and reassembly with pre-ACK validation and optional bounded frame prefixing, packet-level fragment and completion-queue admission coordination, opt-in ordered and reliable-unordered fragment parent claims with identity-checked completion and reserved delivery capacity, and sequenced-filter primitives,
-local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible entity projections, freeze,
+local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible component and entity projections, freeze,
 per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction
 and standalone message-catalog transfer, provider-backed hash verification and remote message binding,
 and canonical named-stream mapping including standalone catalog transfer,

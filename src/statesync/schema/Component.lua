@@ -8,6 +8,12 @@ local Format = require("statesync.codec.Format")
 local Identifier = require("statesync.schema.Identifier")
 local Operation = require("statesync.schema.Operation")
 
+--- @class SyncComponentFormats
+--- @field format SyncFormat Complete local positional format.
+--- @field clientFormat SyncFormat Positional format excluding server-only attributes.
+--- @field clientCount integer Number of attributes visible to at least one client audience.
+--- @field bytes integer Additional declaration bytes charged for a distinct client format.
+
 --- @class SyncComponent
 --- @field private _schema SyncSchema Owning declaration registry.
 --- @field private _reservation SyncReservation? Owned declaration-slot admission.
@@ -19,6 +25,8 @@ local Operation = require("statesync.schema.Operation")
 --- @field private _defaults table<integer, string|false>? Encoded explicit defaults, or false when omitted.
 --- @field private _count integer Number of declared attributes.
 --- @field private _format SyncFormat? Borrowed immutable positional format after freeze.
+--- @field private _clientFormat SyncFormat? Borrowed client-visible positional format after freeze.
+--- @field private _clientCount integer? Number of client-visible attributes after freeze.
 --- @field private _operations table<integer, SyncOperation>? Direct operation declarations.
 --- @field private _operationCount integer Number of direct operations.
 --- @diagnostic disable-next-line: assign-type-mismatch
@@ -195,6 +203,68 @@ function Component:_prepareFormat()
     return Format:new(fields)
 end
 
+--- Builds tentative local and client-visible formats without publishing either.
+--- @param remaining integer Remaining schema declaration-byte allowance.
+--- @return SyncComponentFormats formats Complete tentative component format projection.
+function Component:_prepareFormats(remaining)
+    local format, clientFields = self:_prepareFormat(), {}
+    for index = 1, self._count do
+        if self._audiences[index] ~= "server" then
+            local clientIndex = #clientFields + 1
+            clientFields[clientIndex] = { "f" .. clientIndex, self._types[index] }
+        end
+    end
+    local count = #clientFields
+    if count == self._count then return { format = format, clientFormat = format, clientCount = count, bytes = 0 } end
+    local bytes = 2
+    for index = 1, count do
+        bytes = bytes + #clientFields[index][2]:getSignature() + 2 + #("f" .. index)
+    end
+    assert(bytes <= remaining, "schema_declaration_bytes_full")
+    return { format = format, clientFormat = Format:new(clientFields), clientCount = count, bytes = bytes }
+end
+
+--- Reads the frozen number of attributes potentially visible to clients.
+--- @return integer? count Client-visible attribute count, absent on failure.
+--- @return string? reason schema_not_frozen or schema_closed.
+function Component:getClientAttributeCount()
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    return self._clientCount
+end
+
+--- Reads one visible attribute in declaration order without exposing storage.
+--- @param index any One-based visible attribute position.
+--- @return string? name Semantic name, absent on failure.
+--- @return SyncWireType|string wireType Qualified type or stable failure reason.
+--- @return string? audience Declared client visibility audience.
+--- @return string? send Declared send policy.
+--- @return string? defaultBytes Canonical explicit default, or nil when omitted.
+function Component:getClientAttribute(index)
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    if type(index) ~= "number" or index < 1 or index > self._clientCount or index % 1 ~= 0 then
+        return nil, "invalid_client_component_attribute_index"
+    end
+    local visible = 0
+    for position = 1, self._count do
+        if self._audiences[position] ~= "server" then
+            visible = visible + 1
+            if visible == index then return self:getAttribute(position) end
+        end
+    end
+    error("client_component_projection_invariant")
+end
+
+--- Borrows the client-visible positional format after whole-schema freeze.
+--- @return SyncFormat? format Borrowed format, valid while the schema remains live.
+--- @return string? reason schema_not_frozen or schema_closed.
+function Component:getClientFormat()
+    if self._schema._closed then return nil, "schema_closed" end
+    if not self._schema._frozen then return nil, "schema_not_frozen" end
+    return self._clientFormat
+end
+
 --- Borrows the immutable positional format after whole-schema freeze.
 --- @return SyncFormat? format Borrowed format, valid while the schema remains live.
 --- @return string? reason schema_not_frozen or schema_closed.
@@ -213,6 +283,7 @@ function Component:_retire()
     end
     self._name, self._names, self._types, self._audiences, self._sends, self._defaults, self._format =
         nil, nil, nil, nil, nil, nil, nil
+    self._clientFormat, self._clientCount = nil, nil
     if self._reservation then
         assert(self._reservation:release().ok, "component_reservation_release_failed")
         self._reservation = nil

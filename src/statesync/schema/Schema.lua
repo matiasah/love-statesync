@@ -256,7 +256,7 @@ function Schema:component(name)
     local addedBytes = #name + 1
     assert(addedBytes <= self._maximumBytes - self._usedBytes, "schema_declaration_bytes_full")
     local component = Component._create(self, name)
-    local admitted = Budget.reserve(self._budget, { items = 2 + 5 * self._maximumFields })
+    local admitted = Budget.reserve(self._budget, { items = 4 + 5 * self._maximumFields })
     assert(admitted.ok, "component_capacity_unavailable")
     component._reservation = admitted.value
     self._componentCount = self._componentCount + 1
@@ -635,22 +635,23 @@ end
 --- Builds tentative formats and the canonical stream map without mutating declarations.
 --- @return SyncFormat[] formats Tentative immutable positional formats in declaration order.
 --- @return SyncStreamMap streams Owned canonical stream map.
---- @return SyncFormat[] componentFormats Tentative component formats in declaration order.
+--- @return SyncComponentFormats[] componentFormats Tentative component formats in declaration order.
 --- @return SyncEntityResolvedAttributes[] entityAttributes Tentative resolved entity attributes.
---- @return integer entityBytes Aggregate entity format bytes.
+--- @return integer formatBytes Aggregate additional component and entity format bytes.
 --- @return table<SyncOperation, SyncFormat> operationFormats Tentative direct operation formats.
 --- @return SyncFormat[] eventFormats Tentative typed event payload formats.
 function Schema:_prepareFreeze()
     local formats, names, seen, usesEntity = {}, {}, {}, false
     local componentFormats, operationFormats, eventFormats = {}, {}, {}
-    local entityAttributes, entityBytes = {}, 0
+    local entityAttributes, formatBytes = {}, 0
     for index = 1, self._declaredStreamCount do
         local name = self._declaredStreams[index].name
         seen[name], names[#names + 1] = true, name
     end
     for index = 1, self._componentCount do
         local component = self._components[index]
-        componentFormats[index] = component:_prepareFormat()
+        local projection = component:_prepareFormats(self._maximumBytes - self._usedBytes - formatBytes)
+        componentFormats[index], formatBytes = projection, formatBytes + projection.bytes
         if Schema._prepareOperations(component, operationFormats, names, seen) then usesEntity = true end
     end
     for index = 1, self._serviceCount do
@@ -664,8 +665,8 @@ function Schema:_prepareFreeze()
     for index = 1, self._entityCount do
         local entityClass = self._entities[index]
         if Schema._prepareOperations(entityClass, operationFormats, names, seen) then usesEntity = true end
-        local resolved = entityClass:_prepare(entityAttributes, self._maximumBytes - self._usedBytes - entityBytes)
-        entityAttributes[index], entityBytes = resolved, entityBytes + resolved.bytes
+        local resolved = entityClass:_prepare(entityAttributes, self._maximumBytes - self._usedBytes - formatBytes)
+        entityAttributes[index], formatBytes = resolved, formatBytes + resolved.bytes
     end
     for index = 1, self._count do
         local definition = self._messages[index]
@@ -685,7 +686,7 @@ function Schema:_prepareFreeze()
         budget = self._budget, names = names, poolSize = self._poolSize,
         maxStreams = self._maxStreams, logger = self.logger,
     })
-    return formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats, eventFormats
+    return formats, streams, componentFormats, entityAttributes, formatBytes, operationFormats, eventFormats
 end
 
 --- Validates and freezes all message declarations atomically.
@@ -695,17 +696,21 @@ function Schema:freeze()
     assert(not self._busy, "schema_in_use")
     if self._frozen then return true end
     self._busy = true
-    local prepared, formats, streams, componentFormats, entityAttributes, entityBytes, operationFormats, eventFormats =
+    local prepared, formats, streams, componentFormats, entityAttributes, formatBytes, operationFormats, eventFormats =
         pcall(Schema._prepareFreeze, self)
     self._busy = false
     if not prepared then error(formats, 0) end
     self._streamMap = streams
     for index = 1, self._count do self._messages[index]._format = formats[index] end
-    for index = 1, self._componentCount do self._components[index]._format = componentFormats[index] end
+    for index = 1, self._componentCount do
+        local component, projection = self._components[index], componentFormats[index]
+        component._format, component._clientFormat, component._clientCount =
+            projection.format, projection.clientFormat, projection.clientCount
+    end
     for index = 1, self._entityCount do self._entities[index]._resolved = entityAttributes[index] end
     for operation, format in next, operationFormats do operation._format = format end
     for index = 1, self._eventCount do self._events[index]._format = eventFormats[index] end
-    self._usedBytes = self._usedBytes + entityBytes
+    self._usedBytes = self._usedBytes + formatBytes
     self._frozen = true
     return true
 end
