@@ -2,7 +2,6 @@
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
-local Limits = require("statesync.core.Limits")
 local Result = require("statesync.core.Result")
 local Address = require("statesync.transport.Address")
 local RoutingEnvelope = require("statesync.connection.RoutingEnvelope")
@@ -25,9 +24,10 @@ local ByteWriter = require("statesync.codec.ByteWriter")
 local ManualPunchController = Class.define("SyncManualPunchController")
 
 --- Constructs a bounded manual-punch coordinator.
+--- @param _self SyncManualPunchController Unused receiver.
 --- @param options SyncManualPunchControllerOptions Transport and capacity.
 --- @return SyncManualPunchController controller Open controller.
-function ManualPunchController:new(options)
+function ManualPunchController.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_manual_punch_options")
     for key in next, options do
@@ -76,27 +76,27 @@ function ManualPunchController:cancel(address)
             table.remove(self._targets, index)
             return Result.success(true)
         end
-
-        --- Reports the selected provider capability model.
-        --- @param model string? Explicit provider model.
-        --- @return string|nil model Selected model or nil on refusal.
-        --- @return string? reason Stable refusal.
-        function ManualPunchController:setProviderModel(model)
-            if self._closed then return nil, "manual_punch_closed" end
-            if model ~= "deterministic-local" and model ~= "qualified-real-provider" then
-                return nil, "unsupported_manual_punch_provider"
-            end
-            self._model = model
-            return model
-        end
-
-        --- Returns the selected provider capability model.
-        --- @return string model Provider model.
-        function ManualPunchController:getProviderModel()
-            return self._model
-        end
     end
     return Result.failure("manual_punch_target_not_found")
+end
+
+--- Reports the selected provider capability model.
+--- @param model string? Explicit provider model.
+--- @return string|nil model Selected model or nil on refusal.
+--- @return string? reason Stable refusal.
+function ManualPunchController:setProviderModel(model)
+    if self._closed then return nil, "manual_punch_closed" end
+    if model ~= "deterministic-local" and model ~= "qualified-real-provider" then
+        return nil, "unsupported_manual_punch_provider"
+    end
+    self._model = model
+    return model
+end
+
+--- Returns the selected provider capability model.
+--- @return string model Provider model.
+function ManualPunchController:getProviderModel()
+    return self._model
 end
 
 --- Sends one bounded inert probe to each pending target.
@@ -111,7 +111,7 @@ function ManualPunchController:update(maximumTargets)
     end
     local sent = 0
     local limit = math.min(maximumTargets, #self._targets)
-    for index = 1, limit do
+    for _ = 1, limit do
         local target = self._targets[1]
         local writer = ByteWriter:new({ budget = self._budget,
             capacity = 1 })

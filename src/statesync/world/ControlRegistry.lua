@@ -22,9 +22,10 @@ local ControlGrant = require("statesync.world.ControlGrant")
 local ControlRegistry = Class.define("SyncControlRegistry")
 
 --- Constructs a bounded server control registry.
+--- @param _self SyncControlRegistry Unused receiver.
 --- @param options SyncControlRegistryOptions Budget and policy.
 --- @return SyncControlRegistry registry Open registry.
-function ControlRegistry:new(options)
+function ControlRegistry.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_control_registry_options")
     for key in next, options do
@@ -49,12 +50,13 @@ function ControlRegistry:new(options)
 end
 
 --- Validates operation and attribute subsets against the entity class.
+--- @param _self SyncControlRegistry Unused receiver.
 --- @param entity SyncEntity Controlled entity.
 --- @param options table Operation/attribute lists.
 --- @return table|string operations Permitted operation map or stable reason.
 --- @return table? attributes Permitted attribute map.
 --- @return string? reason Stable failure reason.
-function ControlRegistry:_subset(entity, options)
+function ControlRegistry._subset(_self, entity, options)
     if type(options) ~= "table" or getmetatable(options) ~= nil then
         return nil, nil, "invalid_control_options"
     end

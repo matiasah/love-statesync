@@ -17,9 +17,10 @@ local Class = require("statesync.core.Class")
 local Peer = Class.define("SyncPeer")
 
 --- Constructs a participant handle.
+--- @param _self SyncPeer Unused receiver.
 --- @param options SyncPeerOptions Peer identity and world.
 --- @return SyncPeer peer Live peer.
-function Peer:new(options)
+function Peer.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_peer_options")
     for key in next, options do
         assert(key == "id" or key == "identity" or key == "world", "invalid_peer_option")

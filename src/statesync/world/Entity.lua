@@ -24,9 +24,10 @@ local BehaviourContext = require("statesync.world.BehaviourContext")
 local Entity = Class.define("SyncEntity")
 
 --- Constructs one live entity handle.
+--- @param _self SyncEntity Unused receiver.
 --- @param options SyncEntityOptions Entity identity and initial state.
 --- @return SyncEntity entity Live entity handle.
-function Entity:new(options)
+function Entity.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_entity_options")
     for key in next, options do
         assert(key == "id" or key == "world" or key == "entityClass" or key == "owner" or key == "values",

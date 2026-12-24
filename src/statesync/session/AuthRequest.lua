@@ -5,7 +5,10 @@ local Result = require("statesync.core.Result")
 local Limits = require("statesync.core.Limits")
 
 --- @class SyncAuthRequest
+--- @field readonly credentials table Bounded credential data.
+--- @field readonly members table? Requested group members.
 --- @field private _deadline number Monotonic deadline.
+--- @field private _now number Initial monotonic observation.
 --- @field private _identity table? Pending verified identity.
 --- @field private _decided boolean Whether exactly one decision was made.
 --- @field private _result SyncResult? Terminal decision.
@@ -13,11 +16,12 @@ local Limits = require("statesync.core.Limits")
 local AuthRequest = Class.define("SyncAuthRequest")
 
 --- Constructs a bounded authentication request.
+--- @param _self SyncAuthRequest Unused receiver.
 --- @param credentials table Bounded credential data.
 --- @param deadline number Monotonic deadline.
 --- @param now number Current monotonic observation.
 --- @return SyncAuthRequest request Deferred request.
-function AuthRequest:new(credentials, deadline, now)
+function AuthRequest.new(_self, credentials, deadline, now)
     assert(type(credentials) == "table" and getmetatable(credentials) == nil,
         "invalid_auth_credentials")
     assert(type(deadline) == "number" and deadline >= now

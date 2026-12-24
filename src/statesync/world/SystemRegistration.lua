@@ -11,11 +11,12 @@ local Class = require("statesync.core.Class")
 local SystemRegistration = Class.define("SyncSystemRegistration")
 
 --- Creates a bounded registration handle.
+--- @param _self SyncSystemRegistration Unused receiver.
 --- @param owner table Scheduler owner.
 --- @param generation integer Registration generation.
 --- @param system table Registered system.
 --- @return SyncSystemRegistration handle Generation-fenced handle.
-function SystemRegistration:new(owner, generation, system)
+function SystemRegistration.new(_self, owner, generation, system)
     assert(type(owner) == "table" and type(generation) == "number"
         and type(system) == "table", "invalid_system_registration")
     return setmetatable({

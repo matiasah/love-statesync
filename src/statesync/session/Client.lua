@@ -25,19 +25,27 @@ local TimeSync = require("statesync.session.TimeSync")
 --- @field readonly schema SyncSchema? Bound or local schema.
 --- @field readonly world nil World mirror until binding is implemented.
 --- @field readonly dispatcher SyncDispatcher Typed operation dispatcher.
+--- @field readonly negotiation SyncNegotiation? Schema negotiation owner.
+--- @field readonly timeSync SyncTimeSync Server tick estimator.
+--- @field readonly operationRequests SyncOperationRequest Local operation requests.
 --- @field private _budget SyncBudget Owned or borrowed accounting scope.
 --- @field private _ownsBudget boolean Whether this root owns its budget.
 --- @field private _tick SyncTickClock Fixed render clock.
 --- @field private _state string Client lifecycle state.
 --- @field private _closed boolean Whether the root is fenced.
+--- @field private _network SyncMemoryNetwork? Owned or borrowed memory network.
+--- @field private _transport SyncMemoryTransport? Owned or borrowed transport.
+--- @field private _ownsTransport boolean Whether the transport is owned.
+--- @field private _resumeCredential string? Admitted resume credential.
 --- @field readonly sessions table<integer, SyncSession> Locally admitted sessions.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Client = Class.define("SyncClient")
 
 --- Constructs a bounded standalone client root.
+--- @param _self SyncClient Unused receiver.
 --- @param options SyncClientOptions? Local client configuration.
 --- @return SyncClient client Open client root.
-function Client:new(options)
+function Client.new(_self, options)
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_client_options")
     for key in next, options do
@@ -148,7 +156,7 @@ end
 --- @return string? reason Stable refusal.
 function Client:update(dt)
     if self._closed then return false, "client_closed" end
-    local ticks, reason = self._tick:update(dt, 64)
+    local _, reason = self._tick:update(dt, 64)
     if reason then return false, reason end
     return true
 end

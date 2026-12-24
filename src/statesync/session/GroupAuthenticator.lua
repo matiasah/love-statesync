@@ -17,7 +17,7 @@ function GroupAuthenticator:new(options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_group_authenticator_options")
     local owner = setmetatable({}, self)
-    Class.assertRole(owner, Authenticator, Authenticator._required)
+    Class.assertRole(owner, GroupAuthenticator, GroupAuthenticator._required)
     return owner
 end
 
@@ -30,12 +30,12 @@ end
 
 --- Requires a concrete atomic group admission method.
 --- @param _self SyncGroupAuthenticator Abstract receiver.
---- @param _request table Bounded group request.
+--- @param request table Bounded group request.
 --- @return SyncResult result Admission or rejection.
-function GroupAuthenticator.authenticate(_self, _request)
-    local members = _request.members
+function GroupAuthenticator.authenticate(_self, request)
+    local members = request.members
     if type(members) ~= "table" then return Result.failure("invalid_group_request") end
-    return _request:accept(members)
+    return request:accept(members)
 end
 
 --- Requires or bridges the explicit whole-group decision.

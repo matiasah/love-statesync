@@ -23,9 +23,10 @@ local OperationReceipt = require("statesync.session.OperationReceipt")
 local OperationRequest = Class.define("SyncOperationRequest")
 
 --- Constructs bounded operation request retention.
+--- @param _self SyncOperationRequest Unused receiver.
 --- @param options SyncOperationRequestOptions Capacity and policy.
 --- @return SyncOperationRequest requests Open request owner.
-function OperationRequest:new(options)
+function OperationRequest.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_operation_request_options")
     for key in next, options do

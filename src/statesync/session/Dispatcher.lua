@@ -18,9 +18,10 @@ local Limits = require("statesync.core.Limits")
 local Dispatcher = Class.define("SyncDispatcher")
 
 --- Constructs one bounded dispatcher.
+--- @param _self SyncDispatcher Unused receiver.
 --- @param options SyncDispatcherOptions Dispatcher capacity.
 --- @return SyncDispatcher dispatcher Open dispatcher.
-function Dispatcher:new(options)
+function Dispatcher.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_dispatcher_options")
     for key in next, options do
         assert(key == "budget" or key == "maximumHandlers", "invalid_dispatcher_option")

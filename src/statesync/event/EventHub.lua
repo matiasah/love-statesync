@@ -24,9 +24,10 @@ local EventListener = require("statesync.event.EventListener")
 local EventHub = Class.define("SyncEventHub")
 
 --- Constructs a bounded local typed-event hub.
+--- @param _self SyncEventHub Unused receiver.
 --- @param options SyncEventHubOptions Capacity and budget.
 --- @return SyncEventHub hub Open hub.
-function EventHub:new(options)
+function EventHub.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_event_hub_options")
     for key in next, options do

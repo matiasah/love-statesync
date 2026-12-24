@@ -70,6 +70,12 @@ describe("Session", function()
         assert.equals(1, result)
         assert.equals("hello", handler.received)
 
+        local confirmed = server:request(operation, session, "confirmed")
+        assert.is_true(confirmed.ok)
+        assert.is_true(confirmed.value.result.ok)
+        assert.equals(1, confirmed.value.result.value)
+        assert.equals("confirmed", handler.received)
+
         assert.is_true(server:kick(session.peer, "test"))
         assert.is_false(session.peer:isConnected())
         assert.is_true(server:stop("test").ok)

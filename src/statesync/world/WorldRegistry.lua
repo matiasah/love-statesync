@@ -10,10 +10,11 @@ local Class = require("statesync.core.Class")
 local WorldRegistry = Class.define("SyncWorldRegistry")
 
 --- Constructs an immutable lookup view over a bounded world set.
+--- @param _self SyncWorldRegistry Unused receiver.
 --- @param worlds table<string, SyncWorld> Named world map.
 --- @param order table<integer, string> Constructor order.
 --- @return SyncWorldRegistry registry Frozen lookup registry.
-function WorldRegistry:new(worlds, order)
+function WorldRegistry.new(_self, worlds, order)
     assert(type(worlds) == "table" and type(order) == "table",
         "invalid_world_registry")
     local copied, copiedOrder = {}, {}

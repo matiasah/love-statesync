@@ -2,7 +2,6 @@
 
 local Class = require("statesync.core.Class")
 local Result = require("statesync.core.Result")
-local AuthRequest = require("statesync.session.AuthRequest")
 
 --- @class SyncAuthenticator
 --- @field private _required string[] Required authenticate operation.
@@ -45,7 +44,11 @@ function Authenticator.acceptAll(_self, options)
     assert(options == nil or (type(options) == "table" and getmetatable(options) == nil),
         "invalid_accept_all_options")
     local AuthenticatorInstance = Class.define("SyncAcceptAllAuthenticator", Authenticator)
-    function AuthenticatorInstance:authenticate(request)
+    --- Accepts a development identity.
+    --- @param _instance SyncAuthenticator Unused receiver.
+    --- @param request SyncAuthRequest Authentication request.
+    --- @return SyncResult result Admission decision.
+    function AuthenticatorInstance.authenticate(_instance, request)
         local credentials = request.credentials or {}
         local identity = { name = credentials.name or "guest",
             identityKey = credentials.identityKey or tostring(request) }

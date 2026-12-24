@@ -37,9 +37,10 @@ local BasicStiWorldEntity = require("statesync.world.BasicStiWorldEntity")
 local World = Class.define("SyncWorld")
 
 --- Constructs one bounded authoritative world.
+--- @param _self SyncWorld Unused receiver.
 --- @param options SyncWorldOptions World identity and limits.
 --- @return SyncWorld world Open world.
-function World:new(options)
+function World.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_world_options")
     for key in next, options do
         assert(key == "budget" or key == "name" or key == "schema"
@@ -95,6 +96,7 @@ end
 
 --- Marks one live entity dirty for bounded change tracking.
 --- @param entity SyncEntity Live entity.
+--- @param name string? Changed attribute name; defaults to no attribute.
 --- @return nil
 function World:_markDirty(entity, name)
     if entity and entity:isAlive() then

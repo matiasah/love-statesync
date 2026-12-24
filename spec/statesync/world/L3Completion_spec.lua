@@ -8,7 +8,6 @@ local World = require("statesync.world.World")
 local Schema = require("statesync.schema.Schema")
 local T = require("statesync.codec.WireTypes")
 local Behaviour = require("statesync.world.Behaviour")
-local ControlRegistry = require("statesync.world.ControlRegistry")
 local EventHub = require("statesync.event.EventHub")
 local EventListener = require("statesync.event.EventListener")
 local Peer = require("statesync.session.Peer")
@@ -44,8 +43,10 @@ describe("L3 completion", function()
     it("runs phased world systems and removes exact handles", function()
         local Seen = Class.define("SeenSystem", System)
         Seen.phase = "postSimulate"
+        --- Creates the fixture system.
+        --- @return table system Fixture instance.
         function Seen:new()
-            return setmetatable({ seen = 0 }, Seen)
+            return setmetatable({ seen = 0 }, self)
         end
         function Seen:update(_world, _dt)
             self.seen = self.seen + 1

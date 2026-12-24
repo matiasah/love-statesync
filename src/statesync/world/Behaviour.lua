@@ -64,9 +64,10 @@ function Behaviour:onDeactivate(reason)
 end
 
 --- Unbinds local resources.
+--- @param _self SyncBehaviour Unused receiver.
 --- @param reason string Stable unbind reason.
 --- @return SyncResult result Unbind result.
-function Behaviour:onUnbind(reason)
+function Behaviour.onUnbind(_self, reason)
     return Result.success(reason)
 end
 

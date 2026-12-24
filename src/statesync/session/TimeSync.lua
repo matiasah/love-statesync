@@ -14,9 +14,10 @@ local Limits = require("statesync.core.Limits")
 local TimeSync = Class.define("SyncTimeSync")
 
 --- Constructs an empty explicit time synchronizer.
+--- @param _self SyncTimeSync Unused receiver.
 --- @param now number Initial client monotonic time.
 --- @return SyncTimeSync timeSync Open time synchronizer.
-function TimeSync:new(now)
+function TimeSync.new(_self, now)
     assert(type(now) == "number" and now >= 0
         and now <= Limits.bootstrap():get("clockSeconds") and now % 1 == 0,
         "invalid_time_sync_time")

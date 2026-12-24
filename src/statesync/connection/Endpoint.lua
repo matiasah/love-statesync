@@ -2,10 +2,8 @@
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
-local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
-local Address = require("statesync.transport.Address")
 local Transport = require("statesync.transport.Transport")
 local EstablishedEndpoint = require("statesync.connection.EstablishedEndpoint")
 

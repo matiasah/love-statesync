@@ -10,10 +10,11 @@ local Result = require("statesync.core.Result")
 local OperationReceipt = Class.define("SyncOperationReceipt")
 
 --- Constructs an immutable operation receipt.
+--- @param _self SyncOperationReceipt Unused receiver.
 --- @param requestId integer Confirmed request identity.
 --- @param result SyncResult Terminal result.
 --- @return SyncOperationReceipt receipt Immutable receipt.
-function OperationReceipt:new(requestId, result)
+function OperationReceipt.new(_self, requestId, result)
     assert(type(requestId) == "number" and requestId >= 1
         and requestId % 1 == 0, "invalid_operation_request_id")
     assert(Class.isInstance(result, Result), "invalid_operation_result")

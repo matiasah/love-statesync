@@ -19,16 +19,19 @@ local Result = require("statesync.core.Result")
 --- @field readonly name string Attachment name.
 --- @field readonly role "authority"|"presentation" Execution role.
 --- @field readonly cause string Activation cause.
+--- @field readonly logger table? Scoped logger handle.
 --- @field private _services table<string, table> Borrowed service map.
 --- @field private _session table? Optional local session.
 --- @field private _active boolean Activation eligibility.
+--- @field private _reason string? Invalidation reason.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local BehaviourContext = Class.define("SyncBehaviourContext")
 
 --- Constructs a neutral activation context.
+--- @param _self SyncBehaviourContext Unused receiver.
 --- @param options SyncBehaviourContextOptions Context identity and services.
 --- @return SyncBehaviourContext context Open activation context.
-function BehaviourContext:new(options)
+function BehaviourContext.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_behaviour_context_options")
     for key in next, options do

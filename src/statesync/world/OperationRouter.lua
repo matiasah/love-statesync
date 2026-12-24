@@ -13,14 +13,17 @@ local Result = require("statesync.core.Result")
 --- @field private _budget SyncBudget Borrowed accounting scope.
 --- @field private _reservation SyncReservation? Owned handler accounting.
 --- @field private _handlers table<string, table> Stable handler records.
+--- @field private _count integer Number of registered handlers.
+--- @field private _maximum integer Handler capacity.
 --- @field private _closed boolean Whether routing is fenced.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local OperationRouter = Class.define("SyncOperationRouter")
 
 --- Constructs a bounded operation router.
+--- @param _self SyncOperationRouter Unused receiver.
 --- @param options SyncOperationRouterOptions Budget and capacity.
 --- @return SyncOperationRouter router Open operation router.
-function OperationRouter:new(options)
+function OperationRouter.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_operation_router_options")
     for key in next, options do
         assert(key == "budget" or key == "maximumHandlers", "invalid_operation_router_option")
@@ -93,7 +96,7 @@ function OperationRouter:invokeConfirmed(operation, receiver, options)
     local key = tostring(operation)
     local record = self._handlers[key]
     if not record then return Result.failure("operation_handler_not_found") end
-    local invoked, first, second = self:invoke(operation, receiver,
+    local invoked, first = self:invoke(operation, receiver,
         unpack(arguments, 1, #arguments))
     if not invoked then return Result.failure(first) end
     if Class.isInstance(first, Result) then return first end

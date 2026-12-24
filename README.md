@@ -157,6 +157,8 @@ dispatch, typed entities, checked attributes, snapshot-safe despawn and local op
 systems with server/world phases and generation-fenced removal, behaviours with authority/
 presentation contexts, revisioned entity control grants, atomic world mutations, typed event
 dispatch, session-state privacy, fixed multi-session groups and a manual-punch coordinator,
+immediately available session-state snapshot, confirmed local request and manual-punch
+provider-selection methods, and concrete group authenticator construction,
 bounded fragment identity tracking and completion lookup, incremental deadline checks and reassembly with pre-ACK validation and optional bounded frame prefixing, packet-level fragment and completion-queue admission coordination, opt-in ordered and reliable-unordered fragment parent claims with identity-checked completion and reserved delivery capacity, and sequenced-filter primitives,
 local message, named-type, component, entity-composition, service, operation and event declarations with validated defaults, client-visible component and entity projections, freeze,
 per-owner message bindings including opt-in service-operation and event payloads, bounded type-descriptor reconstruction

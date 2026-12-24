@@ -67,12 +67,13 @@ function EntityStore:_slot()
 end
 
 --- Decodes an explicit canonical default or supplies a validated primitive zero.
+--- @param _self SyncEntityStore Unused receiver.
 --- @param wireType SyncWireType Qualified attribute type.
 --- @param defaultBytes string|false Canonical default bytes.
 --- @param temporary SyncBudget Scratch budget for a temporary reader.
 --- @return any? value Initial value.
 --- @return string? reason Stable default error.
-function EntityStore:_default(wireType, defaultBytes, temporary)
+function EntityStore._default(_self, wireType, defaultBytes, temporary)
     if defaultBytes then
         local reader = ByteReader:new({ budget = temporary, maximumBytes = #defaultBytes })
         if not reader:reset(defaultBytes) then
@@ -108,7 +109,7 @@ function EntityStore:spawn(entityClass, values, owner)
     local resolved, initial = entityClass._resolved, {}
     local scratch = Budget:new({ limits = Limits:new({ items = 1, bytes = Limits.bootstrap():get("codecBufferBytes") }) })
     for index = 1, resolved.count do
-        local name, wireType, _audience, _send, defaultBytes = entityClass:getResolvedAttribute(index)
+        local name, wireType, _, _, defaultBytes = entityClass:getResolvedAttribute(index)
         local value = values[name]
         if value == nil then
             value = self:_default(wireType, defaultBytes or false, scratch)

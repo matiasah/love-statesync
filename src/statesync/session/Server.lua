@@ -39,6 +39,9 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 --- @field sessionStateClass SyncSessionStateClass? Game session-state declaration.
 --- @field sessionStateInitializer SyncSessionStateInitializer? Optional initial-value provider.
 --- @field transport SyncTransport? Borrowed bound server transport.
+--- @field entityClasses table? Explicit entity classes.
+--- @field defaultWorld string? Default world name.
+--- @field maxLocalSessionsPerConnection integer? Maximum sessions in a group.
 
 --- @class SyncServer
 --- @field readonly schema SyncSchema Captured declaration registry.
@@ -46,6 +49,10 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 --- @field readonly worlds table<string, SyncWorld> Named world registry.
 --- @field readonly peers table<integer, SyncPeer> Live peer handles.
 --- @field readonly dispatcher SyncDispatcher Typed operation dispatcher.
+--- @field readonly controls SyncControlRegistry Entity-control registry.
+--- @field readonly negotiation SyncNegotiation Schema negotiation owner.
+--- @field readonly operationRequests SyncOperationRequest Local operation requests.
+--- @field readonly worldRegistry SyncWorldRegistry World registry.
 --- @field private _budget SyncBudget Owned or borrowed accounting scope.
 --- @field private _ownsBudget boolean Whether this root owns its budget.
 --- @field private _tick SyncTickClock Fixed session clock.
@@ -53,6 +60,17 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 --- @field private _started boolean Whether startup was admitted.
 --- @field private _closed boolean Whether the root is fenced.
 --- @field private _maximumPeers integer Peer capacity.
+--- @field private _maxLocalSessionsPerConnection integer Maximum sessions per group.
+--- @field private _sessionState table? Default session-state options.
+--- @field private _sessionStateClass SyncSessionStateClass? Session-state declaration.
+--- @field private _sessionStateInitializer SyncSessionStateInitializer? Initial-value provider.
+--- @field private _entityClasses table Explicit entity classes.
+--- @field private _defaultWorldName string? Configured default world name.
+--- @field private _groupAuthenticator SyncGroupAuthenticator? Group authentication provider.
+--- @field private _authenticator SyncAuthenticator? Single-session provider.
+--- @field private _transport SyncTransport? Owned or borrowed transport.
+--- @field private _network SyncMemoryNetwork? Owned or borrowed memory network.
+--- @field private _ownsTransport boolean Whether the transport is owned.
 --- @field private _peerCount integer Live peer count.
 --- @field private _nextPeer integer Next peer identity.
 --- @field private _nextSession integer Next session identity.
@@ -64,9 +82,10 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 local Server = Class.define("SyncServer")
 
 --- Constructs a bounded standalone server root.
+--- @param _self SyncServer Unused receiver.
 --- @param options SyncServerOptions? Captured server configuration.
 --- @return SyncServer server Open server root.
-function Server:new(options)
+function Server.new(_self, options)
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_server_options")
     for key in next, options do
@@ -279,7 +298,7 @@ function Server:join(identity)
         end
         if self._sessionStateInitializer then
             local initRequest = AuthRequest:new(identity or {}, 30, 0)
-            local called, initResult = pcall(
+            local called = pcall(
                 self._sessionStateInitializer.initialize,
                 self._sessionStateInitializer,
                 initRequest)
@@ -315,11 +334,6 @@ function Server:peersSnapshot()
     return snapshot
 end
 
---- Kicks one peer and closes its session.
---- @param peer SyncPeer Peer to detach.
---- @param reason string Stable kick reason.
---- @return boolean kicked Whether the peer detached.
---- @return string? reason Stable failure reason.
 --- Admits an opt-in fixed group atomically.
 --- @param identities table<integer, table> Ordered requested session identities.
 --- @return table<integer, SyncSession>? sessions Admitted independent sessions.
@@ -337,7 +351,14 @@ function Server:joinGroup(identities)
     local request = AuthRequest:new({ members = identities }, 30, 0)
     local method = rawget(self._groupAuthenticator, "authenticateGroup")
         or rawget(self._groupAuthenticator, "authenticate")
+    if not method and Class.isInstance(self._groupAuthenticator, GroupAuthenticator) then
+        method = self._groupAuthenticator.authenticateGroup
+        if method == GroupAuthenticator.authenticateGroup then
+            method = self._groupAuthenticator.authenticate
+        end
+    end
     local called, result = pcall(method, self._groupAuthenticator, request)
+    if not called then return nil, "group_authentication_failed" end
     if not result or not result.ok then
         return nil, result and result.error or "group_authentication_failed"
     end
@@ -364,24 +385,6 @@ function Server:kick(peer, reason)
         return false, "invalid_kick_reason"
     end
 
-    --- Submits and immediately dispatches a local confirmed operation request.
-    --- @param operation table Operation declaration.
-    --- @param receiver table Operation receiver.
-    --- @param ... any Dense operation arguments.
-    --- @return SyncResult result Admission containing request receipt or dispatch failure.
-    function Server:request(operation, receiver, ...)
-        local arguments = { ... }
-        local submitted = self.operationRequests:submit(operation, receiver, arguments)
-        if not submitted.ok then return submitted end
-        local dispatched, first, second = self.dispatcher:dispatch(operation, receiver, ...)
-        if not dispatched then
-            return self.operationRequests:confirm(submitted.value,
-                Result.failure(first))
-        end
-        local terminal = first
-        if not Class.isInstance(terminal, Result) then terminal = Result.success(first) end
-        return self.operationRequests:confirm(submitted.value, terminal)
-    end
     if not peer:isConnected() then return false, "peer_not_connected" end
     if peer._sessions then
         for index = 1, #peer._sessions do
@@ -391,6 +394,24 @@ function Server:kick(peer, reason)
     peer:_detach()
     self._peerCount = math.max(0, self._peerCount - 1)
     return true
+end
+
+--- Submits and immediately dispatches a local confirmed operation request.
+--- @param operation table Operation declaration.
+--- @param receiver table Operation receiver.
+--- @param ... any Dense operation arguments.
+--- @return SyncResult result Admission containing request receipt or dispatch failure.
+function Server:request(operation, receiver, ...)
+    local arguments = { ... }
+    local submitted = self.operationRequests:submit(operation, receiver, arguments)
+    if not submitted.ok then return submitted end
+    local dispatched, first = self.dispatcher:dispatch(operation, receiver, ...)
+    if not dispatched then
+        return self.operationRequests:confirm(submitted.value, Result.failure(first))
+    end
+    local terminal = first
+    if not Class.isInstance(terminal, Result) then terminal = Result.success(first) end
+    return self.operationRequests:confirm(submitted.value, terminal)
 end
 
 --- Resumes a previously detached peer/session under an exact credential.
@@ -416,7 +437,7 @@ function Server:update(dt)
     if not self._started then return false, "server_not_started" end
     local ticks, reason = self._tick:update(dt, 32)
     if reason then return false, reason end
-    for index = 1, #ticks do
+    for _ = 1, #ticks do
         for removalIndex = #self._serverPendingRemovals, 1, -1 do
             if self._serverPendingRemovals[removalIndex] then
                 self._serverPendingRemovals[removalIndex] = nil
@@ -437,7 +458,7 @@ function Server:update(dt)
                 end
             end
             if phaseIndex == 1 then
-                for name, world in next, self.worlds do
+                for _, world in next, self.worlds do
                     local updated, worldReason = world:update(dt)
                     if not updated then return false, worldReason or "world_update_failed" end
                 end
@@ -502,7 +523,7 @@ function Server:stop(reason)
     end
     self._closed = true
     for index = 1, #self.peers do self.peers[index]:_detach() end
-    for name, world in next, self.worlds do world:dispose() end
+    for _, world in next, self.worlds do world:dispose() end
     if self.worldRegistry then self.worldRegistry:dispose() end
     self.dispatcher:dispose()
     self.controls:dispose()

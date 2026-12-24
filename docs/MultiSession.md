@@ -4,6 +4,12 @@
 > and independent local session handles exist; versioned connection multiplexing remains provider/runtime work.
 > The default remains one session per client connection.
 
+The standalone implementation currently uses the separate `groupAuthenticator` server
+option. Its `GroupAuthenticator` is an independent role whose concrete subclasses must
+override `authenticate(request)`; `Server:joinGroup` invokes that override or a concrete
+`authenticateGroup(request)` override synchronously. The unified authenticator API and
+connection-level behavior described below remain planned.
+
 One `Client` can optionally carry a fixed group of independently authenticated local
 sessions over one UDP connection. Each session has its own server-side `Peer`, identity,
 session state, control grants, world and visibility. The transport, packet header, packet

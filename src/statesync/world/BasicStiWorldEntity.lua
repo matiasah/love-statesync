@@ -17,9 +17,10 @@ function BasicStiWorldEntity:new(_self)
 end
 
 --- Returns no root-contributed systems.
+--- @param _self SyncBasicStiWorldEntity Unused receiver.
 --- @param _context table Provisioning context.
 --- @return table<integer, table> Empty list.
-function BasicStiWorldEntity:createSystems(_context)
+function BasicStiWorldEntity.createSystems(_self, _context)
     return {}
 end
 

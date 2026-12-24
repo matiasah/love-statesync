@@ -18,9 +18,10 @@ local Schema = require("statesync.schema.Schema")
 local Negotiation = Class.define("SyncNegotiation")
 
 --- Constructs bounded negotiation state.
+--- @param _self SyncNegotiation Unused receiver.
 --- @param options SyncNegotiationOptions Schema and budget.
 --- @return SyncNegotiation negotiation Open negotiation owner.
-function Negotiation:new(options)
+function Negotiation.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_negotiation_options")
     for key in next, options do

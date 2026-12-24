@@ -73,10 +73,17 @@ describe("World", function()
     --- @return nil
     it("isolates world-system exceptions", function()
         local Bad = Class.define("BadWorldSystem", System)
+        --- Creates a throwing system.
+        --- @return table system Fixture instance.
         function Bad:new()
-            return setmetatable({}, Bad)
+            return setmetatable({}, self)
         end
-        function Bad:update(_world, _dt)
+        --- Raises the fixture exception.
+        --- @param _self table Unused receiver.
+        --- @param _world SyncWorld Unused world.
+        --- @param _dt number Unused delta.
+        --- @return nil
+        function Bad.update(_self, _world, _dt)
             error("bad system")
         end
         world:dispose()

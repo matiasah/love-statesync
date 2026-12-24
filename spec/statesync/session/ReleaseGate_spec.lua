@@ -3,11 +3,9 @@
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Class = require("statesync.core.Class")
-local Result = require("statesync.core.Result")
 local T = require("statesync.codec.WireTypes")
 local Schema = require("statesync.schema.Schema")
 local Server = require("statesync.session.Server")
-local Client = require("statesync.session.Client")
 local Authenticator = require("statesync.session.Authenticator")
 local GroupAuthenticator = require("statesync.session.GroupAuthenticator")
 local SessionStateClass = require("statesync.session.SessionStateClass")
@@ -33,7 +31,7 @@ describe("L3 release gate", function()
             :returns(T.string(1, 64))
             :coalesce("text")
             :overflow("drop")
-        local player = schema:entityClass("Player")
+        schema:entityClass("Player")
             :attribute("health", T.uint16, { default = 100 })
         assert.is_true(schema:freeze())
     end)
@@ -50,7 +48,11 @@ describe("L3 release gate", function()
     --- @return nil
     it("uses injected authenticator and session-state providers", function()
         local GameAuth = Class.define("ReleaseGameAuth", Authenticator)
-        function GameAuth:authenticate(request)
+        --- Accepts the fixture identity.
+        --- @param _self SyncAuthenticator Unused receiver.
+        --- @param request SyncAuthRequest Authentication request.
+        --- @return SyncResult result Admission decision.
+        function GameAuth.authenticate(_self, request)
             return request:accept({
                 name = request.credentials.name or "guest",
                 identityKey = "release-key",
@@ -62,7 +64,11 @@ describe("L3 release gate", function()
             audience = "owner",
         })
         local Initializer = Class.define("ReleaseStateInitializer", SessionStateInitializer)
-        function Initializer:initialize(request)
+        --- Initializes the fixture state.
+        --- @param _self SyncSessionStateInitializer Unused receiver.
+        --- @param request SyncAuthRequest Initialization request.
+        --- @return SyncResult result Initialization decision.
+        function Initializer.initialize(_self, request)
             return request:accept({ name = "Mia" })
         end
         server = Server:new({

@@ -14,11 +14,12 @@ local Limits = require("statesync.core.Limits")
 local Reconnect = Class.define("SyncReconnect")
 
 --- Validates a bounded resume credential.
+--- @param _self SyncReconnect Unused receiver.
 --- @param credential string Resume token.
 --- @param now number Initial monotonic observation.
 --- @param grace number Resume grace seconds.
 --- @return SyncReconnect reconnect Open resume state.
-function Reconnect:new(credential, now, grace)
+function Reconnect.new(_self, credential, now, grace)
     assert(type(credential) == "string" and #credential >= 16
         and #credential <= 256, "invalid_resume_credential")
     assert(type(now) == "number" and now >= 0

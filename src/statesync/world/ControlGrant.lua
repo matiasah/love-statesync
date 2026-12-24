@@ -13,13 +13,14 @@ local Class = require("statesync.core.Class")
 local ControlGrant = Class.define("SyncControlGrant")
 
 --- Constructs a live exclusive or shared control grant.
+--- @param _self SyncControlGrant Unused receiver.
 --- @param peer SyncPeer Controlled peer.
 --- @param entity SyncEntity Controlled entity.
 --- @param revision integer Fresh grant revision.
 --- @param operations table<string, boolean> Permitted operation names.
 --- @param attributes table<string, boolean> Permitted predicted attributes.
 --- @return SyncControlGrant grant Live grant.
-function ControlGrant:new(peer, entity, revision, operations, attributes)
+function ControlGrant.new(_self, peer, entity, revision, operations, attributes)
     assert(type(peer) == "table" and type(entity) == "table"
         and type(revision) == "number" and type(operations) == "table"
         and type(attributes) == "table", "invalid_control_grant")

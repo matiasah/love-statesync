@@ -5,7 +5,6 @@ local Limits = require("statesync.core.Limits")
 local Class = require("statesync.core.Class")
 local Server = require("statesync.session.Server")
 local Schema = require("statesync.schema.Schema")
-local SessionState = require("statesync.session.SessionState")
 local GroupAuthenticator = require("statesync.session.GroupAuthenticator")
 
 --- Registers the remaining session-branch cases.
@@ -43,6 +42,43 @@ describe("Session L3 completion", function()
         assert.same({}, session.state:view(false))
         assert.is_true(session.state:set("name", "Ana 2").ok)
         assert.same({ name = "Ana 2" }, session.state:view(true))
+    end)
+
+    --- Group providers must be valid subclasses with an authentication override.
+    --- @return nil
+    it("constructs and validates a concrete group authenticator", function()
+        local Group = Class.define("ConcreteGroupAuthenticator", GroupAuthenticator)
+        --- Accepts a group decision.
+        --- @param _self SyncGroupAuthenticator Unused receiver.
+        --- @param request SyncAuthRequest Authentication request.
+        --- @return SyncResult result Admission decision.
+        function Group.authenticate(_self, request)
+            return request:accept(request.members)
+        end
+        local provider = Group:new()
+        assert.equals(provider, GroupAuthenticator.validate(provider))
+        assert.has_error(function() GroupAuthenticator:new() end)
+        server:stop("fixture_replace")
+        server = Server:new({ budget = budget, schema = schema,
+            groupAuthenticator = provider, maxLocalSessionsPerConnection = 2 })
+        assert.is_true(server:start().ok)
+        local sessions, reason = server:joinGroup({ { name = "A" }, { name = "B" } })
+        assert.is_table(sessions, reason)
+        assert.equals(2, #sessions)
+    end)
+
+    --- Provider exceptions are reported as stable authentication failures.
+    --- @return nil
+    it("isolates group authenticator exceptions", function()
+        server:stop("fixture_replace")
+        server = Server:new({ budget = budget, schema = schema,
+            groupAuthenticator = {
+                authenticateGroup = function() error("provider exception") end,
+            },
+            maxLocalSessionsPerConnection = 2 })
+        assert.is_true(server:start().ok)
+        assert.same({ nil, "group_authentication_failed" },
+            { server:joinGroup({ { name = "A" } }) })
     end)
 
     --- Fixed groups require the opt-in authenticator and admit atomically.

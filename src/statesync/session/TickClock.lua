@@ -15,9 +15,10 @@ local Limits = require("statesync.core.Limits")
 local TickClock = Class.define("SyncTickClock")
 
 --- Constructs a fixed-step clock without reading time.
+--- @param _self SyncTickClock Unused receiver.
 --- @param options SyncTickClockOptions Tick rate and initial value.
 --- @return SyncTickClock clock Open fixed-step clock.
-function TickClock:new(options)
+function TickClock.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_tick_clock_options")
     for key in next, options do
         assert(key == "tickRate" or key == "tick", "invalid_tick_clock_option")

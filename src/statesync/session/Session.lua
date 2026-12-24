@@ -21,9 +21,10 @@ local Reconnect = require("statesync.session.Reconnect")
 local Session = Class.define("SyncSession")
 
 --- Constructs a bounded session handle.
+--- @param _self SyncSession Unused receiver.
 --- @param options SyncSessionOptions Session identity and scope.
 --- @return SyncSession session Open session.
-function Session:new(options)
+function Session.new(_self, options)
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_session_options")
     for key in next, options do
         assert(key == "id" or key == "peer" or key == "world" or key == "state",

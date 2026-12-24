@@ -3,7 +3,6 @@
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Result = require("statesync.core.Result")
-local Session = require("statesync.session.Session")
 local TimeSync = require("statesync.session.TimeSync")
 local Reconnect = require("statesync.session.Reconnect")
 local SessionState = require("statesync.session.SessionState")
@@ -54,9 +53,14 @@ describe("L3 lifecycle acceptance", function()
             values = { name = "Ana" },
             privacy = { name = "owner" },
         })
+        local revision, initial = state:getSnapshot(true)
+        assert.equals(0, revision)
+        assert.same({ name = "Ana" }, initial)
+        assert.is_true(state:applySnapshot(1, { name = "Pat" }))
+        assert.same({ name = "Pat" }, state:view(true))
         assert.is_true(state:set("name", "Mia").ok)
         assert.is_false(state:applySnapshot(0, { name = "old" }))
-        assert.is_true(state:applySnapshot(2, { name = "Mia" }))
+        assert.is_true(state:applySnapshot(3, { name = "Mia" }))
         assert.same({ name = "Mia" }, state:view(true))
     end)
 

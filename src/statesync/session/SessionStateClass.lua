@@ -12,10 +12,11 @@ local Limits = require("statesync.core.Limits")
 local SessionStateClass = Class.define("SyncSessionStateClass")
 
 --- Creates or initializes a named session-state declaration.
+--- @param _self SyncSessionStateClass Unused receiver.
 --- @param name string Session-state class name.
 --- @param options table? Optional schema and capacity options.
 --- @return SyncSessionStateClass stateClass Named declaration.
-function SessionStateClass:new(name, options)
+function SessionStateClass.new(_self, name, options)
     if options == nil then options = {} end
     assert(type(name) == "string"
         and Identifier.valid(name, Limits.bootstrap():get("schemaIdentifierBytes")),

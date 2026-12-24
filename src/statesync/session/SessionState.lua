@@ -17,9 +17,10 @@ local Result = require("statesync.core.Result")
 local SessionState = Class.define("SyncSessionState")
 
 --- Constructs one bounded session-state record.
---- @param options SyncSessionStateOptions Initial values and privacy.
+--- @param _self SyncSessionState Unused receiver.
+--- @param options SyncSessionStateOptions? Initial values and privacy; defaults to empty tables.
 --- @return SyncSessionState state Open session state.
-function SessionState:new(options)
+function SessionState.new(_self, options)
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil,
         "invalid_session_state_options")
@@ -73,37 +74,37 @@ function SessionState:view(owner)
         local policy = self._privacy[name] or "owner"
         if policy == "all" or owner == true then snapshot[name] = value end
     end
-
-    --- Applies a sequenced snapshot only when it is newer than local state.
-    --- @param revision integer Monotonic snapshot revision.
-    --- @param snapshot table<string, any> Plain snapshot values.
-    --- @return boolean applied Whether the snapshot was accepted.
-    --- @return string? reason Stable refusal.
-    function SessionState:applySnapshot(revision, snapshot)
-        if self._closed then return false, "session_state_closed" end
-        if type(revision) ~= "number" or revision % 1 ~= 0
-            or revision < 0 or type(snapshot) ~= "table"
-            or getmetatable(snapshot) ~= nil then
-            return false, "invalid_session_state_snapshot"
-        end
-        if revision < self._revision then return false, "session_state_stale" end
-        if revision == self._revision then return true end
-        self._values = {}
-        for name, value in next, snapshot do
-            if type(name) == "string" then self._values[name] = value end
-        end
-        self._revision = revision
-        return true
-    end
-
-    --- Returns the current revision and an independent owner snapshot.
-    --- @param owner boolean Whether the requesting session is the owner.
-    --- @return integer revision Current snapshot revision.
-    --- @return table<string, any> Independent snapshot.
-    function SessionState:getSnapshot(owner)
-        return self._revision, self:view(owner)
-    end
     return snapshot
+end
+
+--- Applies a sequenced snapshot only when it is newer than local state.
+--- @param revision integer Monotonic snapshot revision.
+--- @param snapshot table<string, any> Plain snapshot values.
+--- @return boolean applied Whether the snapshot was accepted.
+--- @return string? reason Stable refusal.
+function SessionState:applySnapshot(revision, snapshot)
+    if self._closed then return false, "session_state_closed" end
+    if type(revision) ~= "number" or revision % 1 ~= 0
+        or revision < 0 or type(snapshot) ~= "table"
+        or getmetatable(snapshot) ~= nil then
+        return false, "invalid_session_state_snapshot"
+    end
+    if revision < self._revision then return false, "session_state_stale" end
+    if revision == self._revision then return true end
+    self._values = {}
+    for name, value in next, snapshot do
+        if type(name) == "string" then self._values[name] = value end
+    end
+    self._revision = revision
+    return true
+end
+
+--- Returns the current revision and an independent owner snapshot.
+--- @param owner boolean Whether the requesting session is the owner.
+--- @return integer revision Current snapshot revision.
+--- @return table<string, any> Independent snapshot.
+function SessionState:getSnapshot(owner)
+    return self._revision, self:view(owner)
 end
 
 --- Closes authority mutation.

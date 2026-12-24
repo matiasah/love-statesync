@@ -14,9 +14,10 @@ local Result = require("statesync.core.Result")
 local AtomicScope = Class.define("SyncAtomicScope")
 
 --- Constructs an open mutation scope.
+--- @param _self SyncAtomicScope Unused receiver.
 --- @param world SyncWorld Owning world.
 --- @return SyncAtomicScope scope Open scope.
-function AtomicScope:new(world)
+function AtomicScope.new(_self, world)
     assert(type(world) == "table", "invalid_atomic_world")
     return setmetatable({
         _world = world,
