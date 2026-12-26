@@ -8,3 +8,5 @@ lua_modules/
 .test-results/
 coverage/
 luacov.*
+database.db
+graphify-out

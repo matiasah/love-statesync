@@ -4,6 +4,7 @@ local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local ByteReader = require("statesync.codec.ByteReader")
+local EntityClass = require("statesync.schema.EntityClass")
 local Entity = require("statesync.world.Entity")
 
 --- @class SyncEntityStoreOptions
@@ -20,6 +21,7 @@ local Entity = require("statesync.world.Entity")
 --- @field private _count integer Live entity count.
 --- @field private _nextId integer Next never-reused local identity.
 --- @field private _closed boolean Whether spawning has been fenced.
+--- @field private _disposing boolean Whether disposal is already active.
 --- @field private _pendingDespawn table<integer, SyncEntity> Deferred despawn handles.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local EntityStore = Class.define("SyncEntityStore")
@@ -45,6 +47,7 @@ function EntityStore:new(options)
         _count = 0,
         _nextId = 1,
         _closed = false,
+        _disposing = false,
         _pendingDespawn = {},
     }, EntityStore)
     for index = 1, options.maximumEntities do owner._entities[index] = false end
@@ -75,7 +78,8 @@ end
 --- @return string? reason Stable default error.
 function EntityStore._default(_self, wireType, defaultBytes, temporary)
     if defaultBytes then
-        local reader = ByteReader:new({ budget = temporary, maximumBytes = #defaultBytes })
+        local reader = ByteReader:new({ budget = temporary, maximumBytes = math.max(1, #defaultBytes),
+            integer64 = wireType:getInteger64Requirement() })
         if not reader:reset(defaultBytes) then
             local resetReason = reader:getError()
             reader:dispose()
@@ -90,6 +94,7 @@ function EntityStore._default(_self, wireType, defaultBytes, temporary)
     if wireType:validate(false) then return false end
     if wireType:validate(0) then return 0 end
     if wireType:validate("") then return "" end
+    if wireType:validate(nil) then return nil end
     return nil, "entity_default_unavailable"
 end
 
@@ -101,21 +106,24 @@ end
 --- @return string? reason Validation or capacity reason.
 function EntityStore:spawn(entityClass, values, owner)
     if self._closed then return nil, "entity_store_closed" end
-    if type(entityClass) ~= "table" or not entityClass._resolved then
+    if not Class.isInstance(entityClass, EntityClass) or not entityClass._resolved then
         return nil, "entity_class_not_frozen"
     end
+    if entityClass._schema ~= self._world.schema then return nil, "entity_class_wrong_schema" end
     if values == nil then values = {} end
     if type(values) ~= "table" or getmetatable(values) ~= nil then return nil, "invalid_entity_values" end
     local resolved, initial = entityClass._resolved, {}
-    local scratch = Budget:new({ limits = Limits:new({ items = 1, bytes = Limits.bootstrap():get("codecBufferBytes") }) })
+    local scratch = Budget:new({ limits = Limits:new({ items = 2,
+        bytes = Limits.bootstrap():get("codecBufferBytes") + 8 }) })
     for index = 1, resolved.count do
         local name, wireType, _, _, defaultBytes = entityClass:getResolvedAttribute(index)
         local value = values[name]
         if value == nil then
-            value = self:_default(wireType, defaultBytes or false, scratch)
-            if value == nil then
+            local defaultReason
+            value, defaultReason = self:_default(wireType, defaultBytes or false, scratch)
+            if defaultReason then
                 scratch:dispose()
-                return nil, "entity_default_unavailable"
+                return nil, defaultReason
             end
         end
         if not wireType:measure(value, 0) then
@@ -145,9 +153,17 @@ function EntityStore:despawn(entity)
     if not Class.isInstance(entity, Entity) or not entity:isAlive() then return false, "entity_dead" end
     for index = 1, self._maximum do
         if self._entities[index] == entity then
+            if entity._valueReservation then
+                local called, released = pcall(entity._valueReservation.release, entity._valueReservation)
+                if not called or type(released) ~= "table" or not released.ok then
+                    return false, "entity_value_release_failed"
+                end
+            end
+            self._world:_beforeSnapshotMutation(entity)
             self._entities[index] = false
             self._count = self._count - 1
             entity:_retire()
+            entity._valueReservation, entity._valuesOwned = nil, false
             self._world:_forgetDirty(entity)
             return true
         end
@@ -187,8 +203,14 @@ function EntityStore:flushDespawns(maximum)
     local applied = 0
     while applied < maximum and #self._pendingDespawn > 0 do
         local entity = table.remove(self._pendingDespawn, 1)
-        local despawned = self:despawn(entity)
-        if despawned then applied = applied + 1 end
+        if entity:isAlive() then
+            local despawned, reason = self:despawn(entity)
+            if not despawned then
+                table.insert(self._pendingDespawn, 1, entity)
+                return applied, reason
+            end
+            applied = applied + 1
+        end
     end
     return applied
 end
@@ -227,19 +249,26 @@ end
 --- @return boolean disposed Whether cleanup succeeded.
 --- @return string? reason Cleanup reason.
 function EntityStore:dispose()
-    if self._closed then
-        if self._reservation then return false, "entity_store_in_use" end
-        return true
+    if self._disposing then return false, "entity_store_in_use" end
+    self._disposing = true
+    if not self._closed then
+        for index = 1, self._maximum do
+            if self._entities[index] then
+                local despawned, reason = self:despawn(self._entities[index])
+                if not despawned then self._disposing = false; return false, reason end
+            end
+        end
+        self._closed = true
     end
-    for index = 1, self._maximum do
-        if self._entities[index] then self:despawn(self._entities[index]) end
-    end
-    self._closed = true
     if self._reservation then
         local released = pcall(function() assert(self._reservation:release().ok) end)
-        if not released then return false, "entity_store_disposal_failed" end
+        if not released then
+            self._disposing = false
+            return false, "entity_store_disposal_failed"
+        end
         self._reservation = nil
     end
+    self._disposing = false
     return true
 end
 

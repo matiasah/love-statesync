@@ -5,9 +5,10 @@ local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Logger = require("statesync.core.Logger")
 local LoggerFactory = require("statesync.core.LoggerFactory")
+local ProfileWidth = require("statesync.connection.ProfileWidth")
 
 --- @class SyncHandshakeOptions
---- @field budget SyncBudget Borrowed items accounting scope.
+--- @field budget SyncBudget Borrowed items and bytes accounting scope.
 --- @field role "client"|"server" Handshake endpoint role.
 --- @field protocolId integer Fixed 32-bit protocol identifier.
 --- @field minimumVersion integer Inclusive supported protocol version.
@@ -54,6 +55,62 @@ function Handshake._record(value, maximumFields, keys)
     return true
 end
 
+--- Copies the top-level fields of an optional transcript record.
+--- @param record table? Staged record.
+--- @return table? copy Shallow copy, or nil if no record exists.
+function Handshake._copy(record)
+    if not record then return nil end
+    local copy = {}
+    for key, value in next, record do copy[key] = value end
+    return copy
+end
+
+--- Copies a bounded dense array of numeric offer or selection records.
+--- @param vector any Candidate plain numeric profile.
+--- @param offer boolean Whether records are offers rather than selections.
+--- @return table? copy Detached vector, absent if any entry is invalid.
+function Handshake._profile(vector, offer)
+    if type(vector) ~= "table" or getmetatable(vector) ~= nil then return nil end
+    local count = 0
+    for key in next, vector do
+        count = count + 1
+        if count > 32 or not ProfileWidth._integer(key, 1, 32) then return nil end
+    end
+    if count == 0 then return nil end
+    local copy = {}
+    for index = 1, count do
+        local item = vector[index]
+        local keys = offer and { minimum = true, maximum = true, ceiling = true, required = true }
+            or { width = true, ceiling = true }
+        if not Handshake._record(item, offer and 4 or 2, keys) then return nil end
+        if offer then
+            local required = item.required
+            if required == nil then required = 0 end
+            if not ProfileWidth._offer(item.minimum, item.maximum, item.ceiling)
+                or not ProfileWidth._integer(required, 0, item.ceiling) then return nil end
+            copy[index] = { minimum = item.minimum, maximum = item.maximum,
+                ceiling = item.ceiling, required = required }
+        else
+            if not ProfileWidth._integer(item.width, 1, 48)
+                or not ProfileWidth._integer(item.ceiling, 0, 2 ^ item.width - 1) then return nil end
+            copy[index] = { width = item.width, ceiling = item.ceiling }
+        end
+    end
+    return copy
+end
+
+--- Checks that every selected capability bit was offered.
+--- @param selected integer Selected 32-bit bitmap.
+--- @param offered integer Offered 32-bit bitmap.
+--- @return boolean supported Whether the selection is a subset.
+function Handshake._subset(selected, offered)
+    while selected > 0 do
+        if selected % 2 == 1 and offered % 2 == 0 then return false end
+        selected, offered = math.floor(selected / 2), math.floor(offered / 2)
+    end
+    return true
+end
+
 --- Constructs a bounded handshake state owner.
 --- @param options SyncHandshakeOptions Handshake role and supported version range.
 --- @return SyncHandshake handshake Open handshake state.
@@ -83,7 +140,8 @@ function Handshake:new(options)
         _closed = false,
         _retiring = false,
     }, Handshake)
-    local admitted = Budget.reserve(options.budget, { items = 1 })
+    local bytes = 2 * (Limits.bootstrap():get("bootstrapDatagramBytes") + 128 + 64) + 16
+    local admitted = Budget.reserve(options.budget, { items = 33 + 32 * 11, bytes = bytes })
     assert(admitted.ok, "handshake_capacity_unavailable")
     owner._reservation = admitted.value
     local initialized, logger = pcall(LoggerFactory.derive, parent, "Handshake")
@@ -109,18 +167,21 @@ function Handshake:beginRequest(offer, hello)
     local keys = { protocolId = true, minimumVersion = true, maximumVersion = true,
         capabilities = true, profile = true }
     if not Handshake._record(offer, 5, keys) then return false, "invalid_handshake_offer" end
-    if type(offer.protocolId) ~= "number" or offer.protocolId ~= self._protocolId
-        or type(offer.minimumVersion) ~= "number" or type(offer.maximumVersion) ~= "number"
-        or offer.minimumVersion < 0 or offer.maximumVersion < offer.minimumVersion
+    if offer.protocolId ~= self._protocolId
+        or not Handshake._uint32(offer.minimumVersion) or not Handshake._uint32(offer.maximumVersion)
+        or offer.maximumVersion < offer.minimumVersion
         or offer.minimumVersion > self._maximumVersion
-        or offer.maximumVersion < self._minimumVersion then
+        or offer.maximumVersion < self._minimumVersion
+        or not Handshake._uint32(offer.capabilities) then
         return false, "invalid_handshake_offer"
     end
-    if hello ~= nil and (type(hello) ~= "string" or #hello > Limits.bootstrap():get("codecBufferBytes")) then
+    local profile = Handshake._profile(offer.profile, true)
+    if not profile then return false, "invalid_handshake_offer" end
+    if hello ~= nil and (type(hello) ~= "string" or #hello > Limits.bootstrap():get("bootstrapDatagramBytes")) then
         return false, "invalid_handshake_hello"
     end
     self._request = { protocolId = offer.protocolId, minimumVersion = offer.minimumVersion,
-        maximumVersion = offer.maximumVersion, capabilities = offer.capabilities, profile = offer.profile,
+        maximumVersion = offer.maximumVersion, capabilities = offer.capabilities, profile = profile,
         hello = hello }
     self._state = "requesting"
     return true
@@ -145,7 +206,7 @@ function Handshake:receiveChallenge(nonce, cookie)
     return true
 end
 
---- Records a challenge response after cookie validation.
+--- Records a client response matching its staged challenge and hello.
 --- @param response table Plain bounded challenge-response record.
 --- @return boolean accepted Whether the response was staged.
 --- @return string? reason Stable state or validation refusal.
@@ -156,8 +217,9 @@ function Handshake:respond(response)
     end
     local keys = { cookie = true, nonce = true, hello = true }
     if not Handshake._record(response, 3, keys)
-        or type(response.cookie) ~= "string" or type(response.nonce) ~= "string"
-        or (response.hello ~= nil and type(response.hello) ~= "string") then
+        or response.cookie ~= self._challenge.cookie
+        or response.nonce ~= self._challenge.nonce
+        or response.hello ~= self._request.hello then
         return false, "invalid_handshake_response"
     end
     self._response = { cookie = response.cookie, nonce = response.nonce, hello = response.hello }
@@ -175,15 +237,51 @@ function Handshake:accept(selection, routingToken)
         or not ({ [4] = true, [8] = true, [12] = true, [16] = true })[#routingToken] then
         return false, "invalid_handshake_routing_token"
     end
+    if self._state ~= "connected"
+        and ((self._role == "client" and (self._state ~= "responding" or not self._response))
+        or (self._role == "server" and self._state ~= "disconnected")) then
+        return false, "invalid_handshake_transition"
+    end
     local keys = { protocolVersion = true, slots = true, features = true }
     if not Handshake._record(selection, 3, keys)
         or not Handshake._uint32(selection.protocolVersion)
         or selection.protocolVersion < self._minimumVersion
-        or selection.protocolVersion > self._maximumVersion then
+        or selection.protocolVersion > self._maximumVersion
+        or not Handshake._uint32(selection.features)
+        or (self._role == "client" and (selection.protocolVersion < self._request.minimumVersion
+            or selection.protocolVersion > self._request.maximumVersion
+            or not Handshake._subset(selection.features, self._request.capabilities))) then
         return false, "invalid_handshake_selection"
     end
+    local slots = Handshake._profile(selection.slots, false)
+    if not slots then return false, "invalid_handshake_selection" end
+    if self._role == "client" then
+        local offered = self._request.profile
+        if #slots ~= #offered then return false, "invalid_handshake_selection" end
+        for index = 1, #slots do
+            local chosen, original = slots[index], offered[index]
+            if chosen.width < original.minimum or chosen.width > original.maximum
+                or chosen.ceiling > original.ceiling or chosen.ceiling < original.required then
+                return false, "invalid_handshake_selection"
+            end
+        end
+    end
+    if self._state == "connected" then
+        local prior = self._selection
+        if self._routingToken ~= routingToken or prior.protocolVersion ~= selection.protocolVersion
+            or prior.features ~= selection.features or #prior.slots ~= #slots then
+            return false, "invalid_handshake_transition"
+        end
+        for index = 1, #slots do
+            if prior.slots[index].width ~= slots[index].width
+                or prior.slots[index].ceiling ~= slots[index].ceiling then
+                return false, "invalid_handshake_transition"
+            end
+        end
+        return true
+    end
     self._selection = { protocolVersion = selection.protocolVersion,
-        slots = selection.slots, features = selection.features }
+        slots = slots, features = selection.features }
     self._routingToken = routingToken
     self._state = "connected"
     return true
@@ -226,7 +324,8 @@ function Handshake:getState()
     return self._state, self._protocolId, self._minimumVersion, self._maximumVersion
 end
 
---- Returns a shallow copy of the staged transcript.
+--- Returns detached copies of the staged transcript records and numeric profiles.
+--- The transcript is not authenticated.
 --- @return table? request Bounded staged request.
 --- @return table? challenge Bounded staged challenge.
 --- @return table? response Bounded staged response.
@@ -234,7 +333,10 @@ end
 --- @return string? routingToken Accepted routing token.
 function Handshake:getTranscript()
     if self._closed then return nil end
-    return self._request, self._challenge, self._response, self._selection, self._routingToken
+    local request, selection = Handshake._copy(self._request), Handshake._copy(self._selection)
+    if request then request.profile = Handshake._profile(request.profile, true) end
+    if selection then selection.slots = Handshake._profile(selection.slots, false) end
+    return request, Handshake._copy(self._challenge), Handshake._copy(self._response), selection, self._routingToken
 end
 
 --- Fences handshake use and retires owned resources.

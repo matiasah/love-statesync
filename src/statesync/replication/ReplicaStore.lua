@@ -1,6 +1,7 @@
 --- Retains bounded read-only replicas with per-attribute update ordering.
 
 local Class = require("statesync.core.Class")
+local ValueCopy = require("statesync.core.ValueCopy")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
 local Schema = require("statesync.schema.Schema")
@@ -31,7 +32,10 @@ local AttributeCodec = require("statesync.replication.AttributeCodec")
 --- @field private _records table<integer, SyncReplicaRecord> Current replicas by network id.
 --- @field private _generations table<integer, integer> Retired and live generation high-water marks.
 --- @field private _reservation SyncReservation? Owned index reservation.
+--- @field private _pending SyncReservation? Failed spawn reservation retained for cleanup.
 --- @field private _closed boolean Whether operations are fenced.
+--- @field private _failed boolean Whether failed spawn cleanup fenced the store.
+--- @field private _busy boolean Whether decoding or cleanup is active.
 local ReplicaStore = Class.define("SyncReplicaStore")
 
 --- Checks a bounded integer without accepting non-finite values.
@@ -41,6 +45,17 @@ local ReplicaStore = Class.define("SyncReplicaStore")
 --- @return boolean valid Whether the value is a bounded integer.
 function ReplicaStore._integer(value, minimum, maximum)
     return type(value) == "number" and value >= minimum and value <= maximum and value % 1 == 0
+end
+
+--- Releases one retained reservation without losing it after a failed cleanup.
+--- @param reservation SyncReservation Owned accounting handle.
+--- @return boolean released Whether the reservation retired.
+--- @return string? reason Stable cleanup failure.
+function ReplicaStore._release(reservation)
+    local called, result = pcall(reservation.release, reservation)
+    if not called or type(result) ~= "table" then return false, "replica_release_failed" end
+    if not result.ok then return false, result.error or "replica_release_failed" end
+    return true
 end
 
 --- Creates a store for one world incarnation.
@@ -75,7 +90,7 @@ function ReplicaStore:tryNew(options)
     return setmetatable({
         _budget = options.budget, _schema = options.schema, _capacity = options.capacity,
         _epoch = options.worldEpoch, _records = {}, _generations = {},
-        _reservation = admitted.value, _closed = false,
+        _reservation = admitted.value, _closed = false, _failed = false, _busy = false,
     }, ReplicaStore)
 end
 
@@ -89,6 +104,8 @@ end
 --- @return string? reason Stable identity refusal.
 function ReplicaStore:_identity(epoch, id, generation, exposure, tick)
     if self._closed then return false, "replica_store_closed" end
+    if self._failed then return false, "replica_store_failed" end
+    if self._busy then return false, "replica_store_in_use" end
     local maximum = Limits.bootstrap():get("sequenceValue")
     if epoch ~= self._epoch then return false, "replica_world_epoch_mismatch" end
     if not ReplicaStore._integer(id, 1, self._capacity)
@@ -135,14 +152,26 @@ function ReplicaStore:spawn(epoch, id, generation, exposure, tick, entityClass, 
         end
     end
     if expected ~= #fields then return false, "incomplete_replica_spawn" end
-    local items = 4 + #fields * 3
+    local items = 4 + #fields * 4
     for _, field in ipairs(fields) do items = items + 2 * field.wireType:getMaximumDecodedItems() end
     local admitted = self._budget:reserve({ items = items })
     if not admitted.ok then return false, admitted.error end
-    local values, decodeReason = AttributeCodec.decode(entityClass, slots, audience, "initial", reader, bytes)
+    self._pending = admitted.value
+    self._busy = true
+    local selected = {}
+    for index = 1, #fields do selected[index] = slots[index] end
+    local called, values, decodeReason = pcall(
+        AttributeCodec.decode, entityClass, selected, audience, "initial", reader, bytes)
+    if not called then values, decodeReason = nil, "replica_decode_failed" end
     if not values then
-        local released = admitted.value:release()
-        if not released.ok then return false, released.error end
+        local released, releaseReason = ReplicaStore._release(self._pending)
+        if not released then
+            self._failed = true
+            self._busy = false
+            return false, releaseReason
+        end
+        self._pending = nil
+        self._busy = false
         return false, decodeReason
     end
     local record = {
@@ -150,10 +179,12 @@ function ReplicaStore:spawn(epoch, id, generation, exposure, tick, entityClass, 
         values = {}, ticks = {}, names = {}, reservation = admitted.value,
     }
     for index, field in ipairs(fields) do
-        local slot = slots[index]
+        local slot = selected[index]
         record.values[slot], record.ticks[slot], record.names[field.name] = values[index], tick, slot
     end
     self._records[id], self._generations[id] = record, generation
+    self._pending = nil
+    self._busy = false
     return true
 end
 
@@ -174,16 +205,27 @@ function ReplicaStore:apply(epoch, id, generation, exposure, tick, slots, reader
     local record = self._records[id]
     if not record or record.generation ~= generation then return nil, "replica_not_found" end
     if record.exposure ~= exposure then return nil, "replica_exposure_mismatch" end
-    local values, decodeReason = AttributeCodec.decode(record.class, slots, record.audience, "change", reader, bytes)
-    if not values then return nil, decodeReason end
+    local fields, selectionReason = AttributeCodec._select(record.class, slots, record.audience, "change")
+    if not fields then return nil, selectionReason end
+    local selected = {}
+    for index = 1, #fields do selected[index] = slots[index] end
+    self._busy = true
+    local called, values, decodeReason = pcall(
+        AttributeCodec.decode, record.class, selected, record.audience, "change", reader, bytes)
+    if not called then values, decodeReason = nil, "replica_decode_failed" end
+    if not values then
+        self._busy = false
+        return nil, decodeReason
+    end
     local applied = 0
     for index = 1, values.n do
-        local slot = slots[index]
+        local slot = selected[index]
         if tick > record.ticks[slot] then
             record.values[slot], record.ticks[slot] = values[index], tick
             applied = applied + 1
         end
     end
+    self._busy = false
     return applied
 end
 
@@ -191,10 +233,7 @@ end
 --- @param value any Decoded scalar or bounded composite value.
 --- @return any copy Independent composite or original scalar.
 function ReplicaStore._copy(value)
-    if type(value) ~= "table" then return value end
-    local copy = {}
-    for key, item in next, value do copy[key] = ReplicaStore._copy(item) end
-    return copy
+    return ValueCopy.copy(value)
 end
 
 --- Reads one visible attribute without exposing retained composite tables.
@@ -206,6 +245,8 @@ end
 --- @return string? reason Stable identity or visibility refusal.
 function ReplicaStore:get(epoch, id, generation, name)
     if self._closed then return nil, "replica_store_closed" end
+    if self._failed then return nil, "replica_store_failed" end
+    if self._busy then return nil, "replica_store_in_use" end
     if epoch ~= self._epoch then return nil, "replica_world_epoch_mismatch" end
     if not ReplicaStore._integer(id, 1, self._capacity)
         or not ReplicaStore._integer(generation, 1, Limits.bootstrap():get("sequenceValue")) then
@@ -230,8 +271,10 @@ function ReplicaStore:despawn(epoch, id, generation, exposure)
     local record = self._records[id]
     if not record or record.generation ~= generation then return false, "replica_not_found" end
     if record.exposure ~= exposure then return false, "replica_exposure_mismatch" end
-    local released = record.reservation:release()
-    if not released.ok then return false, released.error end
+    self._busy = true
+    local released, releaseReason = ReplicaStore._release(record.reservation)
+    self._busy = false
+    if not released then return false, releaseReason end
     self._records[id] = nil
     return true
 end
@@ -240,18 +283,26 @@ end
 --- @return boolean disposed Whether retirement completed.
 --- @return string? reason Retryable resource-release failure.
 function ReplicaStore:dispose()
+    if self._busy then return false, "replica_store_in_use" end
+    self._busy = true
     self._closed = true
+    if self._pending then
+        local released, reason = ReplicaStore._release(self._pending)
+        if not released then self._busy = false; return false, reason end
+        self._pending = nil
+    end
     for id, record in next, self._records do
-        local released = record.reservation:release()
-        if not released.ok then return false, released.error end
+        local released, reason = ReplicaStore._release(record.reservation)
+        if not released then self._busy = false; return false, reason end
         self._records[id] = nil
     end
     if self._reservation then
-        local released = self._reservation:release()
-        if not released.ok then return false, released.error end
+        local released, reason = ReplicaStore._release(self._reservation)
+        if not released then self._busy = false; return false, reason end
         self._reservation = nil
     end
     self._generations = {}
+    self._busy = false
     return true
 end
 

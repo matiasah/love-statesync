@@ -7,15 +7,16 @@ local Reconnect = require("statesync.session.Reconnect")
 --- @class SyncSessionOptions
 --- @field id integer Session identifier.
 --- @field peer SyncPeer? Server peer handle.
---- @field world SyncWorld? Active world.
---- @field stateOptions table? Optional session-state declaration.
+--- @field world SyncWorld|SyncReplicaWorld|nil Active authority world or local mirror.
+--- @field state table? Optional session-state declaration.
 
 --- @class SyncSession
 --- @field readonly id integer Session identifier.
 --- @field peer SyncPeer? Server peer handle.
---- @field world SyncWorld? Active world.
+--- @field world SyncWorld|SyncReplicaWorld|nil Active authority world or local mirror.
 --- @field private _open boolean Whether the session is open.
 --- @field private _reconnect SyncReconnect? Resume owner.
+--- @field private _attachmentIdentity table Identity of the current local attachment epoch.
 --- @field readonly state SyncSessionState? Optional authority session-state record.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Session = Class.define("SyncSession")
@@ -38,7 +39,7 @@ function Session.new(_self, options)
         state = SessionState:new(options.state)
     end
     return setmetatable({ id = options.id, peer = options.peer,
-        world = options.world, state = state, _open = true }, Session)
+        world = options.world, state = state, _open = true, _attachmentIdentity = {} }, Session)
 end
 
 --- Reports whether the session remains open.
@@ -50,6 +51,7 @@ end
 --- Closes this session and detaches its peer.
 --- @return nil
 function Session:close()
+    if self._open then self._attachmentIdentity = {} end
     self._open = false
     if self.state then self.state:close() end
     if self._reconnect then self._reconnect:dispose() end
@@ -76,7 +78,9 @@ end
 --- @return string? reason Stable refusal.
 function Session:detach(now)
     if not self._reconnect then return false, "resume_disabled" end
-    return self._reconnect:detach(now)
+    local detached, reason = self._reconnect:detach(now)
+    if detached then self._attachmentIdentity = {} end
+    return detached, reason
 end
 
 --- Resumes this session with an exact credential.
@@ -87,7 +91,7 @@ end
 function Session:resume(credential, now)
     if not self._reconnect then return false, "resume_disabled" end
     local resumed, reason = self._reconnect:resume(credential, now)
-    if resumed then self._open = true end
+    if resumed then self._open, self._attachmentIdentity = true, {} end
     return resumed, reason
 end
 

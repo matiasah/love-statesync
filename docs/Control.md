@@ -1,7 +1,12 @@
 # Server-authorized entity control
 
-> **Status: implemented for the standalone release profile.** Game entities,
-> attributes and operations in examples are not bundled library classes.
+> **Status: local grant registry implemented; network enforcement remains planned.**
+> Game entities, attributes and operations in examples are not bundled library classes.
+
+The local `ControlRegistry` returns `Result` values synchronously. Revoked or inactive
+slots can be reused with fresh revisions; a failed replacement leaves its previous grant
+active. Grant identity is read-only and permission maps are returned as independent
+snapshots. This does not yet enforce remote session, world-epoch or dispatch authorization.
 
 A server can authorize one client session to control multiple entities, and can revoke
 that control independently for each entity. An entity has one controller by default;

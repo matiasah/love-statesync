@@ -38,6 +38,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field fragmentWindow integer? Maximum outstanding block-ID span, 1 through 256; defaults to disabled.
 --- @field fragmentProgressType integer? Reserved outgoing fragment-progress control type; defaults to disabled.
 --- @field cleanupReceive boolean? Whether terminal failure also clears borrowed receive obligations; defaults to false.
+--- @field maximumObservedPackets integer? Retained application packet outcomes; defaults to zero.
 --- @field logger SyncLogger? Borrowed diagnostic parent; defaults to the budget logger.
 
 --- @class SyncEstablishedConnection
@@ -79,6 +80,13 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @field private _ackDue boolean Whether received message data needs an outgoing acknowledgement.
 --- @field private _failOwner integer Next send owner to release during terminal failure.
 --- @field private _cleanupReceive boolean Whether terminal cleanup includes receive obligations.
+--- @field private _observedCapacity integer Maximum outstanding or unconsumed observed packets.
+--- @field private _observedCount integer Number of reserved observed packets.
+--- @field private _observed table<integer, table> Fixed observed-packet slots.
+--- @field private _observedIndex table<integer, integer> Packet sequence to observed slot.
+--- @field private _observedCursor integer Next observed slot to poll.
+--- @field private _observedReference SyncConnectionSendReference[] Reused observed-packet reference.
+--- @field private _observer table? Exclusive observed-packet consumer.
 --- @field private _time number Last accepted nondecreasing active-time observation.
 --- @field private _failed boolean Whether a terminal invariant or delivery failure fenced admission.
 --- @field private _closed boolean Whether final cleanup has begun.
@@ -86,6 +94,7 @@ local RttEstimator = require("statesync.connection.RttEstimator")
 --- @diagnostic disable-next-line: assign-type-mismatch
 local EstablishedConnection = Class.define("SyncEstablishedConnection")
 EstablishedConnection._progressOwner = Limits.bootstrap():get("sequenceValue")
+EstablishedConnection._observedOwner = Limits.bootstrap():get("sequenceValue") - 1
 
 --- Validates and counts bounded type mappings without retaining caller tables.
 --- @param bindings any Candidate dense array.
@@ -162,7 +171,7 @@ function EstablishedConnection:new(options)
         assert(key == "budget" or key == "sender" or key == "receiver" or key == "reader" or key == "writer"
             or key == "header" or key == "estimator" or key == "bindings" or key == "fragmentEnvelope"
             or key == "fragmentType" or key == "fragmentWindow" or key == "fragmentProgressType"
-            or key == "cleanupReceive" or key == "logger",
+            or key == "cleanupReceive" or key == "maximumObservedPackets" or key == "logger",
             "invalid_established_connection_option")
     end
     local budget, sender, receiver, header = options.budget, options.sender, options.receiver, options.header
@@ -187,6 +196,16 @@ function EstablishedConnection:new(options)
     assert(Class.isInstance(options.estimator, RttEstimator) and not options.estimator._closed,
         "invalid_established_connection_estimator")
     local count = EstablishedConnection._validateBindings(options.bindings, header)
+    local observedCapacity = options.maximumObservedPackets
+    if observedCapacity == nil then observedCapacity = 0 end
+    assert(MessageHeader._inRange(observedCapacity, 0, sender._tracker._capacity),
+        "invalid_established_observed_capacity")
+    if observedCapacity > 0 then
+        for index = 1, count do
+            assert(options.bindings[index].owner ~= EstablishedConnection._observedOwner,
+                "invalid_established_observed_owner")
+        end
+    end
     if options.fragmentEnvelope ~= nil then
         assert(Class.isInstance(options.fragmentEnvelope, FragmentEnvelope) and not options.fragmentEnvelope._closed
             and not options.fragmentEnvelope._reader and options.fragmentEnvelope._messages == header
@@ -229,6 +248,9 @@ function EstablishedConnection:new(options)
         _fragmentWindow = options.fragmentWindow, _fragmentFloor = 0,
         _fragmentCompleted = options.fragmentWindow and {} or nil,
         _fragmentProgressType = options.fragmentProgressType,
+        _observedCapacity = observedCapacity, _observedCount = 0, _observed = {},
+        _observedIndex = {}, _observedCursor = 1,
+        _observedReference = { { owner = EstablishedConnection._observedOwner, message = 0 } },
         _time = 0, _ackDue = false, _failOwner = 1, _cleanupReceive = options.cleanupReceive or false,
         _failed = false, _closed = false, _busy = false,
     }, EstablishedConnection)
@@ -236,7 +258,8 @@ function EstablishedConnection:new(options)
         owner._fragmentProgressSent, owner._fragmentProgressConfirmed, owner._fragmentProgressDue = 0, 0, 0
     end
     local admitted = Budget.reserve(budget, {
-        items = 4 + 8 * count + (options.fragmentWindow or 0) + (options.fragmentProgressType and 4 or 0),
+        items = 4 + 8 * count + (options.fragmentWindow or 0) + (options.fragmentProgressType and 4 or 0)
+            + (observedCapacity > 0 and 4 + 4 * observedCapacity or 0),
         bytes = sender._maximumBytes,
     })
     assert(admitted.ok, "established_connection_capacity_unavailable")
@@ -254,6 +277,9 @@ end
 --- @param parent SyncLogger Validated diagnostic parent.
 --- @return nil
 function EstablishedConnection:_initialize(bindings, count, parent)
+    for index = 1, self._observedCapacity do
+        self._observed[index] = { state = "free", sequence = 0 }
+    end
     if self._fragmentWindow then
         for index = 1, self._fragmentWindow do self._fragmentCompleted[index] = false end
     end
@@ -492,6 +518,169 @@ function EstablishedConnection:_send(entry, body, now)
     return true, id
 end
 
+--- Reads the next candidate packet sequence without reserving it.
+--- @return integer? sequence Candidate sequence, absent on refusal.
+--- @return string? reason Stable refusal; another send may invalidate the candidate.
+function EstablishedConnection:getNextPacketSequence()
+    if self._closed or self._failed then return nil, "established_connection_closed" end
+    if self._busy then return nil, "established_connection_in_use" end
+    if self._sender._next > self._sender._tracker._maximum then return nil, "profile_capacity" end
+    return self._sender._next
+end
+
+--- Exclusively borrows the observed-packet channel for one coordinating owner.
+--- @param owner table Unique caller-owned identity.
+--- @return boolean claimed Whether the empty channel was acquired.
+--- @return string? reason Stable disabled, busy or invalid-owner refusal.
+function EstablishedConnection:claimObserved(owner)
+    if self._closed or self._failed then return false, "established_connection_closed" end
+    if self._busy then return false, "established_connection_in_use" end
+    if self._observedCapacity == 0 then return false, "established_observation_disabled" end
+    if type(owner) ~= "table" then return false, "invalid_established_observer" end
+    if self._observer or self._observedCount ~= 0 then return false, "established_observation_in_use" end
+    self._observer = owner
+    return true
+end
+
+--- Releases a quiescent observed-packet channel without discarding outcomes.
+--- @param owner table Exact identity that acquired the channel.
+--- @return boolean released Whether exclusive ownership ended.
+--- @return string? reason Stable ownership, busy or outstanding-work refusal.
+function EstablishedConnection:releaseObserved(owner)
+    if self._closed then return false, "established_connection_closed" end
+    if self._busy then return false, "established_connection_in_use" end
+    if type(owner) ~= "table" or self._observer ~= owner then return false, "invalid_established_observer" end
+    if self._observedCount ~= 0 then return false, "established_observation_in_use" end
+    self._observer = nil
+    return true
+end
+
+--- Sends an unreliable message while retaining its eventual packet outcome.
+--- @param typeId any Selected unreliable message type.
+--- @param body any Canonical encoded message body.
+--- @param now any Finite nondecreasing active-time observation.
+--- @param expectedSequence integer Candidate obtained before reserving application state.
+--- @param owner table? Exact channel owner when claimed; defaults to nil.
+--- @return boolean accepted Whether the datagram was accepted.
+--- @return integer|string sequence Packet sequence on success or stable refusal.
+--- @return integer? uncertainSequence Sequence retained after an uncertain submission.
+function EstablishedConnection:sendObserved(typeId, body, now, expectedSequence, owner)
+    if self._closed or self._failed then return false, "established_connection_closed" end
+    if self._busy then return false, "established_connection_in_use" end
+    if self._observedCapacity == 0 then return false, "established_observation_disabled" end
+    if self._observer ~= owner then return false, "established_observation_in_use" end
+    if self._observedCount == self._observedCapacity then return false, "established_observation_full" end
+    if not ReliableSender._clock(now) or now < self._time then return false, "invalid_reliable_time" end
+    if not MessageHeader._inRange(expectedSequence, 0, self._sender._tracker._maximum)
+        or expectedSequence ~= self._sender._next then return false, "stale_packet_sequence" end
+    if not MessageHeader._inRange(typeId, 0, self._header._typeMaximum) then
+        return false, "invalid_established_connection_message"
+    end
+    local entry = self._bindings[typeId]
+    if not entry or entry.mode ~= "unreliable" or type(body) ~= "string" then
+        return false, "invalid_established_connection_message"
+    end
+    if #body > self._sender._maximumBytes then return false, "datagram_too_large" end
+    self._busy = true
+    local called, accepted, result, uncertain =
+        pcall(EstablishedConnection._sendObserved, self, entry, body, now, expectedSequence)
+    self._busy = false
+    if not called then
+        self._failed = true
+        if self._observedIndex[expectedSequence] and self._sender._next > expectedSequence then
+            return false, "established_connection_internal_error", expectedSequence
+        end
+        return false, "established_connection_internal_error"
+    end
+    return accepted, result, uncertain
+end
+
+--- Reserves outcome storage before submitting one unreliable datagram.
+--- @param entry SyncEstablishedConnectionBinding Selected unreliable mapping.
+--- @param body string Complete encoded body.
+--- @param now number Monotonic active-time observation.
+--- @param expectedSequence integer Candidate reserved by the caller.
+--- @return boolean accepted Whether the datagram was accepted.
+--- @return integer|string sequence Packet sequence or stable refusal.
+--- @return integer? uncertainSequence Sequence retained after an uncertain submission.
+function EstablishedConnection:_sendObserved(entry, body, now, expectedSequence)
+    self._time = now
+    local frame, reason = self:_encode(entry, body)
+    if not frame then return false, reason end
+    local credited
+    credited, reason = self._sender._congestion:update(now)
+    if not credited then return false, reason end
+    local sequence = self._sender._next
+    if sequence > self._sender._tracker._maximum then return false, "profile_capacity" end
+    if sequence ~= expectedSequence then return false, "stale_packet_sequence" end
+    local index
+    for candidate = 1, self._observedCapacity do
+        if self._observed[candidate].state == "free" then index = candidate; break end
+    end
+    if not index then self._failed = true; return false, "established_observation_invariant" end
+    local slot = self._observed[index]
+    slot.sequence, slot.state = sequence, "pending"
+    self._observedIndex[sequence] = index
+    self._observedCount = self._observedCount + 1
+    self._observedReference[1].message = sequence
+    local accepted, result, uncertain = self._sender:send(frame, self._observedReference, now)
+    if not accepted and uncertain == nil then
+        self._observedIndex[sequence] = nil
+        slot.sequence, slot.state = 0, "free"
+        self._observedCount = self._observedCount - 1
+    elseif (accepted and result ~= sequence) or (uncertain ~= nil and uncertain ~= sequence) then
+        self._failed = true
+        return false, "established_observation_invariant", sequence
+    end
+    if not accepted then
+        if self._sender._failed then self._failed = true end
+        return false, result, uncertain
+    end
+    self._ackDue = false
+    return true, sequence
+end
+
+--- Captures an admitted packet's terminal outcome in its pre-reserved slot.
+--- @param sequence integer Packet sequence from the packet reference.
+--- @param message integer Sequence captured in the packet reference.
+--- @param fragment integer? Fragment index; must be absent.
+--- @param outcome "acked"|"lost" Terminal packet outcome.
+--- @return boolean stored Whether the outcome was retained.
+--- @return string? reason Stable invariant refusal.
+function EstablishedConnection:_observeOutcome(sequence, message, fragment, outcome)
+    local index = self._observedIndex[sequence]
+    local slot = index and self._observed[index]
+    if not slot or slot.state ~= "pending" or slot.sequence ~= message or fragment ~= nil then
+        return false, "established_observation_invariant"
+    end
+    slot.state = outcome
+    return true
+end
+
+--- Consumes one retained application packet outcome, including during terminal cleanup.
+--- @param owner table? Exact channel owner when claimed; defaults to nil.
+--- @return "acked"|"lost"|nil outcome Terminal status, absent when no outcome is ready.
+--- @return integer|string sequence Original packet sequence or stable refusal.
+function EstablishedConnection:pollObserved(owner)
+    if self._closed then return nil, "established_connection_closed" end
+    if self._busy then return nil, "established_connection_in_use" end
+    if self._observedCapacity == 0 then return nil, "established_observation_disabled" end
+    if self._observer ~= owner then return nil, "established_observation_in_use" end
+    for offset = 0, self._observedCapacity - 1 do
+        local index = (self._observedCursor + offset - 1) % self._observedCapacity + 1
+        local slot = self._observed[index]
+        if slot.state == "acked" or slot.state == "lost" then
+            local outcome, sequence = slot.state, slot.sequence
+            self._observedIndex[sequence] = nil
+            slot.sequence, slot.state = 0, "free"
+            self._observedCount = self._observedCount - 1
+            self._observedCursor = index % self._observedCapacity + 1
+            return outcome, sequence
+        end
+    end
+    return nil, "established_observation_empty"
+end
+
 --- Sends an empty authenticated packet when the caller determines a keep-alive is due.
 --- @param now any Finite nondecreasing active-time observation.
 --- @return boolean accepted Whether the complete datagram was locally accepted.
@@ -631,9 +820,12 @@ function EstablishedConnection:_outcomes(now, maximumWork)
             end
             work = work + 1
         else
-            local outcome, _, owner, message, fragment, reason = references:poll()
+            local outcome, sequence, owner, message, fragment, reason = references:poll()
             if outcome then
-                if self._fragmentProgressType and owner == EstablishedConnection._progressOwner then
+                if self._observedCapacity > 0 and owner == EstablishedConnection._observedOwner then
+                    local stored, failure = self:_observeOutcome(sequence, message, fragment, outcome)
+                    if not stored then self._failed = true; return false, failure end
+                elseif self._fragmentProgressType and owner == EstablishedConnection._progressOwner then
                     if fragment ~= nil or message >= self._fragmentFloor then
                         self._failed = true
                         return false, "fragment_progress_invariant"
@@ -750,8 +942,12 @@ function EstablishedConnection:_fail(maximumWork)
             self._pendingOutcome, self._pendingSequence, self._pendingSentAt = nil, nil, nil
             work = work + 1
         else
-            local outcome, _, _, _, _, referenceReason = references:poll()
+            local outcome, sequence, owner, message, fragment, referenceReason = references:poll()
             if outcome then
+                if self._observedCapacity > 0 and owner == EstablishedConnection._observedOwner then
+                    local stored, reason = self:_observeOutcome(sequence, message, fragment, "lost")
+                    if not stored then return false, reason end
+                end
                 work = work + 1
             else
                 if referenceReason ~= "packet_references_empty" then return false, referenceReason end
@@ -775,6 +971,12 @@ function EstablishedConnection:_fail(maximumWork)
                     if not marked then
                         if tracker._freeCount ~= tracker._capacity or references._count ~= 0 then
                             return false, "established_connection_cleanup_invariant"
+                        end
+                        for index = 1, self._observedCapacity do
+                            if self._observed[index].state == "pending" then
+                                self._observed[index].state = "lost"
+                                return true, "pending"
+                            end
                         end
                         return true, "done"
                     end
@@ -987,7 +1189,9 @@ end
 function EstablishedConnection:dispose()
     if self._busy or self._endpoint then error("established_connection_in_use", 2) end
     if not self._reservation then return end
-    if self._pendingOutcome or self._pendingOwner ~= nil then error("established_connection_in_use", 2) end
+    if self._pendingOutcome or self._pendingOwner ~= nil or self._observedCount ~= 0 or self._observer then
+        error("established_connection_in_use", 2)
+    end
     if self._sender._sequence ~= nil or self._sender._tracker._freeCount ~= self._sender._tracker._capacity
         or self._sender._references._count ~= 0 then error("established_connection_in_use", 2) end
     for index = 1, self._ownerCount do
@@ -1013,6 +1217,7 @@ function EstablishedConnection:_retire()
     self._fragmentEnvelope = nil
     self._estimator, self._bindings, self._owners, self._ownerIds, self._reference = nil, nil, nil, nil, nil
     self._sequenced, self._emptyReferences, self._fragmentCompleted = nil, nil, nil
+    self._observed, self._observedIndex, self._observedReference = nil, nil, nil
 end
 
 return EstablishedConnection

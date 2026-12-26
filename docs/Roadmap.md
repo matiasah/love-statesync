@@ -105,6 +105,62 @@ evidence before implementation closure.
   optimization. Each feature must demonstrate async-capable backends, bounded progress,
   explicit pending/failure and non-blocking lifecycle before it ships.
 
+## Implementation status
+
+This is a conservative snapshot of phase status, not a release certification. **In
+progress** means some relevant code or fixtures exist, not that the phase's **Done when**
+gate has passed. **Planned** means the phase as a whole is not implemented. **Provider
+gated** means the remaining work requires a separately qualified provider or external
+environment as well as implementation. **Deferred** means the described investigation
+or capability has no initial support commitment. Evidence links identify existing code,
+fixtures, or explicit support boundaries; they are not claims that tests were run.
+Reconcile each phase against its actual acceptance criteria and record executed results
+before marking it complete.
+
+| Phase | Status | Current evidence and remaining boundary |
+| --- | --- | --- |
+| 0 Scaffolding | In progress | [Local runner](../spec/run.ps1) and [dependency spec](../spec/statesync/LayerDependencies_spec.lua) exist; the complete failure-probe and architecture gate needs current evidence. |
+| 1 Foundation and codec | In progress | [Codec](Codec.md) describes implemented bounded types; complete wire-type/backend and measured allocation gates remain to be established. |
+| 2 Packet layer | In progress | [Packet layer](PacketLayer.md) lists implemented primitives and explicitly excludes complete authenticated bootstrap and session composition. |
+| 3 Schema | In progress | [Schema](Schema.md) documents local declarations and binding; the full manifest and hostile-input gate remain open. |
+| 4 Session and services | In progress | [Server](../src/statesync/Server.lua) and [Client](../src/statesync/Client.lua) exist; full service/chat exchange and admission gates are not established. |
+| 4a Typed events | In progress | [Events](Events.md) describes local dispatch; manifest-defined network exchange and its lifecycle gates remain. |
+| 4b Manual UDP hole punching | Provider gated | [NAT traversal](NatTraversal.md) describes the deterministic controller; real isolated NAT/provider qualification remains. |
+| 4c Session state | In progress | [Session state](SessionState.md) describes local state and views; network binding, reconnect and loss/reordering acceptance remain. |
+| 4d Multiple sessions | In progress | [Multiple sessions](MultiSession.md) describes fixed-group local admission; connection multiplexing and isolated reconnect are not established. |
+| 5 World and operations | In progress | [World](../src/statesync/world/World.lua) and [world specs](../spec/statesync/world/World_spec.lua) exist; full behaviour, lifecycle and integration gates need verification. |
+| 5a Atomic mutation scopes | In progress | [AtomicScope](../src/statesync/world/AtomicScope.lua) exists; the full [atomic contract](Transactions.md) and acceptance gate remain open. |
+| 6 Replication core | In progress | [Replication](Replication.md) describes bounded primitives and the narrower fixed-owner profile; general session baselines, deltas and convergence remain. |
+| 6a Multiple worlds and transfers | In progress | [Worlds](Worlds.md) describes local world owners; networked world transfer, exposure barriers and client transitions remain. |
+| 6b All-world capacity model | Planned | [Phase 6b](#phase-6b-all-world-capacity-model) requires reproducible modeled or measured fixtures and reported budgets. |
+| 6c Shared entity control | In progress | [ControlRegistry](../src/statesync/world/ControlRegistry.lua) has a shared option; session/replication and independent-revocation acceptance still need evidence. |
+| 7 Replication quality | Planned | [Replication](Replication.md) describes planned scope, scheduling, interpolation and general reconnection. |
+| 7a Viewport-aware rates | Planned | [Viewport-aware rates](Replication.md#viewport-aware-attribute-rates) require the phase 7 runtime and measured scheduling evidence. |
+| 8 Resilience | Planned | [Resilience](Resilience.md) specifies audits, recovery and lifecycle gates, not a completed standalone recovery path. |
+| 8a Durable local requests | Provider gated | [Durable operations](DurableOperations.md) requires implementation plus qualified asynchronous storage and crash-boundary evidence. |
+| 9 Spatial hierarchy | In progress | [Transforms](Transforms.md) describes standalone primitives; entity integration and replicated parent motion remain. |
+| 9a Physics body bindings | Provider gated | [Physics](Physics.md) requires implementation and a qualified native LÖVE backend. |
+| 9b Anchored physics spaces | Provider gated | [Physics](Physics.md) and [phase 9b](#phase-9b-anchored-physics-spaces-and-transfers) require qualified native transfer and replication integration. |
+| 9c Cluster physics integration | Provider gated | [Phase 9c](#phase-9c-cluster-physics-integration) depends on native physics and cluster ownership/handoff. |
+| 9p Physics prediction investigation | Planned | [Phase 9p](#phase-9p-physics-prediction-investigation) is an investigation, not a supported physics prediction contract. |
+| 10 File transfer | Planned | [File transfer](FileTransfer.md) and [assets](Assets.md) specify future transfer, authorization and safety work. |
+| 11 Telemetry export | Provider gated | [Logging](Logging.md) and [telemetry](Telemetry.md) describe partial local facilities; real exporter, collector and Prometheus gates remain. |
+| 12 Prediction and lag compensation | Planned | [Phase 12](#phase-12-prediction-and-lag-compensation) requires input history, reconciliation and rewind integration. |
+| 13 Entity-backed content import | Provider gated | [Environments](Maps.md) requires implementation; optional real parsers and native variants also need pinned provider qualification. |
+| 14 Cluster core | Provider gated | [Cluster](Cluster.md) requires general runtime implementation and a proven, qualified durable consensus backend; fixed-owner loopback is not cluster core. |
+| 14a Load-based balancing | Provider gated | [Load balancing](LoadBalancing.md) depends on fenced cluster handoff and real backend evidence. |
+| 14b Cluster event retention | Provider gated | [Phase 14b](#phase-14b-entity-associated-cluster-event-retention) depends on cluster/event integration and the selected retention profile. |
+| 15 Durable cluster membership | Provider gated | [Cluster membership](ClusterMembership.md) requires implemented dynamic membership and qualified durable agreement. |
+| 15a Kubernetes provider | Provider gated | [Kubernetes](KubernetesCluster.md) requires implementation, qualified security providers and an authorized isolated integration environment. |
+| 16 Cluster failover | Provider gated | [Cluster failover](ClusterFailover.md) requires safe recovery implementation, eligible data and qualified backend evidence. |
+| 16a Cross-slot transactions | Provider gated | [Cluster transactions](ClusterTransactions.md) requires strict durable data groups, recovery and model-checking evidence. |
+| 17 Tooling | Planned | [Phase 17](#phase-17-tooling) lists record/replay, threaded transport and related tooling not established by the current demo. |
+
+As a limited current check, on 2026-12-25 the local
+`spec\run.ps1 -Spec spec\statesync\replication` selector passed 23 tests on revision
+`e5e8824`. This exercises replication primitives and the fixed-owner development
+profile; it does not qualify phase 6 or any cluster phase.
+
 ## Phases
 
 ### Phase 0: Scaffolding

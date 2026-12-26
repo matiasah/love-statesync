@@ -1,6 +1,9 @@
 # love-statesync improvement audit
 
-This review covers the current design and documentation only; the README says no library code exists yet. The items below are opportunities to sharpen, prioritize, or redesign planned contracts, not confirmed implementation defects. P1 means higher-impact contract/design work; P2 means useful follow-up. Findings cite the relevant document and section.
+This historical review covered the design and documentation before the library runtime
+was developed. Its original findings are not confirmed defects in the current
+implementation. P1 means higher-impact contract/design work; P2 means useful follow-up.
+For current implementation status, see the [roadmap status matrix](docs/Roadmap.md#implementation-status).
 
 ## Scope, goals, and interfaces
 
@@ -241,8 +244,9 @@ acceptance-evidence path. Item 36 is deliberately deferred: rolling cluster sche
 remain unsupported until a mixed-version compatibility window and its tests are specified.
 Other optional work is phase-gated, not implied to be available in the standalone release.
 
-This closes the documentation/design review only. The initial class bootstrap/harness does
-not implement the state-sync runtime or close all 200 items. The cited tests,
+This closes the documentation/design review only, not implementation of all 200 items.
+The current bounded runtime is narrower than the complete planned state-sync system; see
+the [roadmap status matrix](docs/Roadmap.md#implementation-status). The cited tests,
 benchmarks, and operational checks are acceptance requirements to run as roadmap phases are
 built; missing or unavailable runs must be reported as not run, not passing.
 

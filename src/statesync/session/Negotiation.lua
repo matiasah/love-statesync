@@ -14,6 +14,7 @@ local Schema = require("statesync.schema.Schema")
 --- @field private _schema SyncSchema Frozen schema or cache declaration.
 --- @field private _hash string? Bound schema hash.
 --- @field private _closed boolean Whether negotiation is fenced.
+--- @field private _disposing boolean Whether disposal is already active.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Negotiation = Class.define("SyncNegotiation")
 
@@ -32,6 +33,7 @@ function Negotiation.new(_self, options)
     local owner = setmetatable({
         _schema = options.schema,
         _closed = false,
+        _disposing = false,
     }, Negotiation)
     local admitted = Budget.reserve(options.budget, { items = 1 })
     assert(admitted.ok, "negotiation_capacity_unavailable")
@@ -62,16 +64,18 @@ end
 --- @return boolean disposed Whether cleanup succeeded.
 --- @return string? reason Cleanup reason.
 function Negotiation:dispose()
-    if self._closed then
-        if self._reservation then return false, "negotiation_in_use" end
-        return true
-    end
+    if self._disposing then return false, "negotiation_in_use" end
+    self._disposing = true
     self._closed = true
     if self._reservation then
         local released = pcall(function() assert(self._reservation:release().ok) end)
-        if not released then return false, "negotiation_disposal_failed" end
+        if not released then
+            self._disposing = false
+            return false, "negotiation_disposal_failed"
+        end
         self._reservation = nil
     end
+    self._disposing = false
     return true
 end
 

@@ -139,16 +139,51 @@ For each peer, each entity in scope has a small **view** record.
 - **despawning.** The despawn is on the ordered stream. The net id cannot be reused for this
   peer until it is acknowledged.
 
+`statesync.replication.EntityViews` implements this local identity and lifecycle table
+for one caller-authorized session. Construct it with `{ budget, capacity,
+generationMaximum, exposureMaximum, orderedMaximum }`; the explicit bounds must match
+the selected profile. `reserve(entity, exposure)` returns an ID and generation for a
+live authorized entity. Record an admitted spawn with `queueSpawn(id, generation,
+messageId)`, then pass the **same ordered sender's contiguous acknowledgement horizon**
+to `acknowledge(id, generation, horizon)`. Only a horizon beyond the spawn changes a
+spawning view to alive.
+For a view included in a baseline rather than an entity-stream spawn, the caller may
+instead call `activateBaseline` **only after validating the client's application-level
+baseline acknowledgement**. A transport acknowledgement alone is not sufficient.
+
+Call `leave` when scope ends, including before spawn acknowledgement, and record a later
+message on that same stream with `queueDespawn`. The ID is released only when the
+contiguous horizon passes that despawn. A reserved view whose spawn was definitely never
+issued can instead use `cancelUnissued`. Each assignment consumes a generation, including
+canceled assignments; a slot is retired rather than wrapping at `generationMaximum`.
+The stream's acknowledgement horizon remains monotonic across ID reuse. `get` reads an
+exact active generation, and `getCounts` reports active and reusable IDs.
+
+`dispose` refuses active views. After permanently fencing the delivery path, `abandon`
+explicitly drops its views so cleanup can proceed; it neither cancels queued frames nor
+settles pending change trackers. The caller owns authorization, ordered message encoding,
+the reliable sender, acknowledgement provenance, lifecycle routing, and tracker cleanup.
+This table does not itself send lifecycle messages or implement scope selection.
+
 ## Loss-tolerant deltas
 
 The standalone `statesync.replication.PendingChanges` primitive tracks selected attribute
 slots for one view. Callers mark changes, reserve a packet record with `begin`, commit it
 only after transport acceptance (or cancel it), and resolve authenticated packet outcomes.
+An entity with no attributes may use a zero-slot tracker; it never has pending changes
+and cannot reserve an empty packet. Tracker disposal refuses while a packet reservation
+or an unresolved packet outcome remains.
+`cancelUnissued` also permits reusing a candidate when the caller has verified that no
+connection send issued it. `EstablishedConnection` can optionally retain bounded
+unreliable-packet outcomes for this bookkeeping; the application must reserve before
+encoding, correlate outcomes and drive both owners as described in
+[the packet layer](PacketLayer.md#implemented-established-message-coordinator).
 It retains no entity values and does not implement scope, authorization, encoding, or
 cluster authority. Callers must fence and retire it on visibility or identity changes.
 `World:takeDirtyChanges()` drains coalesced entity-id/attribute-name sets, independently
 of behaviour notifications. These records persist across world ticks, but do not include
-lifecycle events; one future replication owner must fan them out to interested peers.
+lifecycle events. The optional `ReplicationFanout` system can exclusively claim and
+distribute those changes to explicitly registered views, as described below.
 `AttributeCodec` encodes or decodes an ordered selection of schema slots with an explicit
 owner/other/server audience and initial/change phase. It encodes values only: callers must
 bind the slot selection, identity, exposure revision, and recipient authorization to their
@@ -156,7 +191,330 @@ authenticated framing before sending or applying a payload.
 `ReplicaStore` accepts complete initial payloads and subsequent changes for one world
 epoch, validates identities and installed exposure revisions, and orders changes per
 attribute. It does not negotiate or change exposure; an exposure change requires a
-separately coordinated rebaseline. It does not yet install a `client.world`.
+separately coordinated rebaseline.
+`StateRecord` composes those primitives for one exact client state record: a
+profile-width id, generation and exposure revision, one mask bit per client-projected attribute
+(excluding server-only attributes),
+zero padding to the next byte, and the selected encoded values. The tick and world epoch
+are supplied separately by the caller. The caller must authenticate and authorize the
+sender and recipient, agree on the schema and profile, delimit each complete record, and
+provide distinct bounded record and value buffers. The codec is not a packet protocol,
+does not select pending changes or handle lifecycle, and is not connected to the general
+session runtime.
+
+### Bounded world fan-out
+
+Construct `statesync.replication.ReplicationFanout` with a `budget`, `world`,
+`maximumViews`, and optional `workPerUpdate` (default 32). Register each authorized
+entity view with `add(entity, tracker, audience)`, where the tracker is a distinct
+`PendingChanges` instance sized to the entity's resolved attribute count and the
+audience is `"owner"` or `"other"`. A registered tracker is exclusively claimed by its
+fan-out and cannot be registered elsewhere or disposed until removed. Register the
+fan-out using `world:addSystem(fanout)`
+to advance it in the post-simulation phase, or explicitly call `step(maximumWork)`.
+Each pass processes at most the specified number of view/attribute inspections.
+
+The fan-out exclusively owns the world's replication dirty queue: other dirty drains and
+world disposal refuse while it is claimed. It selects only `onChange` attributes visible
+to the supplied audience. Changes made while a snapshot is being processed remain in the
+world for a subsequent pass; an unsuccessful mark retains the snapshot and cursor for
+retry. New views cannot be registered while a snapshot is in progress. A system failure
+causes `World:update` to fail; `fanout:getFailure()` reports the underlying refusal.
+
+The caller must authorize and maintain views, remove a view before retiring its tracker,
+send pending records and settle packet outcomes. Fan-out does not select scope, authenticate
+peers, transfer lifecycle or construct a consistent baseline. On shutdown, finish any
+captured snapshot, remove its world-system registration, and dispose the fan-out before
+the world. Uncaptured changes remain in the world after the claim is released.
+
+### Established connection state sender
+
+`statesync.adapter.ReplicationStateSender` connects already authorized per-view
+`PendingChanges` and `StateRecord` owners to a pre-established connection. Construct it
+with a `budget`, `connection`, unreliable `typeId`, and three distinct borrowed
+`recordWriter`, `valueWriter`, and `bodyWriter` buffers. The selected message's compiled
+codec must accept exactly an authoritative tick and a binary state record. The peers must
+agree on that message format, schema, profile, world epoch and recipient authority
+separately. The connection must enable observed packet outcomes; the sender exclusively
+claims that channel until disposal.
+
+`send(entity, codec, tracker, slots, id, generation, exposure, audience, tick, now)`
+reserves a candidate and the pending-change snapshot before encoding. It emits one
+record in one unreliable datagram and returns `true, sequence`, or
+`false, reason, uncertainSequence?`. An uncertain sequence remains tracked. Call
+`poll()` after advancing the connection to route each observed result to the original
+tracker; loss re-dirties the current values, not the old encoded payload. A failed
+tracker settlement is retained for retry. `recover()` retries an active settlement
+after a sender failure; it does not reopen the sender for new sends.
+
+Keep all borrowed entities, trackers, codecs, buffers and the connection valid as needed.
+After a connection failure, drive its `fail()` cleanup, route all outcomes, then dispose
+the sender before retiring the borrowed connection or trackers. Disposal refuses
+outstanding work and failed accounting cleanup remains retryable. The sender does not
+perform session authentication, select scope or slots, fan out world changes, construct
+a baseline, or automatically receive and apply state.
+
+`statesync.adapter.ReplicationStateReceiver` decodes the matching complete unreliable
+message frame and applies its tick and record to a client with an installed baseline.
+Construct it with `budget`, `client`, `header`, `typeId`, the tick-and-record message
+`codec`, a `stateCodec`, and distinct `bodyReader`, `recordReader`, and `valueReader`.
+`receive(frame)` returns a `Result` containing the number of newer attributes applied;
+malformed or unexpected frames are rejected before state changes. The receiver is bound
+to the exact installed baseline view and refuses frames after that view is replaced or
+disconnected. The caller must pass only frames from the authenticated, authorized session;
+successful parsing does not authenticate a sender or authorize a world. Dispose the
+receiver before retiring its borrowed codecs and readers; failed accounting cleanup is
+retryable.
+
+### Staging a client baseline
+
+`statesync.replication.BaselineSnapshot` captures caller-selected entities at a single
+world boundary using copy-on-write and bounded record-at-a-time encoding. Construct it
+with a `budget`, authoritative `world`, matching `BaselineRecord` `codec`, distinct
+`writer` and `valueWriter`, entity `capacity`, `maximumBytes`, optional
+`maximumValueItems`, and boundary `tick`. The default item limit is the entity capacity
+times the schema's maximum field count; set a larger bound for composite values.
+Call `add(entity, id, generation, exposure, audience)` for each authorized entity,
+register catch-up tracking, and call `begin()` at that tick's boundary. Only one
+snapshot can pin a world at once. Call `step(maximumWork)` until it returns `ready`;
+only then does `get(index)` expose a complete immutable record. The selected entities
+may change or despawn during capture. A selected entity that died before `begin`,
+insufficient capacity, or any encoding failure rejects the snapshot.
+
+Selecting an entity detaches its validated value trees from prior input/read aliases and
+reserves value ownership in the world's budget until that entity is retired. Thereafter
+its composite reads and writes copy values, including after the snapshot is disposed.
+The snapshot holds the world claim from the first selection through capture or disposal.
+Native values require writers configured for their selected integer representation.
+The snapshot does not choose scope or authority, establish the tick, or coordinate
+lifecycle and catch-up traffic. The caller
+must register per-view change tracking before `begin` and deliver later state and
+lifecycle updates with appropriate ticks. Dispose the snapshot to release its reservation.
+`ReplicationBaselineSender:sendSnapshot(snapshot, index, now, deadline)` enqueues one
+captured record only when it uses the sender's exact codec. `send` still reads a live
+entity and requires separately coordinated consistency.
+
+`BaselineCoordinator:new({ budget, session, snapshot, fanout, trackers })` captures the
+selected snapshot entries and one distinct, fresh `PendingChanges` tracker per entry. For a
+caller-authorized open session in the same world, `begin()` registers all catch-up
+views before pinning the snapshot; a registration failure rolls back prior registrations.
+`step(maximumWork)` advances capture and checks the session even after capture is ready;
+it fences further progress if the session closes, detaches, resumes, or changes worlds,
+even when detach and resume happen between checks. Registrations remain
+active after capture for later state delivery, so the caller must keep checking session
+lifecycle and stop delivery before cleanup. `dispose()` removes the registrations and
+releases its accounting, with retryable cleanup. It borrows
+all supplied owners: dispose the snapshot separately, including after interrupted
+capture. The caller still establishes authorization, the tick, lifecycle messages and
+network delivery; the coordinator does not authenticate sessions or route packets.
+
+For an already admitted local session, `BaselineCoordinatorSystem:new({ budget, server,
+coordinator, workPerTick?, sender?, clock?, deliveryTimeout?, applicationTimeout?,
+views?, stateSender?, stateCodec? })`
+exclusively borrows a preparing coordinator. Register its
+fan-out as a world system and the adapter as a server system. At the snapshot's declared
+tick, the adapter checks server membership and the fan-out registration, begins the
+boundary after world systems, and processes up to `workPerTick` capture or enqueue
+operations or state-slot inspections per server tick (default 32). With an optional caller-authorized
+`ReplicationBaselineSender`, a `GuardedClock` and a positive `deliveryTimeout` are
+also required. The adapter exclusively borrows the sender and enqueues the completed
+snapshot in order. It retries bounded reliable-window, byte and payload-capacity
+backpressure until the transfer deadline; the same deadline also bounds waiting for
+acknowledgement. Other failures stop the system.
+`getTransferStatus()` returns the status, queued count, total and any backpressure
+reason. `queued` means admitted locally, **not** received or acknowledged. After the
+reliable sender's contiguous acknowledgement horizon passes the last baseline record,
+the next server tick reports `acknowledged`. This confirms transport acknowledgement,
+not client-side application or catch-up completion; earlier unrelated records on the
+same sender can delay it. The caller must drive the established connection with the
+same clock, either directly or through `EstablishedEndpointSystem` before world ticks,
+handle delivery outcomes,
+and ensure that its authorized peer matches the session. A missed boundary, inactive
+session, removed fan-out, delivery timeout, or capture failure fails the server-system
+update; `getFailure()` exposes the reason. Remove the server registration before
+disposing the adapter, then dispose the coordinator and snapshot. If the session becomes
+inactive or the transfer fails, stop and retire the affected delivery path before driving
+the connection again: already queued records are not automatically canceled.
+
+Set `applicationTimeout` to a positive number of active-time seconds to require an
+application-confirmation barrier. After the complete baseline has been queued, the
+caller may invoke `confirmBaselineApplied()` only after validating an application-level
+acknowledgement for this exact session attachment and baseline; the adapter does not
+authenticate, receive or correlate that acknowledgement. State scheduling waits until
+both this confirmation and the reliable acknowledgement horizon are satisfied.
+`getConfirmationStatus()` returns `disabled`, `waiting`, or `confirmed`. The confirmation
+deadline starts when the scheduler observes transport acknowledgement; a missing or
+late confirmation fails the system. Delivery acknowledgement first observed at or after
+the delivery deadline also fails, even if the underlying horizon has advanced. With no
+`applicationTimeout`, the existing transport-only scheduling behavior remains available.
+Optionally supply `views`, an `EntityViews` table with a matching unissued reservation for
+each selected entity. The adapter activates those exact views only when confirmation is
+validated. It checks that a view remains alive before and after callback-driven state
+sends and fails rather than sending further state when a view is revoked or replaced.
+This does not schedule lifecycle messages: the caller must fence the affected delivery
+path and perform ordered despawn and cleanup when a view leaves or an entity dies.
+
+Optionally supply a caller-authorized `ReplicationStateSender` on the same connection and
+a matching-schema `StateRecord` codec. Both are required together with the baseline sender,
+and `workPerTick` must be at least two. Once the baseline's contiguous acknowledgement
+horizon passes, the adapter round-robins selected views and their attribute slots, sends
+one pending attribute per state record, and routes observed acknowledgements and losses
+back to the tracker. `getStateStatus()` reports `waiting`, `active`, `blocked` with its
+capacity reason, or `disabled`. State sends can fail explicitly if a single attribute
+does not fit the selected message profile. A despawned selected entity fails the system;
+this is not lifecycle replication. Before disposing the coordinator or trackers, remove
+and dispose the system, then settle any outstanding state outcomes through the released
+state sender. The caller remains responsible for authorization, network admission,
+authentication, lifecycle and client-side baseline completion signaling.
+
+`statesync.replication.BaselineRecord` encodes one complete entity using selected
+id, generation, exposure and class-id widths, followed by canonical zero padding and
+the initial values visible to the caller-selected audience. Its class id is the
+one-based class position in the agreed schema projection; `EntityCatalogReader`
+preserves the catalog's class order. Construct the encoder and decoder with their
+respective frozen schemas and the same profile. `encode(entity, id, generation,
+exposure, audience, writer, valueWriter)` returns one complete record;
+`stage(receiver, audience, bytes, reader, valueReader)` stages it in a receiver using
+the receiver's schema. Each pair of borrowed buffers must be distinct.
+
+The caller authenticates and authorizes the source, recipient audience, schema,
+profile and baseline boundary, delimits records, and establishes the world epoch and
+baseline tick. The audience is not carried by the record. A malformed record fences
+the receiver rather than allowing a partial baseline to publish. The catalog and
+record are local primitives, not a handshake, transport protocol or proof that
+the full entity contract was negotiated.
+
+`statesync.replication.BaselineReceiver` stages a fixed number of authorized entities in
+an isolated `ReplicaStore`. Construct it with `tryNew({ budget, schema, capacity,
+worldEpoch, tick, expectedEntities })`. The schema must be frozen; `capacity` bounds the
+network id, and `expectedEntities` is the exact baseline count. Before accepting any
+entity, the receiver reserves conservative item, decoded-value byte and reservation-handle
+capacity for the complete store. `maximumLiveEntities` defaults to `expectedEntities` and
+may be increased up to `capacity` to admit entities spawned during catch-up. The charge
+includes one item per possible network id for lifecycle tick history and twice the largest
+client-visible encoded class size per admitted live entity for retained and replacement decoded values. Existing
+mirrors, transport buffers, the borrowed decoder and catch-up work require separate
+admission. These are logical bounds, not heap measurements.
+
+Call `add(id, generation, exposure, entityClass, audience, slots, reader, bytes)` once
+per entity. `audience` is `"owner"` or `"other"`; the caller must authorize the
+identity, class, visibility revision and audience. Each payload must contain every
+visible initial attribute. A malformed record, duplicate id or excess entity fences the
+whole baseline; no partial store is exposed.
+
+To retain concurrent attribute changes, set `maximumCatchupChanges` (up to 1,024) and
+`maximumCatchupBytes` (up to 262,144); both default to zero. Construction reserves
+`maximumCatchupChanges * (11 + maximumFields)` additional items and
+`maximumCatchupBytes` bytes before accepting any change. Call `enqueueChange(epoch,
+id, generation, exposure, tick, slots, bytes)` only after authorizing the sender,
+identity, epoch and exposure. It copies the slot list and retains the immutable payload.
+Invalid input or an exhausted limit fails the whole baseline rather than silently
+discarding a change. The same record and byte limits apply to `enqueueSpawn(epoch, id,
+generation, exposure, tick, entityClass, audience, slots, bytes)` and
+`enqueueDespawn(epoch, id, generation, exposure, tick)`. Lifecycle ticks must be later
+than the baseline tick and nondecreasing for each id; a reused id requires a newer
+generation. The caller must authorize every record and preserve lifecycle ordering relative
+to its changes. A change delivered before its spawn or after its despawn fails the attempt,
+so the caller must reorder or restart rather than publish an incomplete result. Exposure
+changes for the same generation are not buffered.
+`enqueueStateRecord(codec, epoch, tick, bytes)` instead buffers one complete encoded
+state record under the same limits; retain its codec through catch-up. Supply a second,
+distinct reader as `step(reader, maximumWork, valueReader)` while such records remain.
+An absent or aliased second reader is rejected before the batch advances.
+
+After publication, `BaselineReceiver:applySpawn(epoch, id, generation, exposure, tick,
+entityClass, audience, slots, reader, bytes)` and `applyDespawn(epoch, id, generation,
+exposure, tick)` apply authorized ordered lifecycle changes to the same bounded store.
+`maximumLiveEntities` also limits these live replicas. The caller must authenticate and
+authorize every record and preserve ordering; malformed or refused records are reported
+to the caller, which must not silently skip an authoritative lifecycle event. An
+unexpected partial failure fences the receiver. A client with a joined baseline can
+instead call `Client:applyReplicaSpawn(id, generation, exposure, tick, entityClass,
+audience, slots, reader, bytes)` and `Client:applyReplicaDespawn(id, generation,
+exposure, tick)` without accessing its mutable store. These local methods provide
+neither message framing nor transport authentication.
+`BaselineRecord:applySpawn(receiver, tick, audience, bytes, reader, valueReader)`
+decodes the existing profile-bound entity record for a published receiver.
+`BaselineRecord:encodeDespawn(id, generation, exposure, writer)` and
+`BaselineRecord:applyDespawn(receiver, tick, bytes, reader)` encode and apply the exact
+profile-bound despawn identity. A malformed or refused ordered lifecycle record fences
+the receiver so the event cannot be silently skipped; the caller still authenticates,
+orders and routes that record.
+
+`ReplicationBaselineSender` encodes caller-selected authorized entities and enqueues them
+on an established ordered connection; the connection retains delivery obligations.
+An unexpected sender failure fences further sends because admission may be uncertain.
+`ReplicationBaselineReceiver` stages complete baseline records from an already-authorized
+ordered established-message stream. Configure the exact message type, stream, first
+message ID, single-record message codec and authorized audience. Pass frames delivered
+in order by the connection to `receive(frame)`, then release their delivery leases. The
+receiver verifies the selected framing and consecutive IDs and fences the baseline on
+malformed or unexpected frames. Its audience is fixed: callers must separately coordinate
+recipient authorization and records with different audiences. These adapters do not
+negotiate a schema, authenticate a peer, select entities or create the baseline boundary.
+The sender reads each entity when `send` is called; the caller must supply a consistent
+baseline snapshot and coordinate concurrent state and lifecycle updates.
+
+`finish()` returns `baseline_incomplete` until the exact entity count is staged. The
+caller must establish its lifecycle catch-up boundary before calling it: `finish()` seals
+lifecycle and decoded-change admission and returns `baseline_catchup_pending` if records
+or unused pre-admitted handles remain. Encoded state records can still be queued while
+catch-up is pending; processed queue slots are reused within the same finite limits.
+Process at most 32 records or unused handles per call with `step(reader, maximumWork)`
+until it returns `"ready"`; the borrowed reader
+must remain independently budgeted. Identity, exposure, visibility, payload and
+per-attribute tick checks occur during application. A malformed or mismatched change
+fails the baseline; no staged store is exposed. The caller must separately retain or
+handle lifecycle and decoded-change messages arriving after the boundary.
+
+Once ready, `getStore()` borrows the complete store. It can hold at most
+`maximumLiveEntities` live records; a larger scope requires a new admission. Subsequent
+spawns remain subject to the budget's global reservation limits. Dispose the
+receiver, not the borrowed store, to retire its records and release the schema and
+budget reservations. Cleanup fences reentrant disposal; if it reports a failure, retry
+`dispose()` after resolving the underlying release error.
+
+For local integration, `client:joinBaseline(identity, receiver)` installs a completed
+baseline as a single-session `client.world`. The client and receiver must share the same
+schema object; the caller retains the receiver and must keep it open until disconnect.
+The view provides `get(id, generation, name)` and `getEpoch()` but no mutation methods.
+Disconnect and client disposal fence the view, including retained references. If the view's
+accounting or owned-transport cleanup fails, retry disconnect before reconnecting. A
+successful disconnect closes and clears the old sessions; a subsequent connection can
+install another completed baseline as a fresh view. Borrowed transports remain open and
+already-bound transports are not rebound. This path does not support group admission or
+in-place rebaseline.
+After installation, `client:applyStateRecord(codec, tick, bytes, reader, valueReader)`
+applies one complete caller-authenticated `StateRecord` to that view without exposing
+the mutable store. It returns a result containing the number of newer attributes applied.
+The caller still validates the sender, packet tick, framing, audience and session.
+
+For an already established, caller-authorized message path,
+`ReplicationStateReceiver:new` also accepts `baseline = receiver` while the client is
+connecting. Complete state frames are then queued in that baseline's configured catch-up
+capacity and return `"queued"`, including while catch-up is being drained. A full buffer
+or an invalid frame fails the baseline instead of silently losing an accepted frame. Once catch-up is complete,
+the adapter applies newer frames to the ready baseline even before installation. After
+`joinBaseline`, it automatically switches to the exact installed view; `activate()` can
+also make that switch explicitly. A disconnect or different connection attempt fences
+the staging receiver. This adapter does not transport baseline or lifecycle records;
+the caller must still coordinate their ordering and handle bounded-capacity failures.
+
+```lua
+-- The caller has already authorized, staged and finished this receiver.
+local joined = client:joinBaseline(nil, receiver)
+assert(joined.ok, joined.error)
+local value, reason = client.world:get(networkId, generation, "position")
+assert(not reason, reason)
+-- Keep receiver open while the client uses the view; disconnect before retiring it.
+assert(client:disconnect().ok)
+assert(receiver:dispose())
+```
+
+This is a local staging and installation path, **not** a network baseline protocol. It
+does not authenticate records, assemble fragments, establish a catch-up boundary or
+authorize later updates. The eventual replication owner must perform those steps and keep
+the receiver alive for as long as its store is in use.
 
 State is not sent reliably. Instead the server remembers what each packet carried and reacts
 to the connection's notifications (the Tribes and Unreal approach).

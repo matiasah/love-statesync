@@ -1,8 +1,9 @@
 # Overview
 
-> **Status: implementation started; feature design remains the target.** The class
-> bootstrap and initial local harness exist, not the state-sync runtime. This document
-> states the intended capabilities; see [Roadmap](Roadmap.md) for implementation order.
+> **Status: implementation started; feature design remains the target.** Local runtime
+> owners and a bounded fixed-owner loopback replica profile exist; the general session
+> and replication runtime remains planned. See the [roadmap status](Roadmap.md#implementation-status)
+> and [fixed-owner profile](FixedReplicaRuntime.md).
 
 love-statesync is a planned state-synchronization library for [LÖVE](https://love2d.org/) 11.x
 games (Lua 5.1 / LuaJIT). A server hosts worlds of typed entities. Clients receive a compact,

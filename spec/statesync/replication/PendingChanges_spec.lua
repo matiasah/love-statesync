@@ -56,6 +56,23 @@ describe("PendingChanges", function()
         assert.same({ 1 }, changes:pending())
     end)
 
+    --- Only a verified unissued candidate can be reused after a canceled reservation.
+    --- @return nil
+    it("reuses a verified unissued sequence without reviving an earlier sequence", function()
+        assert.is_true(changes:mark(1))
+        assert.is_true(changes:begin(3, { 1 }))
+        assert.is_true(changes:commit(3))
+        assert.is_true(changes:mark(1))
+        assert.is_true(changes:begin(4, { 1 }))
+        assert.is_true(changes:cancelUnissued(4))
+        assert.same({ false, "invalid_packet_sequence" }, { changes:begin(3, { 1 }) })
+        assert.is_true(changes:begin(4, { 1 }))
+        assert.is_true(changes:cancel(4))
+        assert.same({ false, "invalid_packet_sequence" }, { changes:begin(4, { 1 }) })
+        assert.is_true(changes:resolve(3, "acked"))
+        assert.same({ 1 }, changes:pending())
+    end)
+
     --- A later acknowledged send makes an earlier loss obsolete.
     --- @return nil
     it("handles acknowledgement before an older packet loss", function()
@@ -87,5 +104,19 @@ describe("PendingChanges", function()
         assert.is_true(changes:resolve(1, "acked"))
         assert.is_true(changes:begin(3, { 3 }))
         assert.is_true(changes:commit(3))
+        assert.is_true(changes:resolve(2, "acked"))
+        assert.is_true(changes:resolve(3, "acked"))
+    end)
+
+    --- Packet reservations and outcomes must settle before the tracker can retire.
+    --- @return nil
+    it("refuses retirement while packet ownership is outstanding", function()
+        assert.is_true(changes:mark(1))
+        assert.is_true(changes:begin(1, { 1 }))
+        assert.same({ false, "pending_changes_in_use" }, { changes:dispose() })
+        assert.is_true(changes:commit(1))
+        assert.same({ false, "pending_changes_in_use" }, { changes:dispose() })
+        assert.is_true(changes:resolve(1, "lost"))
+        assert.same({ 1 }, changes:pending())
     end)
 end)

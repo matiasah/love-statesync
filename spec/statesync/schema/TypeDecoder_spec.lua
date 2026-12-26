@@ -96,6 +96,24 @@ describe("TypeDecoder", function()
         assert.is_true(decoder:abort())
     end)
 
+    --- Short descriptors admit only the nodes that can fit in their encoding.
+    --- @return nil
+    it("decodes a nested descriptor within a modest item budget", function()
+        local small = Budget:new({ limits = Limits:new({ items = 512, bytes = 4096 }) })
+        local limited = TypeDecoder:new({ budget = small, maximumNodes = 256 })
+        local signature = T.optional(T.uint8):getSignature()
+        assert.is_true(limited:begin(signature))
+        local state = "pending"
+        while state == "pending" do state = limited:step(1) end
+        assert.equals("ready", state)
+        local result, lease = limited:take()
+        assert.equals(signature, result:getSignature())
+        assert.is_true(lease:release().ok)
+        limited:dispose()
+        assert.equals(0, small:getActiveReservations())
+        assert.is_true(small:dispose().ok)
+    end)
+
     --- Invalid coordinates neither reserve output nor begin parsing.
     --- @return nil
     it("rejects malformed descriptor slices before admission", function()

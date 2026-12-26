@@ -1,6 +1,7 @@
 --- Represents one live entity instance inside an authoritative world.
 
 local Class = require("statesync.core.Class")
+local ValueCopy = require("statesync.core.ValueCopy")
 local NoopTransform = require("statesync.core.NoopTransform")
 local BehaviourContext = require("statesync.world.BehaviourContext")
 
@@ -18,6 +19,8 @@ local BehaviourContext = require("statesync.world.BehaviourContext")
 --- @field readonly owner any? Optional authority owner.
 --- @field readonly transform SyncNoopTransform Shared no-op transform.
 --- @field private _values table<string, any> Mutable authority attribute values.
+--- @field private _valueReservation SyncReservation? Owned composite-value accounting.
+--- @field private _valuesOwned boolean? Whether nested values have been detached from callers.
 --- @field private _alive boolean Whether this handle is live.
 --- @field private _behaviours table<string, table> Active local behaviour instances.
 --- @diagnostic disable-next-line: assign-type-mismatch
@@ -56,7 +59,16 @@ end
 --- @return string? reason Unknown or dead attribute reason.
 function Entity:get(name)
     if not self._alive then return nil, "entity_dead" end
-    if type(name) ~= "string" or self._values[name] == nil then return nil, "unknown_entity_attribute" end
+    if type(name) ~= "string" then return nil, "unknown_entity_attribute" end
+    if self._values[name] == nil then
+        local resolved = self.class._resolved
+        if not resolved then return nil, "entity_class_not_frozen" end
+        for index = 1, resolved.count do
+            if resolved.names[index] == name then return nil end
+        end
+        return nil, "unknown_entity_attribute"
+    end
+    if self._valuesOwned or self._valueReservation then return ValueCopy.copy(self._values[name]) end
     return self._values[name]
 end
 
@@ -75,7 +87,8 @@ function Entity:set(name, value)
             local measured = resolved.types[index]:measure(value, 0)
             if not measured then return false, "invalid_entity_attribute" end
             local changed = self._values[name] ~= value
-            self._values[name] = value
+            if changed then self.world:_beforeSnapshotMutation(self) end
+            self._values[name] = self._valueReservation and ValueCopy.copy(value) or value
             if changed then self.world:_markDirty(self, name) end
             return true
         end

@@ -9,7 +9,7 @@ local allowed = {
     traversal = { core = true, telemetry = true, transport = true, connection = true, codec = true },
     schema = { core = true, codec = true },
     world = { core = true, telemetry = true, schema = true, codec = true },
-    session = { core = true, telemetry = true, connection = true, transport = true, schema = true, codec = true, world = true },
+    session = { core = true, telemetry = true, connection = true, transport = true, schema = true, codec = true },
     event = { core = true, telemetry = true, session = true, schema = true, codec = true },
     replication = { core = true, telemetry = true, session = true, world = true, schema = true, codec = true },
     prediction = { core = true, telemetry = true, session = true, world = true, schema = true, codec = true, replication = true },
@@ -51,10 +51,18 @@ describe("Layer dependencies", function()
             local source = assert(love.filesystem.read(path))
             local owner = path:match("^statesync/([^/]+)/")
             for imported in source:gmatch("require%s*%(%s*['\"]([^'\"]+)['\"]%s*%)") do
+                assert.is_false(imported == "statesync.Class"
+                    or imported == "statesync.session.Server"
+                    or imported == "statesync.session.Client",
+                    path .. " must import the canonical module instead of " .. imported)
                 local dependency = imported:match("^statesync%.([^%.]+)%.")
                 if dependency and dependency ~= owner and owner ~= "adapter" and owner then
                     assert.is_true(allowed[owner] and allowed[owner][dependency] == true,
                         path .. " may not require " .. imported)
+                end
+                local root = imported:match("^statesync%.([^%.]+)$")
+                if owner and owner ~= "adapter" and (root or imported == "statesync") then
+                    assert.is_true(false, path .. " may not require " .. imported)
                 end
                 if imported == "ffi" then
                     assert.is_truthy(path:match("^statesync/codec/backend/"), path)

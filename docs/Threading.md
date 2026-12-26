@@ -1,6 +1,7 @@
 # Threading and worker plan
 
-> **Status: plan.** No library or workers exist yet. This is an implementation and
+> **Status: plan.** The threaded transport and worker runtime described here are not
+> implemented. This is an implementation and
 > verification plan, not a claim that threading improves performance or prevents attacks.
 
 Use the single-threaded implementation as the baseline. Add a small number of

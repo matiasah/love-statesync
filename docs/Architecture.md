@@ -1,7 +1,8 @@
 # Architecture
 
-> **Status: plan.** This is the intended structure. Module names are targets, not existing
-> files.
+> **Status: target architecture; implementation is partial.** The diagram includes
+> both existing modules and planned components. See the
+> [roadmap status](Roadmap.md#implementation-status) for current boundaries.
 
 love-statesync is a stack of layers. Each layer exposes a small interface upward, observes
 the layer below through events, and knows nothing about the layers above it.
@@ -95,6 +96,13 @@ A standalone server with one default world is the baseline. Multiple worlds are 
 capability and do not require clustering or STI. Everything marked optional is a separate
 module that the layers below it never require, and that is not loaded unless it is asked for.
 
+The current `Server` and `Client` composition roots live at `src/statesync/Server.lua`
+and `src/statesync/Client.lua`. The facade imports the class bootstrap directly from
+`statesync.core.Class`.
+The partial `require("statesync")` facade exposes these roots and the existing class,
+budget, limits, schema and wire-type declarations. Network session negotiation,
+automatic replication and the remaining facade APIs are still planned.
+
 | Part | Loaded when | Document |
 | --- | --- | --- |
 | Foundation, codec, transport, connection, schema, session, world, replication | Always | this document |
@@ -167,7 +175,7 @@ Rules, enforced by `spec/statesync/LayerDependencies_spec.lua` (see [Testing](Te
 | `traversal/` | `connection/`, `transport/`, `core/`, `telemetry/`; no direct socket or LÖVE imports |
 | `schema/` | `codec/`, `core/` |
 | `world/` | `schema/`, `codec/`, `core/`, `telemetry/` |
-| `session/` | `connection/`, `schema/`, `codec/`, `core/`, `telemetry/` |
+| `session/` | `connection/`, `transport/`, `schema/`, `codec/`, `core/`, `telemetry/` |
 | `event/` | `session/`, `schema/`, `codec/`, `core/`, `telemetry/`; never `world/` |
 | `replication/` | `session/`, `world/`, `schema/`, `codec/`, `core/`, `telemetry/` |
 | `prediction/` | `replication/` and everything it may require |

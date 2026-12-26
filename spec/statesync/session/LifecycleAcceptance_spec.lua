@@ -82,4 +82,33 @@ describe("L3 lifecycle acceptance", function()
         assert.equals("ok", receipt.result.value)
         assert.is_true(requests:dispose())
     end)
+
+    --- Pending requests and retained receipts share finite capacity until explicitly taken.
+    --- @return nil
+    it("bounds and retires local request receipts", function()
+        local requests = OperationRequest:new({ budget = budget, maximumRequests = 2, coalesce = true })
+        local operation, receiver = {}, {}
+        local first = requests:submit(operation, receiver, { "first" }).value
+        local second = requests:submit(operation, receiver, { "second" }).value
+        assert.equals(first, requests:submit(operation, receiver, { "first" }).value)
+        assert.equals("operation_request_overflow",
+            requests:submit(operation, receiver, { "third" }).error)
+        local confirmed = requests:confirm(first, Result.success("done"))
+        assert.is_true(confirmed.ok)
+        assert.equals("operation_request_overflow",
+            requests:submit(operation, receiver, { "third" }).error)
+        local taken = requests:take(first)
+        assert.equals(confirmed.value, taken)
+        assert.is_nil(requests:get(first))
+        local missing, reason = requests:take(first)
+        assert.is_nil(missing)
+        assert.equals("operation_receipt_not_found", reason)
+        local third = requests:submit(operation, receiver, { "third" })
+        assert.is_true(third.ok)
+        assert.is_true(third.value > second)
+        assert.is_true(requests:dispose())
+        local closed, closedReason = requests:take(first)
+        assert.is_nil(closed)
+        assert.equals("operation_request_closed", closedReason)
+    end)
 end)

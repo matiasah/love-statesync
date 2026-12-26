@@ -32,7 +32,7 @@ def visible_lines(text):
 def check():
     files = [
         path for path in ROOT.rglob("*.md")
-        if not any(part in {".git", ".luarocks", "lua_modules"} for part in path.parts)
+        if not any(part in {".git", ".luarocks", "lua_modules", "graphify-out"} for part in path.parts)
     ]
     documents = {path: path.read_text(encoding="utf-8") for path in files}
     anchors = {}

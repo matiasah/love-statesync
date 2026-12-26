@@ -2,6 +2,7 @@
 
 local Class = require("statesync.core.Class")
 local Result = require("statesync.core.Result")
+local ValueCopy = require("statesync.core.ValueCopy")
 
 --- @class SyncAtomicScope
 --- @field private _world SyncWorld Owning world.
@@ -10,8 +11,10 @@ local Result = require("statesync.core.Result")
 --- @field private _hooks table<integer, table> Deferred post-commit hooks.
 --- @field private _closed boolean Whether the scope has closed.
 --- @field private _committed boolean Whether staged writes committed.
+--- @field private _nil table Sentinel for explicit nullable values.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local AtomicScope = Class.define("SyncAtomicScope")
+AtomicScope._nil = {}
 
 --- Constructs an open mutation scope.
 --- @param _self SyncAtomicScope Unused receiver.
@@ -38,10 +41,6 @@ end
 function AtomicScope:set(entity, name, value)
     if self._closed then return false, "atomic_scope_closed" end
     if not entity or not entity:isAlive() then return false, "entity_gone" end
-    self._before[entity.id] = self._before[entity.id] or {}
-    if self._before[entity.id][name] == nil then
-        self._before[entity.id][name] = entity._values[name]
-    end
     local resolved = entity.class._resolved
     if not resolved then return false, "entity_class_not_frozen" end
     local found = false
@@ -54,8 +53,13 @@ function AtomicScope:set(entity, name, value)
         end
     end
     if not found then return false, "unknown_entity_attribute" end
+    self._before[entity.id] = self._before[entity.id] or {}
+    if self._before[entity.id][name] == nil then
+        local previous = entity._values[name]
+        self._before[entity.id][name] = previous == nil and AtomicScope._nil or previous
+    end
     self._writes[entity.id] = self._writes[entity.id] or {}
-    self._writes[entity.id][name] = value
+    self._writes[entity.id][name] = value == nil and AtomicScope._nil or value
     return true
 end
 
@@ -82,6 +86,7 @@ function AtomicScope:commit()
             return Result.failure("entity_gone")
         end
         for name, value in next, values do
+            if value == AtomicScope._nil then value = nil end
             local accepted, reason = entity:set(name, value)
             if not accepted then
                 self:_rollback()
@@ -111,7 +116,11 @@ function AtomicScope:_rollback()
     for entityId, values in next, self._before do
         local entity = self._world.entities:get(entityId)
         if entity then
-            for name, value in next, values do entity._values[name] = value end
+            self._world:_beforeSnapshotMutation(entity)
+            for name, value in next, values do
+                if value == AtomicScope._nil then value = nil end
+                entity._values[name] = entity._valuesOwned and ValueCopy.copy(value) or value
+            end
         end
     end
 end

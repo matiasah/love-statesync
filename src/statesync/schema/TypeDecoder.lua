@@ -142,8 +142,10 @@ function TypeDecoder:beginSlice(bytes, offset, length)
         return false, "invalid_type_descriptor"
     end
     self._busy = true
+    -- Each node occupies at least its own version and kind bytes.
+    local nodes = math.min(self._maximumNodes, math.floor(length / 2))
     local called, admitted = pcall(Budget.reserve, self._budget, {
-        items = 64 + self._maximumNodes * 16 + length * 4,
+        items = 64 + nodes * 16 + length * 4,
         bytes = length * (Limits.bootstrap():get("codecTypeDepth") + 3),
     })
     if not called then self._busy = false; error(admitted, 0) end

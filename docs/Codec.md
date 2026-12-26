@@ -1289,8 +1289,9 @@ if not result.ok then
 end
 ```
 
-The `statesync` facade and `Format:compile()` convenience in this sketch remain planned;
-the format, `FormatCompiler` and direct module reader/writer APIs are implemented. Game code
+The complete `statesync` facade (including reader and writer exports) and
+`Format:compile()` convenience in this sketch remain planned; the format,
+`FormatCompiler` and direct module reader/writer APIs are implemented. Game code
 rarely touches this layer directly. Formats are derived from attribute/operation
 declarations; see [Schema](Schema.md).
 

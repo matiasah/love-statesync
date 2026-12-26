@@ -772,6 +772,26 @@ reinterpret an unqualified message as another session. See [Multiple sessions](M
 
 ## Handshake
 
+The current low-level `Connection` owner applies its configured timeout from the start
+of the attempt through both requesting and responding, including late challenge and
+accept transitions. `Handshake` checks a client's echoed challenge, selected version,
+capability bitmap, and numeric profile against its staged offer; an identical duplicate
+accept is idempotent. It owns bounded, detached transcript records, but they are not
+authenticated and do not validate field-specific ranges or the complete profile.
+These owners do not implement the bootstrap wire exchange or authenticate a
+server-side response; the following protocol remains the target contract.
+
+The low-level client `Handshake:beginRequest(offer, hello)` accepts `protocolId`,
+`minimumVersion`, `maximumVersion`, a 32-bit `capabilities` bitmap, and a dense
+`profile` array of 1–32 `{ minimum, maximum, ceiling, required? }` numeric records.
+`required` defaults to zero. `accept(selection, routingToken)` takes a 32-bit
+`features` bitmap and the same number of `{ width, ceiling }` selected `slots`. Each
+choice must fit the original offer and its local requirement. This checks numeric
+constraints only; callers must still validate version-specific slot meanings, security
+policy, and the authenticated negotiation transcript. Server-side acceptance requires
+the caller to validate the peer offer and selected profile. Each handshake reserves
+385 items and 2,800 bytes; it does not send packets.
+
 The handshake is stateless on the server until the client proves it can receive at its
 claimed address. It follows the cookie pattern used by Quake 3, DTLS, and netcode.
 Protected admission requires an injected vetted MAC and secure-random provider; fail startup
@@ -1645,6 +1665,11 @@ control types; automatic negotiation is not implemented.
 Set `cleanupReceive = true` to make terminal `fail` also drive the packet receiver's
 bounded receive cleanup. The default is `false`, leaving those borrowed obligations to
 the caller as before. Transferred application leases remain the consumer's responsibility.
+Set `maximumObservedPackets` to a positive number no greater than the packet tracker's
+capacity to retain application-visible unreliable packet outcomes. This reserves
+`4 + 4 * maximumObservedPackets` additional items and a connection-local reference owner
+one below the largest allowed owner identity; reliable bindings cannot use that owner.
+The option defaults to zero.
 
 | Method | Implemented contract |
 | --- | --- |
@@ -1652,12 +1677,28 @@ the caller as before. Transferred application leases remain the consumer's respo
 | `enqueueFragmented(typeId, block, now)` | Validate a fresh caller-created `ReliableBlock` containing the encoded body, its fragment geometry and complete datagram size; then take ownership and allocate parent and non-reused block IDs. The body plus its encoded message header must fit the 262,144-byte complete-frame limit. Failed admission leaves the block with its caller. |
 | `getFragmentRetirementFloor()` | With `fragmentWindow` enabled, return the first outgoing block ID not yet fully acknowledged, or one past the last issued ID when all are complete. Returns `nil, reason` if tracking is disabled or the connection is unavailable. |
 | `send(typeId, body, now)` | Validate and immediately submit one unreliable/sequenced frame. Returns `true, id` for sequenced, `true` for unreliable, or `false, reason`; these modes are not retained for retries. |
+| `getNextPacketSequence()` | Return the next candidate sequence without reserving it; another packet send can invalidate it. |
+| `claimObserved(owner)`, `releaseObserved(owner)` | Exclusively borrow or release an empty observed channel using an exact caller-owned table identity. A claim and unconsumed results prevent unregistration and disposal. |
+| `sendObserved(typeId, body, now, expectedSequence, owner?)` | Send an unreliable frame with a pre-admitted outcome slot. Returns `true, sequence`, or `false, reason, uncertainSequence?`; a stale candidate is rejected before sending. Pass the exact owner if claimed. |
+| `pollObserved(owner?)` | Consume one retained `"acked"` or `"lost"` result and its packet sequence. Unconsumed results count against the bound and prevent unregistration and disposal. Pass the exact owner if claimed. |
 | `sendKeepAlive(now)` | Submit one empty authenticated packet through normal congestion and packet accounting. Returns `true` only when the transport accepts it; this neither schedules a timer nor proves peer progress. |
 | `receive(datagram, source, now)` | Delegate to the authenticated established receiver using the optional nondecreasing active time (default: last connection observation). Accepted data packets, including duplicates, mark an ACK due; empty ACK-only packets do not trigger another ACK. |
 | `update(now, maximumWork)` | Refill congestion credit, process packet outcomes and retained references, mark packets lost after the current RTT timeout, send due reliable frames or fragments with estimator backoff, and emit an ACK-only packet if needed. With a receive fragment profile, scan one registry slot each for timeouts and transferred completions, and prioritize at most one completion on alternate updates. `maximumWork` is 1–32 outcome transitions, losses, dispatches or sends; bounded owner/window/fragment scans are additional. Retryable capacity/refund failures are returned explicitly. |
 | `abortReceive()` | Retry a receive rollback that previously returned `packet_rollback_failed`. |
 | `fail(maximumWork)` | Fence the coordinator and incrementally retire reliable sends and packet accounting with unknown delivery outcomes. When `cleanupReceive` is enabled, also fail and drain undelivered receive obligations. Repeat while it returns `true, "pending"`; cleanup failures remain retryable. The caller must separately fail application handles and, unless opted in, clean receive owners. |
 | `dispose()` | Release coordination resources only after retained packet/reference/send obligations and pending ACK work are drained; borrowed owners stay open. Cleanup is retryable. |
+
+For per-view `PendingChanges`, obtain a candidate, reserve its pending slots **before**
+encoding and sending, and pass that exact candidate to `sendObserved`. Commit the
+reservation on acceptance or uncertain submission; cancel it on a definite refusal.
+After a definite refusal, `cancelUnissued` permits reusing the candidate only when the
+caller verifies that `getNextPacketSequence()` still returns it and no other sender used
+the connection. Otherwise use ordinary `cancel`. Drain and resolve observed outcomes
+against the corresponding tracker. A terminal `fail` resolves undelivered observations
+conservatively as lost; poll them even after failure before disposal. The connection
+does not retain state values, select dirty attributes or establish session authority.
+The [replication state sender](Replication.md#established-connection-state-sender) composes
+these operations for a caller-authorized, preselected message binding.
 
 `now` and `deadline` use caller-supplied nondecreasing **active time**; the coordinator
 does not read a clock. A caller integrating [liveness](#implemented-liveness-tracker)
@@ -1715,6 +1756,20 @@ the poll budget returns false, even if the last polled datagram emptied the queu
 It is a point-in-time transport observation, not proof of per-peer packet progress or
 an automatic liveness decision. This router does not establish or authenticate peers, negotiate profiles, implement
 admission or anti-amplification, integrate liveness, or supply a complete endpoint.
+
+`statesync.adapter.EstablishedEndpointSystem:new({ budget, server, endpoint, clock,
+maximumDatagrams, maximumConnections, connectionWork })` exclusively borrows an open
+endpoint and schedules its bounded update in the server's `beforeWorlds` phase. The
+caller registers pre-authorized connections and supplies a `GuardedClock` in the same
+active-time domain as the connection and replication delivery. The limits match
+`update`, with `maximumConnections` no greater than endpoint capacity. Direct endpoint
+updates and disposal are rejected while the system owns it; registration and retirement
+still require serialized access. `getLastProgress()` returns the latest received,
+dropped, advanced and drained values, or nils before a successful update.
+`getFailure()` exposes a sticky clock, server-lifecycle, endpoint or invalid-progress failure. Remove
+the system's server registration before calling its retryable `dispose()`; it releases
+only scheduling metadata and leaves connections and transport under caller control.
+This adapter is a pump, not bootstrap, authentication, session binding or admission.
 
 #### Implemented unreliable-sequenced filtering
 

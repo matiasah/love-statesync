@@ -1,4 +1,4 @@
---- Provides the bounded standalone server composition root for session and world state.
+--- Provides the bounded standalone server composition root above session and world state.
 
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
@@ -55,10 +55,13 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 --- @field readonly worldRegistry SyncWorldRegistry World registry.
 --- @field private _budget SyncBudget Owned or borrowed accounting scope.
 --- @field private _ownsBudget boolean Whether this root owns its budget.
+--- @field private _ownsSchema boolean Whether this root owns its schema.
 --- @field private _tick SyncTickClock Fixed session clock.
 --- @field private _port integer Listening port.
 --- @field private _started boolean Whether startup was admitted.
 --- @field private _closed boolean Whether the root is fenced.
+--- @field private _updating boolean Whether a tick update is active.
+--- @field private _stopPending boolean Whether owned cleanup remains retryable.
 --- @field private _maximumPeers integer Peer capacity.
 --- @field private _maxLocalSessionsPerConnection integer Maximum sessions per group.
 --- @field private _sessionState table? Default session-state options.
@@ -81,11 +84,11 @@ local MemoryTransport = require("statesync.transport.MemoryTransport")
 --- @diagnostic disable-next-line: assign-type-mismatch
 local Server = Class.define("SyncServer")
 
---- Constructs a bounded standalone server root.
---- @param _self SyncServer Unused receiver.
+--- Initializes a server, retaining every acquired owner for constructor rollback.
+--- @param owner SyncServer Partial server root.
 --- @param options SyncServerOptions? Captured server configuration.
---- @return SyncServer server Open server root.
-function Server.new(_self, options)
+--- @return nil
+function Server._initialize(owner, options)
     if options == nil then options = {} end
     assert(type(options) == "table" and getmetatable(options) == nil, "invalid_server_options")
     for key in next, options do
@@ -101,16 +104,25 @@ function Server.new(_self, options)
     local ownsBudget = options.budget == nil
     local budget = options.budget
     if ownsBudget then
-        budget = Budget:new({ limits = Limits:new({ items = 2048, bytes = 262144 }) })
+        budget = Budget:new({ limits = Limits:new({ items = 8192, bytes = 262144 }) })
     end
     assert(Class.isInstance(budget, Budget), "invalid_server_budget")
+    owner._budget, owner._ownsBudget = budget, ownsBudget
     local schema = options.schema
+    local ownsSchema = schema == nil
+    owner._ownsSchema = ownsSchema
     if schema == nil then
-        schema = Schema:new({ budget = budget, maximumMessages = 32, maximumFields = 16,
+        local created, value = pcall(Schema.new, Schema, { budget = budget, maximumMessages = 32, maximumFields = 16,
             maximumEntityClasses = 32, maximumServices = 32, maximumEvents = 32,
             maximumBytes = 65536 })
+        if not created then
+            if Class.isInstance(value, Schema) then owner.schema = value end
+            error(value, 0)
+        end
+        schema = value
     end
     assert(Class.isInstance(schema, Schema), "invalid_server_schema")
+    owner.schema = schema
     local port = options.port or 22122
     assert(type(port) == "number" and port >= 1 and port <= 65535 and port % 1 == 0,
         "invalid_server_port")
@@ -153,12 +165,15 @@ function Server.new(_self, options)
     if worldConfigs == nil then worldConfigs = { { name = "default" } } end
     assert(type(worldConfigs) == "table" and getmetatable(worldConfigs) == nil
         and #worldConfigs >= 1, "invalid_server_worlds")
-    local owner = setmetatable({
+    local settings = {
         _budget = budget,
         _ownsBudget = ownsBudget,
+        _ownsSchema = ownsSchema,
         _port = port,
         _started = false,
         _closed = false,
+        _updating = false,
+        _stopPending = false,
         _maximumPeers = maximumPeers,
         _maxLocalSessionsPerConnection = maxLocalSessions,
         _peerCount = 0,
@@ -181,9 +196,17 @@ function Server.new(_self, options)
         peers = {},
         worlds = {},
         schema = schema,
-    }, Server)
+    }
+    for key, value in next, settings do owner[key] = value end
     if owner._ownsTransport then
-        owner._network = MemoryNetwork:new()
+        local created, network = pcall(MemoryNetwork.new, MemoryNetwork)
+        if not created then
+            if type(network) == "table" and Class.isInstance(network.network, MemoryNetwork) then
+                owner._network = network.network
+            end
+            error(network, 0)
+        end
+        owner._network = network
         owner._transport = MemoryTransport:new({ network = owner._network })
     end
     owner._tick = TickClock:new({ tickRate = tickRate })
@@ -217,10 +240,14 @@ function Server.new(_self, options)
         assert(type(config) == "table" and getmetatable(config) == nil
             and type(config.name) == "string" and #config.name > 0
             and owner.worlds[config.name] == nil, "invalid_server_world")
-        local world = World:new({ budget = budget, name = config.name, schema = schema,
+        local created, world = pcall(World.new, World, { budget = budget, name = config.name, schema = schema,
             maximumEntities = config.maximumEntities or maximumEntities,
             systems = config.systems,
             worldEntity = config.worldEntity })
+        if not created then
+            if Class.isInstance(world, World) then owner.worlds[config.name] = world end
+            error(world, 0)
+        end
         owner.worlds[config.name] = world
         if index == 1 then owner.world = world end
     end
@@ -233,6 +260,23 @@ function Server.new(_self, options)
         local defaultWorld = owner.worldRegistry:get(owner._defaultWorldName)
         assert(defaultWorld ~= nil, "unknown_default_world")
         owner.world = defaultWorld
+    end
+end
+
+--- Constructs a bounded standalone server root; failed rollback throws the fenced owner.
+--- @param _self SyncServer Unused receiver.
+--- @param options SyncServerOptions? Captured server configuration.
+--- @return SyncServer server Open server root.
+function Server.new(_self, options)
+    local owner = setmetatable({
+        _closed = false, _stopPending = false, _ownsBudget = false, _ownsSchema = false,
+        _ownsTransport = false, peers = {}, worlds = {},
+    }, Server)
+    local initialized, failure = pcall(Server._initialize, owner, options)
+    if not initialized then
+        local called, retired = pcall(Server.stop, owner)
+        if not called or type(retired) ~= "table" or not retired.ok then error(owner, 0) end
+        error(failure, 0)
     end
     return owner
 end
@@ -267,26 +311,34 @@ function Server:start()
     return Result.success(self)
 end
 
---- Joins one bounded peer and session to the default world.
---- @param identity table? Optional immutable identity.
---- @return SyncSession? session Joined session.
+--- Authenticates and prepares state without publishing a peer.
+--- @param identity table? Optional requested identity.
+--- @return table? prepared Identity and optional session-state options.
 --- @return string? reason Admission reason.
-function Server:join(identity)
-    if not self._started then return nil, "server_not_started" end
-    if self._closed then return nil, "server_closed" end
-    if self._peerCount >= self._maximumPeers then return nil, "peer_capacity" end
+function Server:_prepareJoin(identity)
+    if identity ~= nil and (type(identity) ~= "table" or getmetatable(identity) ~= nil) then
+        return nil, "invalid_peer_identity"
+    end
     if self._authenticator then
         local request = AuthRequest:new(identity or {}, 30, 0)
         local called, result = pcall(self._authenticator.authenticate,
             self._authenticator, request)
         if not called then return nil, "auth" end
+        if self._closed then return nil, "server_closed" end
+        if not Class.isInstance(result, Result) then return nil, "auth" end
         local decided = request:getResult(0)
         if decided and not decided.ok then return nil, decided.error end
-        if result and Class.isInstance(result, Result) and not result.ok then
-            return nil, result.error
-        end
+        if not result.ok then return nil, result.error end
         if not request._decided then return nil, "auth_pending" end
         identity = request._identity
+    end
+    if identity ~= nil then
+        if type(identity) ~= "table" or getmetatable(identity) ~= nil then
+            return nil, "invalid_peer_identity"
+        end
+        for field in next, identity do
+            if type(field) ~= "string" then return nil, "invalid_peer_identity" end
+        end
     end
     local stateOptions = self._sessionState
     if self._sessionStateClass then
@@ -298,29 +350,91 @@ function Server:join(identity)
         end
         if self._sessionStateInitializer then
             local initRequest = AuthRequest:new(identity or {}, 30, 0)
-            local called = pcall(
+            local called, result = pcall(
                 self._sessionStateInitializer.initialize,
                 self._sessionStateInitializer,
                 initRequest)
-            if called then
-                local decided = initRequest:getResult(0)
-                if decided and decided.ok and type(decided.value) == "table" then
-                    for name, value in next, decided.value do
-                        values[name] = value
-                    end
-                end
+            if not called then return nil, "session_state_initializer_failed" end
+            if self._closed then return nil, "server_closed" end
+            if not Class.isInstance(result, Result) then
+                return nil, "session_state_initializer_failed"
+            end
+            if not result.ok then return nil, result.error end
+            local decided = initRequest:getResult(0)
+            if not decided then return nil, "session_state_initializer_pending" end
+            if not decided.ok then return nil, decided.error end
+            if type(decided.value) ~= "table" or getmetatable(decided.value) ~= nil then
+                return nil, "invalid_session_state"
+            end
+            for name, value in next, decided.value do
+                if type(name) ~= "string" then return nil, "invalid_session_state_name" end
+                values[name] = value
             end
         end
         stateOptions = { values = values, privacy = privacy }
     end
-    local id = self._nextPeer
-    local peer = Peer:new({ id = id, identity = identity, world = self.world })
-    local session = Session:new({ id = self._nextSession, peer = peer, world = self.world,
-        state = stateOptions })
+    return { identity = identity, state = stateOptions }
+end
+
+--- Constructs one unpublished peer and session.
+--- @param prepared table Prepared identity and session-state options.
+--- @param peerId integer Peer identifier.
+--- @param sessionId integer Session identifier.
+--- @return SyncSession session Unpublished session.
+function Server:_createSession(prepared, peerId, sessionId)
+    local peer = Peer:new({ id = peerId, identity = prepared.identity, world = self.world })
+    local session = Session:new({ id = sessionId, peer = peer, world = self.world,
+        state = prepared.state })
     peer:_addSession(session)
-    self._nextPeer, self._nextSession = id + 1, self._nextSession + 1
+    return session
+end
+
+--- Retires detached peer references while preserving the order of connected peers.
+--- @return nil
+function Server:_compactPeers()
+    local peers, count, nextSlot = self.peers, #self.peers, 1
+    for index = 1, count do
+        local peer = peers[index]
+        if peer:isConnected() then
+            peers[nextSlot] = peer
+            nextSlot = nextSlot + 1
+        end
+    end
+    for index = nextSlot, count do peers[index] = nil end
+    self._peerCount = nextSlot - 1
+end
+
+--- Checks that an entire admission can receive fresh peer and session identities.
+--- @param count integer Number of identities required.
+--- @return string? reason Stable identity exhaustion refusal.
+function Server:_admissionIdentityFailure(count)
+    local maximum = Limits.bootstrap():get("sequenceValue")
+    if self._nextPeer > maximum - count + 1 then return "peer_id_exhausted" end
+    if self._nextSession > maximum - count + 1 then return "session_id_exhausted" end
+end
+
+--- Joins one bounded peer and session to the default world.
+--- @param identity table? Optional immutable identity.
+--- @return SyncSession? session Joined session.
+--- @return string? reason Admission reason.
+function Server:join(identity)
+    if not self._started then return nil, "server_not_started" end
+    if self._closed then return nil, "server_closed" end
+    self:_compactPeers()
+    if self._peerCount >= self._maximumPeers then return nil, "peer_capacity" end
+    local identityFailure = self:_admissionIdentityFailure(1)
+    if identityFailure then return nil, identityFailure end
+    local prepared, reason = self:_prepareJoin(identity)
+    if not prepared then return nil, reason end
+    if self._closed then return nil, "server_closed" end
+    self:_compactPeers()
+    if self._peerCount >= self._maximumPeers then return nil, "peer_capacity" end
+    identityFailure = self:_admissionIdentityFailure(1)
+    if identityFailure then return nil, identityFailure end
+    local session = self:_createSession(prepared, self._nextPeer, self._nextSession)
+    self._nextPeer, self._nextSession = self._nextPeer + 1, self._nextSession + 1
     self._peerCount = self._peerCount + 1
-    self.peers[#self.peers + 1] = peer
+    self.peers[#self.peers + 1] = session.peer
     return session
 end
 
@@ -340,14 +454,27 @@ end
 --- @return string? reason Stable authentication or capacity reason.
 function Server:joinGroup(identities)
     if not self._started then return nil, "server_not_started" end
+    if self._closed then return nil, "server_closed" end
     if not self._groupAuthenticator then return nil, "group_authenticator_unavailable" end
     if type(identities) ~= "table" or getmetatable(identities) ~= nil
         or #identities < 1 or #identities > self._maxLocalSessionsPerConnection then
         return nil, "invalid_group_request"
     end
-    if self._peerCount + #identities > self._maximumPeers then
+    local requestedCount, requestedEntries = #identities, 0
+    for key, identity in next, identities do
+        if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > requestedCount
+            or type(identity) ~= "table" or getmetatable(identity) ~= nil then
+            return nil, "invalid_group_request"
+        end
+        requestedEntries = requestedEntries + 1
+    end
+    if requestedEntries ~= requestedCount then return nil, "invalid_group_request" end
+    self:_compactPeers()
+    if self._peerCount + requestedCount > self._maximumPeers then
         return nil, "peer_capacity"
     end
+    local identityFailure = self:_admissionIdentityFailure(requestedCount)
+    if identityFailure then return nil, identityFailure end
     local request = AuthRequest:new({ members = identities }, 30, 0)
     local method = rawget(self._groupAuthenticator, "authenticateGroup")
         or rawget(self._groupAuthenticator, "authenticate")
@@ -359,18 +486,55 @@ function Server:joinGroup(identities)
     end
     local called, result = pcall(method, self._groupAuthenticator, request)
     if not called then return nil, "group_authentication_failed" end
-    if not result or not result.ok then
-        return nil, result and result.error or "group_authentication_failed"
+    if self._closed then return nil, "server_closed" end
+    if not Class.isInstance(result, Result) or not result.ok then
+        return nil, Class.isInstance(result, Result) and result.error or "group_authentication_failed"
     end
-    local sessions = {}
-    for index = 1, #identities do
-        local session = self:join(identities[index])
-        if not session then
-            for admitted = 1, #sessions do sessions[admitted]:close() end
-            return nil, "group_admission_failed"
+    local decision = request:getResult(0)
+    if not decision then return nil, "group_authentication_failed" end
+    if not decision.ok then return nil, decision.error end
+    local supplied, verified, count = decision.value, {}, 0
+    if type(supplied) ~= "table" or getmetatable(supplied) ~= nil then
+        return nil, "invalid_group_identity"
+    end
+    for key, identity in next, supplied do
+        if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > requestedCount
+            or type(identity) ~= "table" or getmetatable(identity) ~= nil then
+            return nil, "invalid_group_identity"
         end
-        sessions[#sessions + 1] = session
+        local copied = {}
+        for field, value in next, identity do
+            if type(field) ~= "string" then return nil, "invalid_group_identity" end
+            copied[field] = value
+        end
+        verified[key] = copied
+        count = count + 1
     end
+    if count ~= requestedCount then return nil, "invalid_group_identity" end
+    local prepared = {}
+    for index = 1, requestedCount do
+        prepared[index] = self:_prepareJoin(verified[index])
+        if self._closed then return nil, "server_closed" end
+        if not prepared[index] then return nil, "group_admission_failed" end
+    end
+    if self._closed then return nil, "server_closed" end
+    self:_compactPeers()
+    if self._peerCount + requestedCount > self._maximumPeers then
+        return nil, "peer_capacity"
+    end
+    identityFailure = self:_admissionIdentityFailure(requestedCount)
+    if identityFailure then return nil, identityFailure end
+    local sessions = {}
+    for index = 1, requestedCount do
+        sessions[index] = self:_createSession(prepared[index],
+            self._nextPeer + index - 1, self._nextSession + index - 1)
+    end
+    for index = 1, requestedCount do
+        self.peers[#self.peers + 1] = sessions[index].peer
+    end
+    self._nextPeer = self._nextPeer + requestedCount
+    self._nextSession = self._nextSession + requestedCount
+    self._peerCount = self._peerCount + requestedCount
     return sessions
 end
 
@@ -385,6 +549,11 @@ function Server:kick(peer, reason)
         return false, "invalid_kick_reason"
     end
 
+    local found = false
+    for index = 1, #self.peers do
+        if self.peers[index] == peer then found = true; break end
+    end
+    if not found then return false, "peer_not_found" end
     if not peer:isConnected() then return false, "peer_not_connected" end
     if peer._sessions then
         for index = 1, #peer._sessions do
@@ -392,7 +561,7 @@ function Server:kick(peer, reason)
         end
     end
     peer:_detach()
-    self._peerCount = math.max(0, self._peerCount - 1)
+    self:_compactPeers()
     return true
 end
 
@@ -422,9 +591,20 @@ end
 --- @return string? reason Stable resume reason.
 function Server:resume(session, credential, now)
     if self._closed then return false, "server_closed" end
-    if type(session) ~= "table" or not session.resume then
+    if not Class.isInstance(session, Session) or not session.peer then
         return false, "invalid_resume_session"
     end
+    local owned = false
+    for index = 1, #self.peers do
+        if self.peers[index] == session.peer then owned = true; break end
+    end
+    if owned then
+        owned = false
+        for index = 1, #session.peer._sessions do
+            if session.peer._sessions[index] == session then owned = true; break end
+        end
+    end
+    if not owned then return false, "invalid_resume_session" end
     return session:resume(credential, now)
 end
 
@@ -435,10 +615,29 @@ end
 function Server:update(dt)
     if self._closed then return false, "server_closed" end
     if not self._started then return false, "server_not_started" end
-    local ticks, reason = self._tick:update(dt, 32)
-    if reason then return false, reason end
-    for _ = 1, #ticks do
-        for removalIndex = #self._serverPendingRemovals, 1, -1 do
+    if self._updating then return false, "server_in_use" end
+    self._updating = true
+    local called, updated, reason = pcall(Server._update, self, dt)
+    self._updating = false
+    if not called then error(updated, 0) end
+    if updated then return updated end
+    return updated, reason
+end
+
+--- Runs the fixed-tick scheduler under the update reentrancy guard.
+--- @param dt number Positive finite update delta.
+--- @return boolean updated Whether the update completed.
+--- @return string? reason Stable update reason.
+function Server:_update(dt)
+    local added, reason = self._tick:_accumulate(dt)
+    if not added then return false, reason end
+    local step = self._tick:getStep()
+    local worldNames = self.worldRegistry:names()
+    for _ = 1, 32 do
+        local tick, reason = self._tick:_next()
+        if reason then return false, reason end
+        if not tick then return true end
+        for removalIndex = #self._serverSystemRegistrations, 1, -1 do
             if self._serverPendingRemovals[removalIndex] then
                 self._serverPendingRemovals[removalIndex] = nil
                 if self._serverSystemRegistrations[removalIndex] then
@@ -448,18 +647,28 @@ function Server:update(dt)
                 self._serverSystems[removalIndex] = false
             end
         end
+        local systemCount = #self._serverSystems
+        local worldSystemCounts = {}
+        for worldIndex = 1, #worldNames do
+            local world = self.worlds[worldNames[worldIndex]]
+            local count, failure = world:_prepareTick()
+            if not count then return false, failure or "world_update_failed" end
+            worldSystemCounts[worldIndex] = count
+        end
         for phaseIndex = 1, 2 do
             local phase = phaseIndex == 1 and "beforeWorlds" or "afterWorlds"
-            for systemIndex = 1, #self._serverSystems do
+            for systemIndex = 1, systemCount do
                 local entry = self._serverSystems[systemIndex]
                 if entry and entry.phase == phase then
-                    local called = pcall(entry.system.update, entry.system, self, dt)
+                    local called, accepted = pcall(entry.system.update, entry.system, self, step)
                     if not called then return false, "server_system_exception" end
+                    if accepted == false then return false, "server_system_failed" end
                 end
             end
             if phaseIndex == 1 then
-                for _, world in next, self.worlds do
-                    local updated, worldReason = world:update(dt)
+                for worldIndex = 1, #worldNames do
+                    local world = self.worlds[worldNames[worldIndex]]
+                    local updated, worldReason = world:_runTick(step, worldSystemCounts[worldIndex])
                     if not updated then return false, worldReason or "world_update_failed" end
                 end
             end
@@ -513,25 +722,79 @@ function Server:removeSystem(handle)
     return Result.failure("invalid_system_registration")
 end
 
---- Stops and fences the server.
+--- Stops and fences the server, preserving resources when cleanup fails.
 --- @param reason string? Stable shutdown reason.
 --- @return SyncResult result Shutdown admission result.
 function Server:stop(reason)
-    if self._closed then return Result.failure("server_closed") end
+    if self._closed and not self._stopPending then return Result.failure("server_closed") end
     if type(reason) ~= "string" and reason ~= nil then
         return Result.failure("invalid_server_stop_reason")
     end
-    self._closed = true
-    for index = 1, #self.peers do self.peers[index]:_detach() end
-    for _, world in next, self.worlds do world:dispose() end
-    if self.worldRegistry then self.worldRegistry:dispose() end
-    self.dispatcher:dispose()
-    self.controls:dispose()
-    self.operationRequests:dispose()
-    self.negotiation:dispose()
-    if self._ownsTransport and self._transport then self._transport:close() end
-    if self._ownsTransport and self._network then self._network:dispose() end
-    if self._ownsBudget then self._budget:dispose() end
+    if not self._closed then
+        self._closed = true
+        for index = 1, #self.peers do self.peers[index]:_detach() end
+    end
+    self._stopPending = false
+    for index = 1, #self.peers do
+        local peer = self.peers[index]
+        for sessionIndex = 1, #peer._sessions do
+            local called = pcall(Session.close, peer._sessions[sessionIndex])
+            if not called then
+                self._stopPending = true
+                return Result.failure("server_session_disposal_failed")
+            end
+        end
+    end
+    for _, world in next, self.worlds do
+        local called, disposed, failure = pcall(world.dispose, world)
+        if not called or not disposed then
+            self._stopPending = true
+            return Result.failure(called and failure or "server_world_disposal_failed")
+        end
+    end
+    for _, name in ipairs({ "worldRegistry", "dispatcher", "controls",
+        "operationRequests", "negotiation" }) do
+        local resource = self[name]
+        if resource then
+            local called, disposed, failure = pcall(resource.dispose, resource)
+            if not called or not disposed then
+                self._stopPending = true
+                return Result.failure(called and failure or "server_disposal_failed")
+            end
+        end
+    end
+    if self._ownsTransport and self._transport then
+        local called, closed = pcall(self._transport.close, self._transport)
+        if not called or type(closed) ~= "table" or not closed.ok then
+            self._stopPending = true
+            return called and type(closed) == "table" and closed.ok == false and closed
+                or Result.failure("server_transport_close_failed")
+        end
+    end
+    if self._ownsTransport and self._network then
+        local called, disposed = pcall(self._network.dispose, self._network)
+        if not called or type(disposed) ~= "table" or not disposed.ok then
+            self._stopPending = true
+            return called and type(disposed) == "table" and disposed.ok == false and disposed
+                or Result.failure("server_network_disposal_failed")
+        end
+    end
+    if self._ownsSchema and self.schema then
+        if not pcall(self.schema.dispose, self.schema) then
+            self._stopPending = true
+            return Result.failure("server_schema_disposal_failed")
+        end
+        self._ownsSchema = false
+    end
+    if self._ownsBudget and self._budget then
+        local called, disposed = pcall(self._budget.dispose, self._budget)
+        if not called or type(disposed) ~= "table" or not disposed.ok then
+            self._stopPending = true
+            return called and type(disposed) == "table" and disposed.ok == false and disposed
+                or Result.failure("server_budget_disposal_failed")
+        end
+        self._ownsBudget = false
+    end
     return Result.success(reason or "shutdown")
 end
 

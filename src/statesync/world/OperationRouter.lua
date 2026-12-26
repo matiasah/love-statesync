@@ -16,6 +16,7 @@ local Result = require("statesync.core.Result")
 --- @field private _count integer Number of registered handlers.
 --- @field private _maximum integer Handler capacity.
 --- @field private _closed boolean Whether routing is fenced.
+--- @field private _disposing boolean Whether disposal is already active.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local OperationRouter = Class.define("SyncOperationRouter")
 
@@ -34,7 +35,7 @@ function OperationRouter.new(_self, options)
         and maximum <= Limits.bootstrap():get("schemaMessages")
         and maximum % 1 == 0, "invalid_operation_router_capacity")
     local owner = setmetatable({ _budget = options.budget, _handlers = {}, _count = 0,
-        _maximum = maximum, _closed = false }, OperationRouter)
+        _maximum = maximum, _closed = false, _disposing = false }, OperationRouter)
     local admitted = Budget.reserve(options.budget, { items = maximum })
     assert(admitted.ok, "operation_router_capacity_unavailable")
     owner._reservation = admitted.value
@@ -107,17 +108,19 @@ end
 --- @return boolean disposed Whether cleanup succeeded.
 --- @return string? reason Cleanup reason.
 function OperationRouter:dispose()
-    if self._closed then
-        if self._reservation then return false, "operation_router_in_use" end
-        return true
-    end
+    if self._disposing then return false, "operation_router_in_use" end
+    self._disposing = true
     self._closed = true
     self._handlers = {}
     if self._reservation then
         local released = pcall(function() assert(self._reservation:release().ok) end)
-        if not released then return false, "operation_router_disposal_failed" end
+        if not released then
+            self._disposing = false
+            return false, "operation_router_disposal_failed"
+        end
         self._reservation = nil
     end
+    self._disposing = false
     return true
 end
 

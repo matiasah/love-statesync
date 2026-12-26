@@ -7,7 +7,13 @@
 The standalone implementation currently uses the separate `groupAuthenticator` server
 option. Its `GroupAuthenticator` is an independent role whose concrete subclasses must
 override `authenticate(request)`; `Server:joinGroup` invokes that override or a concrete
-`authenticateGroup(request)` override synchronously. The unified authenticator API and
+`authenticateGroup(request)` override synchronously. It requires an accepted request
+containing exactly one verified identity per member. It shallow-copies each identity record
+before passing it through the configured single-session authenticator, if any; nested values
+are not copied. All member authentication and initialization runs before the group peers
+are published; rejection leaves no group peers or occupied peer slots. Initializer failures
+and pending decisions do not silently admit default-valued state. This local staging does
+not roll back game-provider side effects. The unified authenticator API and
 connection-level behavior described below remain planned.
 
 One `Client` can optionally carry a fixed group of independently authenticated local

@@ -15,8 +15,96 @@ objects.
 ## What exists today
 
 The library is under development. World/session owners and a working
-[fixed-owner replica runtime](docs/FixedReplicaRuntime.md) are available; the general
-`statesync` facade and automatic session/cluster replication API remain planned.
+[fixed-owner replica runtime](docs/FixedReplicaRuntime.md) and a partial `statesync`
+facade are available; automatic session/cluster replication remains planned.
+Library code uses the canonical `statesync.core.Class`, `statesync.Server`, and
+`statesync.Client` modules.
+Local fixed-group admission stages authenticated members before publishing their peers;
+networked group admission remains planned.
+Local admission reclaims detached peer slots and fences exhausted identity ranges;
+servers cannot kick another server's peers. A configured local authenticator must return
+a `Result` as well as deciding its request; malformed returns refuse admission.
+Local resume rejects sessions owned by another server, and shutdown closes its sessions.
+`Server:new()` can create a local server with an implicit budget and schema. On
+`stop()`, it retires the schema it created and its owned budget; borrowed resources
+remain the caller's responsibility. If an outstanding schema binding or budget
+reservation prevents cleanup, release it and retry `stop()`.
+If constructing a local server or client fails, it rolls back acquired resources.
+When rollback itself fails, the constructor raises the fenced owner so the caller
+can retry `stop()` or `dispose()` respectively. The client also retires its own
+in-memory network; a supplied network remains borrowed.
+The [baseline staging primitive](docs/Replication.md#staging-a-client-baseline) can
+atomically prepare an isolated multi-entity replica store and apply bounded buffered
+changes and ordered spawn/despawn records before publication; it is not yet connected to
+session or transport replication.
+After publication, caller-authorized ordered spawn and despawn updates can be applied
+through `Client:applyReplicaSpawn` and `Client:applyReplicaDespawn`; the world remains
+read-only and these methods do not authenticate or route messages. `BaselineRecord`
+can also encode and apply profile-bound live lifecycle records to its published receiver.
+It can also buffer profile-bound encoded state records for bounded catch-up.
+Its disposal is retryable if resource cleanup fails.
+A standalone profile-bound `StateRecord` codec can encode selected client-visible
+changes and apply complete records to a replica store; callers still provide framing,
+authentication and packet ticks.
+A standalone entity catalog reconstructs client-visible attributes, resolved operation
+contracts and stream mappings with input-bounded descriptor admission; it is not a
+complete manifest or network negotiation.
+Authoritative worlds retain their schema until disposal and reject entity classes from
+another schema.
+Server-driven ticks capture all world scheduler boundaries before running systems, so
+cross-owner registrations take effect on the next tick. Catch-up advances one tick at a
+time and retains unrun ticks after a system failure; it does not roll back a failed tick.
+Recursive `server:update` calls are rejected while a tick update is active.
+`BaselineRecord` encodes one profile-bound entity and stages an authenticated record
+into a baseline receiver. `ReplicationBaselineSender` and `ReplicationBaselineReceiver`
+can transfer such records over caller-authorized ordered established frames; admission
+and authentication remain the caller's responsibility.
+A client can explicitly install a completed borrowed baseline with `joinBaseline`;
+this local-only operation exposes a read-only world view and performs no network admission.
+`BaselineSnapshot` can pin caller-selected entities at one world boundary and encode
+their records incrementally, including across writes and despawns. Selected entities
+detach composite value aliases and reserve value ownership until retirement. Session
+coordination remains unfinished. `BaselineCoordinator` can register caller-authorized
+session catch-up views before pinning a snapshot and fence capture on session closure;
+detach/resume also invalidates the old view. It does not authenticate sessions or route
+packets. Attribute-free entities can participate with a zero-slot change tracker.
+`BaselineCoordinatorSystem` can schedule that capture after world ticks for an
+admitted local session and optionally enqueue it through a caller-authorized ordered
+sender and observe its reliable acknowledgement horizon. With a caller-authorized state
+sender it can also schedule changes and process packet outcomes after that horizon.
+An optional bounded application-confirmation barrier prevents scheduled state sends
+until the caller verifies that the client applied the baseline.
+`EstablishedEndpointSystem` can drive a caller-authorized endpoint before world ticks,
+using bounded polling and the same guarded clock as delivery. The caller still handles
+admission, lifecycle and client-side baseline completion. Change trackers cannot be
+disposed while packet outcomes remain.
+`EntityViews` provides bounded per-session network identities and keeps them reserved
+through ordered despawn acknowledgement. A confirmation-gated baseline system can activate
+matching reserved views; lifecycle framing and routing remain caller-owned.
+Nullable entity values and explicit native-integer
+defaults are preserved through local entity storage. Local operation-request capacity
+includes retained receipts, which callers release with `operationRequests:take(id)`.
+Server catch-up supplies a fixed tick duration to systems and visits configured worlds
+in constructor order. The local control registry reuses revoked slots and preserves
+existing grants when replacement fails. Grant permission maps are detached snapshots;
+network grant enforcement remains planned.
+The low-level connection owner enforces one handshake deadline across request and
+challenge response, including late transitions. Its separate handshake state owner
+checks the client's echoed challenge, offered protocol range, capabilities and numeric
+profile, and accepts identical duplicate selections idempotently. Neither owner
+implements or authenticates the bootstrap wire exchange.
+After a successful disconnect, the client can reconnect and install a fresh view; failed
+cleanup must be retried first. Caller-owned transports remain open across disconnects.
+`applyStateRecord` applies caller-authenticated records to that view without exposing its store.
+Established connections can retain bounded unreliable-packet outcomes for application
+change tracking. `ReplicationStateSender` connects authorized state records to those
+outcomes, and `ReplicationStateReceiver` applies authorized frames to an installed client
+baseline. It can also queue established state frames into an authorized staging baseline
+and switch to the exact subsequently installed view, including state received while
+catch-up is running. `ReplicationFanout` can be registered as a world system to mark
+caller-authorized recipient trackers from bounded dirty-change snapshots. Session
+admission, negotiation, scope selection and automatic view routing remain
+unimplemented.
 The runnable demos below distinguish local lifecycle examples, transport demonstrations
 and library-backed replication. See the [roadmap](docs/Roadmap.md) and
 [testing guide](docs/Testing.md) for detailed status and evidence.
@@ -58,7 +146,7 @@ assert(schema:freeze())
 ### Server
 
 ```lua
-local Server = require("statesync.session.Server")
+local Server = require("statesync").Server
 
 local server = Server:new({
     budget = budget, schema = schema, transport = serverTransport,
@@ -75,7 +163,7 @@ assert(player:set("x", 160))
 ### Client
 
 ```lua
-local Client = require("statesync.session.Client")
+local Client = require("statesync").Client
 
 local client = Client:new({
     budget = budget, schema = schema, transport = clientTransport, tickRate = 60,

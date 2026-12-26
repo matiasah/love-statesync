@@ -3,6 +3,7 @@
 local Class = require("statesync.core.Class")
 local Budget = require("statesync.core.Budget")
 local Limits = require("statesync.core.Limits")
+local Schema = require("statesync.schema.Schema")
 local EntityStore = require("statesync.world.EntityStore")
 local OperationRouter = require("statesync.world.OperationRouter")
 local System = require("statesync.world.System")
@@ -34,12 +35,27 @@ local BasicStiWorldEntity = require("statesync.world.BasicStiWorldEntity")
 --- @field private _dirty table<integer, boolean> Undrained dirty entities.
 --- @field private _dirtyAttributes table<integer, table<string, boolean>> Undrained dirty attributes.
 --- @field private _dirtyChanges table<integer, table<string, boolean>> Pending behaviour notifications.
+--- @field private _dirtyConsumer table? Exclusive replication dirty-queue consumer.
+--- @field private _baselineSnapshot table? Active baseline copy-on-write owner.
 --- @field private _closed boolean Whether world work is fenced.
+--- @field private _disposing boolean Whether disposal is already active.
 --- @field private _reservation SyncReservation? Owned world resources.
+--- @field private _schemaRetained boolean Whether the world holds a schema binding.
 --- @diagnostic disable-next-line: assign-type-mismatch
 local World = Class.define("SyncWorld")
 
---- Constructs one bounded authoritative world.
+--- Acquires the entity store and local operation router.
+--- @param budget SyncBudget Borrowed accounting scope.
+--- @param maximum integer Maximum live entities.
+--- @return nil
+function World:_initializeStorage(budget, maximum)
+    Schema._acquireBinding(self.schema)
+    self._schemaRetained = true
+    self.entities = EntityStore:new({ budget = budget, world = self, maximumEntities = maximum })
+    self.operations = OperationRouter:new({ budget = budget, maximumHandlers = 64 })
+end
+
+--- Constructs one bounded authoritative world; failed rollback throws the fenced owner.
 --- @param _self SyncWorld Unused receiver.
 --- @param options SyncWorldOptions World identity and limits.
 --- @return SyncWorld world Open world.
@@ -53,7 +69,8 @@ function World.new(_self, options)
     assert(Class.isInstance(options.budget, Budget), "invalid_world_budget")
     assert(type(options.name) == "string" and #options.name > 0
         and #options.name <= Limits.bootstrap():get("schemaIdentifierBytes"), "invalid_world_name")
-    assert(type(options.schema) == "table" and options.schema._frozen, "world_schema_not_frozen")
+    assert(Class.isInstance(options.schema, Schema) and options.schema._frozen
+        and not options.schema._closed, "world_schema_not_frozen")
     local maximum = options.maximumEntities or 256
     assert(type(maximum) == "number" and maximum >= 1
         and maximum <= Limits.bootstrap():get("poolItems") and maximum % 1 == 0,
@@ -76,6 +93,8 @@ function World.new(_self, options)
         _dirtyAttributes = {},
         _dirtyChanges = {},
         _closed = false,
+        _disposing = false,
+        _schemaRetained = false,
     }, World)
     local count = 0
     for index = 1, #systems do
@@ -93,8 +112,12 @@ function World.new(_self, options)
     local admitted = Budget.reserve(options.budget, { items = 2 })
     assert(admitted.ok, "world_capacity_unavailable")
     owner._reservation = admitted.value
-    owner.entities = EntityStore:new({ budget = options.budget, world = owner, maximumEntities = maximum })
-    owner.operations = OperationRouter:new({ budget = options.budget, maximumHandlers = 64 })
+    local initialized, failure = pcall(World._initializeStorage, owner, options.budget, maximum)
+    if not initialized then
+        local retired, disposed = pcall(World.dispose, owner)
+        if not retired or not disposed then error(owner, 0) end
+        error(failure, 0)
+    end
     return owner
 end
 
@@ -121,6 +144,13 @@ function World:_forgetDirty(entity)
     self._dirty[entity.id] = nil
     self._dirtyAttributes[entity.id] = nil
     self._dirtyChanges[entity.id] = nil
+end
+
+--- Preserves a selected entity's pinned values before an authoritative write.
+--- @param entity SyncEntity Entity about to change.
+--- @return nil
+function World:_beforeSnapshotMutation(entity)
+    if self._baselineSnapshot then self._baselineSnapshot:_capture(entity) end
 end
 
 --- Spawns one class instance.
@@ -178,7 +208,17 @@ function World:update(dt)
         or dt > Limits.bootstrap():get("clockSeconds") then
         return false, "invalid_world_delta"
     end
-    for index = #self._pendingRemovals, 1, -1 do
+    local systemCount, reason = self:_prepareTick()
+    if not systemCount then return false, reason end
+    return self:_runTick(dt, systemCount)
+end
+
+--- Applies queued removals and captures the active list at a tick boundary.
+--- @return integer? count Active list extent, or nil when closed.
+--- @return string? reason Stable refusal.
+function World:_prepareTick()
+    if self._closed then return nil, "world_closed" end
+    for index = #self._registrations, 1, -1 do
         if self._pendingRemovals[index] then
             self._pendingRemovals[index] = nil
             if self._registrations[index] then
@@ -188,9 +228,19 @@ function World:update(dt)
             self._systems[index] = false
         end
     end
+    return #self._systems
+end
+
+--- Runs one tick against its previously captured scheduler boundary.
+--- @param dt number Validated fixed tick duration.
+--- @param systemCount integer Captured active-list extent.
+--- @return boolean updated Whether every system completed.
+--- @return string? reason Fenced or isolated system reason.
+function World:_runTick(dt, systemCount)
+    if self._closed then return false, "world_closed" end
     for phaseIndex = 1, 3 do
         local phase = phaseIndex == 1 and "input" or phaseIndex == 2 and "simulate" or "postSimulate"
-        for index = 1, #self._systems do
+        for index = 1, systemCount do
             local entry = self._systems[index]
             if entry and entry.phase == phase then
                 local called, reason = pcall(entry.system.update, entry.system, self, dt)
@@ -291,9 +341,33 @@ function World:atomic(command)
     return scope:commit()
 end
 
+--- Claims exclusive ownership of the replication dirty queue.
+--- @param consumer table Consumer identity.
+--- @return boolean claimed Whether the queue was claimed.
+--- @return string? reason Stable lifecycle or ownership refusal.
+function World:_claimDirty(consumer)
+    if self._closed then return false, "world_closed" end
+    if type(consumer) ~= "table" then return false, "invalid_dirty_consumer" end
+    if self._dirtyConsumer then return false, "world_dirty_consumer_in_use" end
+    self._dirtyConsumer = consumer
+    return true
+end
+
+--- Releases the exact dirty-queue claim without discarding changes.
+--- @param consumer table Exact consumer identity.
+--- @return boolean released Whether ownership was released.
+--- @return string? reason Stable ownership refusal.
+function World:_releaseDirty(consumer)
+    if self._dirtyConsumer ~= consumer then return false, "invalid_dirty_consumer" end
+    self._dirtyConsumer = nil
+    return true
+end
+
 --- Drains dirty entity ids and their replication attribute records.
---- @return integer[] ids Newly captured dirty entity ids.
+--- @return integer[]? ids Newly captured dirty entity ids, absent while claimed.
+--- @return string? reason Exclusive-consumer refusal.
 function World:takeDirty()
+    if self._dirtyConsumer then return nil, "world_dirty_consumer_in_use" end
     local ids = {}
     for id in next, self._dirty do
         ids[#ids + 1] = id
@@ -305,35 +379,70 @@ function World:takeDirty()
 end
 
 --- Drains dirty attribute names by entity id without consuming behaviour notifications.
---- @return table<integer, table<string, boolean>> changes Independent attribute-name sets.
+--- @return table<integer, table<string, boolean>>? changes Independent attribute-name sets, absent while claimed.
+--- @return string? reason Exclusive-consumer refusal.
 function World:takeDirtyChanges()
+    if self._dirtyConsumer then return nil, "world_dirty_consumer_in_use" end
+    return self:_takeDirtyChanges(nil)
+end
+
+--- Transfers dirty attribute sets to their exclusive consumer.
+--- @param consumer table? Exact consumer identity, or nil when unclaimed.
+--- @return table<integer, table<string, boolean>>? changes Independent attribute-name sets.
+--- @return string? reason Ownership or closed-world refusal.
+function World:_takeDirtyChanges(consumer)
+    if self._closed then return nil, "world_closed" end
+    if self._dirtyConsumer ~= consumer then return nil, "invalid_dirty_consumer" end
     local changes = self._dirtyAttributes
     self._dirty = {}
     self._dirtyAttributes = {}
     return changes
 end
 
---- Fences and disposes owned world resources.
+--- Fences and disposes owned world resources, allowing failed cleanup to be retried.
 --- @return boolean disposed Whether cleanup succeeded.
 --- @return string? reason Cleanup reason.
 function World:dispose()
-    if self._closed then
-        if self._reservation then return false, "world_in_use" end
-        return true
-    end
+    if self._disposing then return false, "world_in_use" end
+    if self._dirtyConsumer then return false, "world_dirty_consumer_in_use" end
+    if self._baselineSnapshot then return false, "world_baseline_snapshot_in_use" end
+    self._disposing = true
     self._closed = true
-    local entities = self.entities:dispose()
-    local operations = self.operations:dispose()
-    if not entities or not operations then return false, "world_disposal_failed" end
+    if self.entities then
+        local called, disposed = pcall(self.entities.dispose, self.entities)
+        if not called or not disposed then
+            self._disposing = false
+            return false, "world_disposal_failed"
+        end
+    end
+    if self.operations then
+        local called, disposed = pcall(self.operations.dispose, self.operations)
+        if not called or not disposed then
+            self._disposing = false
+            return false, "world_disposal_failed"
+        end
+    end
     if self._reservation then
         local released = pcall(function() assert(self._reservation:release().ok) end)
-        if not released then return false, "world_disposal_failed" end
+        if not released then
+            self._disposing = false
+            return false, "world_disposal_failed"
+        end
         self._reservation = nil
+    end
+    if self._schemaRetained then
+        local released = pcall(Schema._releaseBinding, self.schema)
+        if not released then
+            self._disposing = false
+            return false, "world_disposal_failed"
+        end
+        self._schemaRetained = false
     end
     self._systems = {}
     self._dirty = {}
     self._dirtyAttributes = {}
     self._dirtyChanges = {}
+    self._disposing = false
     return true
 end
 

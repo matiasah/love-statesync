@@ -45,8 +45,10 @@ format is data, owned by the server.
 ### Implemented local message declarations
 
 `statesync.schema.Schema` currently supports local **message**, component attribute and
-named-type, entity-composition, service, operation and event definitions, not the complete entity, operation, service or event declaration model. It has no facade,
-manifest, schema digest or remote-manifest binder. For example:
+named-type, entity-composition, service, operation and event definitions, not the complete
+entity, operation, service or event declaration model. The partial `statesync` facade
+exposes `Schema` and `types`; a complete manifest, schema digest and remote-manifest binder
+remain planned. For example:
 
 ```lua
 local Budget = require("statesync.core.Budget")
@@ -297,7 +299,8 @@ and node limits fail without exposing a partial type.
 Construct it with `TypeDecoder:new({ budget = budget, maximumBytes = 65535,
 maximumNodes = 256 })`. The budget needs `items` and `bytes`; callers may lower the
 byte ceiling or select up to `schemaDescriptorNodes=4096` nodes. `begin(bytes)`
-retains the immutable input and reserves `64 + 16 * maximumNodes + 4 * #bytes`
+retains the immutable input and reserves
+`64 + 16 * min(maximumNodes, floor(#bytes / 2)) + 4 * #bytes`
 items and `19 * #bytes` bytes before parsing. These are conservative logical charges,
 not measured heap bounds. Concurrent decoders must share an appropriate parent budget.
 `beginSlice(bytes, offset, length)` instead decodes exactly the one-based bounded slice
@@ -318,6 +321,47 @@ reservation already transferred by `take()`.
 
 The decoder does not authenticate input, parse or hash a manifest, validate peer
 compatibility, bind names, or install a schema. Those remain separate required gates.
+
+### Implemented standalone entity catalog
+
+`statesync.schema.EntityCatalogWriter` and `EntityCatalogReader` transfer frozen
+client-visible entity attributes and resolved operation contracts in declaration order.
+The writer emits `"SEC"` and version byte 2, a two-byte class count, a four-byte entity
+stream-pool size and a two-byte named-stream count, followed by canonical one-byte-length
+stream names. Each class has a length-prefixed name and one-byte attribute and operation
+counts. Each projected attribute has a length-prefixed name, an audience code
+(`0` all, `1` owner, `2` others), a send code (`0` onChange, `1` initial), and a
+two-byte-length-prefixed type descriptor. Names use one-byte lengths. Server-only fields
+are omitted, including from the projected slot numbers.
+
+Each operation records its name, direction (`1` server, `2` clients), access (`0` absent,
+`1` controller, `2` owner, `3` scope), destination (`1` scope, `2` owner, `3` others),
+delivery (`1` unreliable, `2` sequenced, `3` reliable, `4` ordered), and a
+one-byte-length stream selector (`0` absent). A one-byte presence flag precedes an optional
+binary64 rate; a result-presence flag and count distinguish no result schema from an empty
+one. A presence flag and length-prefixed bytes preserve optional coalescing keys, including
+the empty key. An overflow code (`0` absent, `1` drop, `2` resync, `3` disconnect) and
+parameter count complete the header. Each parameter has a length-prefixed name and
+two-byte-length type descriptor; result descriptors follow without names. Named stream
+and pool mappings preserve their schema-local IDs, including named streams used by other
+declarations.
+
+Create a writer with `EntityCatalogWriter:new({ schema = frozenSchema, writer = byteWriter,
+budget = budget })`; advance `step(work)` until `"ready"` and finalize the borrowed writer.
+Create a reader with `EntityCatalogReader:new({ bytes = catalog, budget = budget })`;
+advance `step(work)` until `"ready"` before borrowing `getSchema()`. Both limit each step
+to `schemaDescriptorWork` transitions, retain their dependencies until disposal, and fence
+failed cleanup for retry. The reader accepts explicit class, field, operation, stream, byte,
+and type-node ceilings. Reader slot admission is bounded by both configured capacities
+and the number of descriptors that can fit in the input; type and reconstructed-schema
+reservations are additional. Dispose bindings using its reconstructed schema before
+disposing the reader.
+
+This standalone catalog is **not the manifest or its wire protocol**. It flattens resolved
+attributes and operations and omits defaults, components, inheritance, spatial capabilities,
+message bindings and schema identity. It does not authenticate input, establish agreement,
+negotiate a profile, or connect to a session. The caller must authenticate and delimit bytes
+and must not infer authorization or full compatibility from successful parsing.
 
 ### Implemented standalone message catalog
 
@@ -453,16 +497,16 @@ or the other compatibility requirements of the planned full manifest binder. Omi
 Keeping these apart means one Lua state can hold a server and a client that use the same
 class tables (a listen server), and tests can build as many independent schemas as they need.
 
-Public classes use colon constructors: `sync.Server:new(options)`, `sync.Schema:new()`,
-`sync.EntityClass:new(name)`, `sync.Component:new(name)`, `sync.Service:new(name)` and
-`sync.EventType:new(name)`, as well as `sync.SessionStateClass:new(name)`. Named definitions use the default schema unless given
-`{ schema = schema }` as their second argument. `Server` and `Client` accept a `schema`
-option. Class constructors and instance methods consistently use `:`, not `.new(...)`.
-`EntityClass` declares a game archetype; live `Entity` instances are still created through
-their world's `spawn` API, not by calling the definition constructor.
-The facade also exposes `sync.Class.define(name, base)` for defining subclasses of the
-library's role bases. Entity and service runtime bindings preserve their inherited
-contracts; see [Object model](ObjectModel.md).
+The current facade exposes `sync.Server`, `sync.Client`, `sync.Schema`, `sync.Class`,
+`sync.Budget`, `sync.Limits` and `sync.types`. Construct a schema with an explicit budget
+and declare entities, components, services and events through its methods. Class
+constructors and instance methods use `:`, not `.new(...)`; `sync.Class.define(name,
+base)` defines subclasses. Both composition roots accept a `schema` option.
+
+The target facade also exposes named definition constructors and a default schema. Those
+conveniences and the complete entity and service bindings are not yet implemented.
+An entity class declares an archetype; live entities are created through their world's
+`spawn` API. See [Object model](ObjectModel.md).
 
 `Server:new({ entityClasses = definitions, worlds = configurations })` captures the complete
 entity allowlist and configured root classes at construction. Without an explicit list,

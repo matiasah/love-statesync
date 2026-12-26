@@ -7,6 +7,7 @@ local Behaviour = require("statesync.world.Behaviour")
 local System = require("statesync.world.System")
 local World = require("statesync.world.World")
 local Schema = require("statesync.schema.Schema")
+local Result = require("statesync.core.Result")
 local T = require("statesync.codec.WireTypes")
 
 --- Registers focused local world lifecycle cases.
@@ -38,6 +39,46 @@ describe("World", function()
         assert.is_true(budget:dispose().ok)
     end)
 
+    --- A failed child admission releases every earlier world reservation.
+    --- @return nil
+    it("rolls back partial world construction on capacity failure", function()
+        local limited = Budget:new({ limits = Limits:new({ items = 3 }) })
+        local bindings = schema._bindingCount
+        local ok, failure = pcall(World.new, World, {
+            budget = limited, name = "limited", schema = schema, maximumEntities = 1,
+        })
+        assert.is_false(ok)
+        assert.matches("operation_router_capacity_unavailable", failure, 1, true)
+        assert.equals(bindings, schema._bindingCount)
+        assert.equals(0, limited:getActiveReservations())
+        assert.is_true(limited:dispose().ok)
+    end)
+
+    --- A failed rollback returns the fenced owner until its reservations can be retired.
+    --- @return nil
+    it("exposes a partial world for retry when rollback cannot release a reservation", function()
+        local limited = Budget:new({ limits = Limits:new({ items = 3 }) })
+        local bindings = schema._bindingCount
+        local release = limited._release
+        --- Rejects a reservation release to exercise rollback failure.
+        --- @param _target SyncBudget Accounting owner.
+        --- @param _id integer Reservation identity.
+        --- @return SyncResult result Injected failure.
+        limited._release = function(_target, _id) return Result.failure("injected_release_failure") end
+        local ok, partial = pcall(World.new, World, {
+            budget = limited, name = "limited", schema = schema, maximumEntities = 1,
+        })
+        limited._release = release
+        assert.is_false(ok)
+        assert.is_true(Class.isInstance(partial, World))
+        assert.is_true(partial._closed)
+        assert.equals(bindings + 1, schema._bindingCount)
+        assert.is_true(partial:dispose())
+        assert.equals(bindings, schema._bindingCount)
+        assert.equals(0, limited:getActiveReservations())
+        assert.is_true(limited:dispose().ok)
+    end)
+
     --- Spawned entities expose defaults and checked attribute writes.
     --- @return nil
     it("spawns typed entities and marks validated changes", function()
@@ -54,6 +95,20 @@ describe("World", function()
         assert.is_true(world:despawn(entity))
         assert.same({ false, "entity_dead" }, { entity:set("health", 20) })
         assert.equals(0, world.entities:getCount())
+    end)
+
+    --- World entities must use live declarations from the world's retained schema.
+    --- @return nil
+    it("retains its schema and refuses entity classes from another schema", function()
+        assert.has_error(function() schema:dispose() end, "schema_binding_in_use")
+        local foreign = Schema:new({ budget = budget, maximumEntityClasses = 1,
+            maximumFields = 1, maximumBytes = 512, poolSize = 1 })
+        local declaration = foreign:entityClass("Foreign"):attribute("value", T.uint8)
+        assert.is_true(foreign:freeze())
+        assert.same({ nil, "entity_class_wrong_schema" }, { world:spawn(declaration) })
+        assert.equals(0, world.entities:getCount())
+        assert.equals(1, assert(world:spawn(schema:getEntityClass("Player"))).id)
+        foreign:dispose()
     end)
 
     --- Despawning during snapshot iteration does not invalidate the snapshot.

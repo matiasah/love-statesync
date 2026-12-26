@@ -325,8 +325,8 @@ the world's event emitter, not a method.
 
 | Method | Description |
 | --- | --- |
-| `World:new({ schema = schema, behaviourServices = services })` | Low-level map-free world construction; optional bounded borrowed class-instance dependencies for behaviours. Server provisions its constructor-declared worlds/roots; Client creates only authorized mirrors. |
-| `world:spawn(class, values?, options?)` | Creates an entity. Options: `owner`, `group`, `dormant`. Authority only. Returns the entity, or nil and a reason when a world limit is reached. |
+| `World:new({ schema = schema, behaviourServices = services })` | Low-level map-free world construction; retains the frozen schema until disposal, with optional bounded borrowed class-instance dependencies for behaviours. Server provisions its constructor-declared worlds/roots; Client creates only authorized mirrors. |
+| `world:spawn(class, values?, options?)` | Creates an entity. The implemented local world requires a class from its own schema. Target options: `owner`, `group`, `dormant`. Authority only. Returns the entity, or nil and a reason on refusal. |
 | `world:despawn(entity, reason?)` | Destroys an entity. Authority only. |
 | `world:get(netId)` | Returns the entity or nil. |
 | `world:each(classOrComponent)` | Returns a callable iterator object over entities of a class, or of every class that includes a component. |

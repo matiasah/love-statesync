@@ -5,6 +5,7 @@ local Limits = require("statesync.core.Limits")
 local Reader = require("statesync.codec.ByteReader")
 local Writer = require("statesync.codec.ByteWriter")
 local T = require("statesync.codec.WireTypes")
+local Result = require("statesync.core.Result")
 local Schema = require("statesync.schema.Schema")
 local World = require("statesync.world.World")
 local AttributeCodec = require("statesync.replication.AttributeCodec")
@@ -94,6 +95,86 @@ describe("ReplicaStore", function()
         assert.same({ nil, "replica_exposure_mismatch" },
             { replicas:apply(5, 1, 1, 3, 2, { 1 }, reader, "\1\0") })
         assert.equals(10, replicas:get(5, 1, 1, "x"))
+    end)
+
+    --- A failed decode rollback retains its reservation for an explicit cleanup retry.
+    --- @return nil
+    it("fences failed spawn cleanup without losing its reservation", function()
+        local slots = { 1, 2, 5 }
+        local bytes = assert(AttributeCodec.encode(player, slots, "other", "initial", writer))
+        local release = budget._release
+        --- Simulates a failed reservation release.
+        --- @param _target SyncBudget Accounting owner.
+        --- @param _id integer Reservation identity.
+        --- @return SyncResult result Injected failure.
+        budget._release = function(_target, _id) return Result.failure("injected_release_failure") end
+        --- Simulates a decoder exception.
+        --- @return boolean accepted Unreachable.
+        reader.reset = function() error("injected decoder failure") end
+        assert.same({ false, "injected_release_failure" },
+            { replicas:spawn(5, 1, 1, 2, 1, entityClass, "other", slots, reader, bytes) })
+        assert.same({ nil, "replica_store_failed" }, { replicas:get(5, 1, 1, "x") })
+        assert.same({ false, "injected_release_failure" }, { replicas:dispose() })
+        budget._release = release
+        reader.reset = nil
+        assert.is_true(replicas:dispose())
+    end)
+
+    --- A decoder cannot mutate or dispose the store while an update is staged.
+    --- @return nil
+    it("rejects reentrant replica operations while decoding", function()
+        spawn()
+        local bytes = assert(AttributeCodec.encode(player, { 1 }, "other", "change", writer))
+        --- Attempts reentrant store operations before delegating the reset.
+        --- @param self SyncByteReader Reader being reset.
+        --- @param input string Input payload.
+        --- @return boolean accepted Whether the reader accepted the payload.
+        --- @return string? reason Reader failure.
+        reader.reset = function(self, input)
+            assert.same({ false, "replica_store_in_use" }, { replicas:dispose() })
+            assert.same({ false, "replica_store_in_use" }, { replicas:despawn(5, 1, 1, 2) })
+            assert.same({ nil, "replica_store_in_use" }, { replicas:get(5, 1, 1, "x") })
+            return Reader.reset(self, input)
+        end
+        assert.equals(1, replicas:apply(5, 1, 1, 2, 2, { 1 }, reader, bytes))
+        reader.reset = nil
+        assert.equals(10, replicas:get(5, 1, 1, "x"))
+    end)
+
+    --- Caller-owned slot selections cannot change during decoding callbacks.
+    --- @return nil
+    it("snapshots slot selections for spawn and updates", function()
+        local slots = { 1, 2, 5 }
+        local initial = assert(AttributeCodec.encode(player, slots, "other", "initial", writer))
+        --- Changes the caller's slot table before decoding continues.
+        --- @param self SyncByteReader Reader being reset.
+        --- @param input string Input payload.
+        --- @return boolean accepted Whether the reader accepted the payload.
+        --- @return string? reason Reader failure.
+        reader.reset = function(self, input)
+            slots[1] = 2
+            return Reader.reset(self, input)
+        end
+        assert.is_true(replicas:spawn(5, 1, 1, 2, 1, entityClass, "other", slots, reader, initial))
+        assert.equals(10, replicas:get(5, 1, 1, "x"))
+        assert.equals(20, replicas:get(5, 1, 1, "y"))
+        reader.reset = nil
+        assert.is_true(player:set("x", 80))
+        slots = { 1 }
+        local change = assert(AttributeCodec.encode(player, slots, "other", "change", writer))
+        --- Mutates the update's caller-owned selection before decoding continues.
+        --- @param self SyncByteReader Reader being reset.
+        --- @param input string Input payload.
+        --- @return boolean accepted Whether the reader accepted the payload.
+        --- @return string? reason Reader failure.
+        reader.reset = function(self, input)
+            slots[1] = 2
+            return Reader.reset(self, input)
+        end
+        assert.equals(1, replicas:apply(5, 1, 1, 2, 2, slots, reader, change))
+        reader.reset = nil
+        assert.equals(80, replicas:get(5, 1, 1, "x"))
+        assert.equals(20, replicas:get(5, 1, 1, "y"))
     end)
 
     --- Lifecycle identity prevents a delayed spawn or despawn from reviving an old entity.

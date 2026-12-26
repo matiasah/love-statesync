@@ -77,11 +77,19 @@ several ticks in one render/update call; a frame with no fixed tick runs none of
 simulation systems. Getters do not advance systems. `beforeWorlds` writes are visible to
 that tick's worlds; `afterWorlds` observes the worlds already visited in this local tick.
 There is no simultaneous global tick across zones.
+The local server advances its clock one tick at a time during catch-up. If a system fails,
+the failed tick may already have applied changes and is not replayed; later unrun ticks
+remain accumulated. The caller must handle the partial failure before resuming.
+Recursive `server:update` calls return `false, "server_in_use"` without accumulating
+time or advancing a tick; an unexpected exception releases the guard before propagating.
 
 Changes requested while a scheduler is iterating do not rewrite its active list. Newly
 accepted systems first run on a later tick; removal of a currently executing system takes
 effect after its invocation returns. Owner retirement marks its registrations ineligible
 before the next invocation and releases them safely. None of this preempts Lua code.
+For a server-driven tick, the server and every configured world capture their scheduler
+boundaries before any server or world system runs. A registration or removal requested
+by another owner during that tick takes effect at the next fixed-tick boundary.
 
 ## Scope, ownership and root contributions
 

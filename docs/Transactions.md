@@ -1,6 +1,8 @@
 # Atomic state changes
 
-> **Status: plan.** This is an opt-in world capability, not implemented behavior.
+> **Status: partial local implementation.** `AtomicScope` and `World:atomic` provide
+> a limited staged-write path. The full mutation, lifecycle and failure guarantees
+> described below remain planned; see [phase 5a](Roadmap.md#phase-5a-atomic-mutation-scopes).
 
 An exception boundary keeps the update loop alive, but cannot undo half a handler's writes.
 Transactions solve that problem for library-managed state without imposing database costs on

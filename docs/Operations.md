@@ -1,6 +1,13 @@
 # Operations
 
-> **Status: implemented for the standalone release profile.** `Player`, `Chat`, and every operation name below are demo examples.
+> **Status: network operation integration remains planned.** Local request and dispatch
+> primitives exist; the examples below describe the target API.
+
+The local `OperationRequest` owner bounds pending requests and retained receipts together.
+After consuming a receipt, call `operationRequests:take(requestId)` to remove it and
+free its slot. A full owner refuses new requests rather than silently discarding receipts;
+this count limit does not bound argument or result sizes. The local primitive does not
+provide network deduplication or durable storage.
 
 An operation is a declared remote call. The declaring side lists its name, typed parameters,
 direction, audience, and delivery mode. From that declaration the library derives a message

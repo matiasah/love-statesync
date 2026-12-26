@@ -24,6 +24,7 @@ local EstablishedConnection = require("statesync.connection.EstablishedConnectio
 --- @field private _count integer Number of live registrations.
 --- @field private _cursor integer Next registered slot considered for update.
 --- @field private _time number Last accepted nondecreasing active-time observation.
+--- @field private _systemOwner table? Exclusive optional server-system driver.
 --- @field private _failed boolean Whether an unexpected internal failure fenced further updates.
 --- @field private _closed boolean Whether final cleanup has begun.
 --- @field private _busy boolean Whether update or cleanup is active.
@@ -110,7 +111,8 @@ function EstablishedEndpoint:unregister(connection)
         return false, "established_endpoint_not_registered"
     end
     if connection._busy or connection._pendingOutcome or connection._pendingOwner ~= nil
-        or connection._ackDue or connection._receiver._packets._pending or connection._sender._sequence ~= nil
+        or connection._ackDue or connection._observedCount ~= 0 or connection._observer
+        or connection._receiver._packets._pending or connection._sender._sequence ~= nil
         or connection._sender._tracker._freeCount ~= connection._sender._tracker._capacity
         or connection._sender._references._count ~= 0 then return false, "established_connection_in_use" end
     for index = 1, connection._ownerCount do
@@ -171,14 +173,17 @@ end
 --- @param maximumDatagrams any Maximum transport polls, from 1 through 256.
 --- @param maximumConnections any Maximum connection updates, from 1 through endpoint capacity.
 --- @param connectionWork any Maximum work per connection, from 1 through 32.
+--- @param owner table? Exclusive driver identity, absent for direct use.
 --- @return boolean updated Whether the bounded update completed.
 --- @return integer|string received Datagrams polled, or a stable refusal.
 --- @return integer? dropped Datagrams rejected or not routed.
 --- @return integer? advanced Connections advanced.
 --- @return boolean? drained Whether a transport poll confirmed no queued datagram.
-function EstablishedEndpoint:update(now, maximumDatagrams, maximumConnections, connectionWork)
+function EstablishedEndpoint:update(now, maximumDatagrams, maximumConnections, connectionWork, owner)
     if self._closed or self._failed then return false, "established_endpoint_closed" end
-    if self._busy then return false, "established_endpoint_in_use" end
+    if self._busy or (self._systemOwner and self._systemOwner ~= owner) then
+        return false, "established_endpoint_in_use"
+    end
     if not ReliableSender._clock(now) or now < self._time then return false, "invalid_established_endpoint_time" end
     if not EstablishedEndpoint._integer(maximumDatagrams, 1, 256)
         or not EstablishedEndpoint._integer(maximumConnections, 1, self._capacity)
@@ -256,7 +261,7 @@ end
 --- Retires the endpoint after every registration is removed.
 --- @return nil
 function EstablishedEndpoint:dispose()
-    if self._busy or self._count ~= 0 then error("established_endpoint_in_use", 2) end
+    if self._busy or self._systemOwner or self._count ~= 0 then error("established_endpoint_in_use", 2) end
     if not self._reservation then return end
     self._closed, self._busy = true, true
     local retired = pcall(EstablishedEndpoint._retire, self)

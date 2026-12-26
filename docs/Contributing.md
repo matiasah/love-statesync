@@ -1,7 +1,9 @@
 # Contributor guide
 
-> **Status: planning.** The library, test runner, benchmarks, and demo described below are
-> planned. Check the repository before using them or claiming they were run.
+> **Status: contributor guidance.** Library modules, the local test runner and demos
+> exist, while many capabilities remain planned. See the
+> [roadmap status](Roadmap.md#implementation-status); check the repository and execution
+> results before claiming a feature or test is complete.
 
 This guide collects project-wide implementation and documentation rules. The architecture
 and feature plans are the source of truth for layer-specific contracts.

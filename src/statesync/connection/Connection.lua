@@ -22,6 +22,7 @@ local LoggerFactory = require("statesync.core.LoggerFactory")
 --- @field private _peer SyncAddress? Remote endpoint.
 --- @field private _state "disconnected"|"requesting"|"responding"|"connected"|"disconnecting"|"timed_out"|"failed" Connection state.
 --- @field private _time number Last caller-owned observation.
+--- @field private _connectStarted number? Start of the current handshake.
 --- @field private _connectTimeout number Handshake timeout.
 --- @field private _liveness SyncLiveness? Borrowed liveness owner.
 --- @field private _established SyncEstablishedConnection? Borrowed established owner.
@@ -91,7 +92,17 @@ function Connection:connect(now)
     if self._closed then return false, "connection_closed" end
     if self._state ~= "disconnected" then return false, "invalid_connection_transition" end
     if not Connection._time(now) or now < self._time then return false, "invalid_connection_time" end
-    self._time, self._state, self._reason = now, "requesting", nil
+    self._time, self._connectStarted, self._state, self._reason = now, now, "requesting", nil
+    return true
+end
+
+--- Fences a handshake whose original deadline has elapsed.
+--- @param now number Validated nondecreasing observation.
+--- @return boolean expired Whether the handshake timed out.
+function Connection:_expireHandshake(now)
+    local started = assert(self._connectStarted, "connection_handshake_not_started")
+    if now - started < self._connectTimeout then return false end
+    self._time, self._state, self._reason = now, "timed_out", "connect_timeout"
     return true
 end
 
@@ -103,6 +114,7 @@ function Connection:challenge(now)
     if self._closed then return false, "connection_closed" end
     if self._state ~= "requesting" then return false, "invalid_connection_transition" end
     if not Connection._time(now) or now < self._time then return false, "invalid_connection_time" end
+    if self:_expireHandshake(now) then return false, "connect_timeout" end
     self._time, self._state = now, "responding"
     return true
 end
@@ -117,6 +129,7 @@ function Connection:accept(now)
         return false, "invalid_connection_transition"
     end
     if not Connection._time(now) or now < self._time then return false, "invalid_connection_time" end
+    if self:_expireHandshake(now) then return false, "connect_timeout" end
     self._time, self._state, self._reason = now, "connected", nil
     return true
 end
@@ -167,8 +180,8 @@ function Connection:update(now, maximumWork)
     if not Connection._time(now) or now < self._time then return false, "invalid_connection_time" end
     if type(maximumWork) ~= "number" or maximumWork < 1 or maximumWork > 32
         or maximumWork % 1 ~= 0 then return false, "invalid_connection_work" end
-    if self._state == "requesting" and now - self._time >= self._connectTimeout then
-        self._time, self._state, self._reason = now, "timed_out", "connect_timeout"
+    if (self._state == "requesting" or self._state == "responding")
+        and self:_expireHandshake(now) then
         return false, "connect_timeout"
     end
     self._time = now
@@ -205,6 +218,7 @@ end
 --- @return nil
 function Connection:_retire()
     self._peer, self._reason = nil, nil
+    self._connectStarted = nil
     self._liveness, self._established, self._handshake = nil, nil, nil
     if self.logger then self.logger:dispose(); self.logger = nil end
     if self._reservation then

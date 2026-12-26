@@ -6,7 +6,7 @@ local Limits = require("statesync.core.Limits")
 
 --- @class SyncPendingChangesOptions
 --- @field budget SyncBudget Borrowed resource budget.
---- @field attributes integer Number of attribute slots.
+--- @field attributes integer Number of attribute slots, including zero.
 --- @field packets integer Maximum concurrent packet records.
 
 --- @class SyncPendingChanges
@@ -20,6 +20,7 @@ local Limits = require("statesync.core.Limits")
 --- @field private _attempt table? Reserved packet attempt.
 --- @field private _lastSequence integer? Last attempted packet sequence.
 --- @field private _reservation SyncReservation? Owned resource reservation.
+--- @field private _fanoutOwner table? Exclusive dirty fan-out owner.
 --- @field private _closed boolean Whether this tracker is retired.
 local PendingChanges = Class.define("SyncPendingChanges")
 
@@ -35,12 +36,12 @@ function PendingChanges:new(options)
     assert(Class.isInstance(options.budget, Budget), "invalid_pending_changes_budget")
     local attributes, packets = options.attributes, options.packets
     local maximum = Limits.bootstrap():get("poolItems")
-    assert(type(attributes) == "number" and attributes >= 1 and attributes <= maximum
+    assert(type(attributes) == "number" and attributes >= 0 and attributes <= maximum
         and attributes % 1 == 0, "invalid_pending_changes_attributes")
     assert(type(packets) == "number" and packets >= 1
         and packets <= Limits.bootstrap():get("packetSendWindow") and packets % 1 == 0,
         "invalid_pending_changes_packets")
-    local items = attributes * (2 * packets + 5) + packets * 2 + 2
+    local items = attributes * (2 * packets + 5) + packets * 2 + 3
     assert(items <= maximum, "pending_changes_capacity")
     local admitted = Budget.reserve(options.budget, { items = items })
     assert(admitted.ok, "pending_changes_capacity_unavailable")
@@ -113,7 +114,8 @@ function PendingChanges:begin(sequence, slots)
     for index = 1, count do
         if not copied[index] then return false, "invalid_attribute_slots" end
     end
-    self._attempt = { sequence = sequence, slots = copied, versions = versions }
+    self._attempt = { sequence = sequence, slots = copied, versions = versions,
+        previousSequence = self._lastSequence }
     self._lastSequence = sequence
     return true
 end
@@ -147,6 +149,19 @@ function PendingChanges:cancel(sequence)
     return true
 end
 
+--- Cancels a reservation whose candidate sequence was never issued by the connection.
+--- The caller must exclusively serialize the connection and verify that no send used it.
+--- @param sequence integer Exact reserved, unissued candidate sequence.
+--- @return boolean canceled Whether the candidate became reusable.
+--- @return string? reason Stable stale-attempt or closed refusal.
+function PendingChanges:cancelUnissued(sequence)
+    if self._closed then return false, "pending_changes_closed" end
+    if not self._attempt or self._attempt.sequence ~= sequence then return false, "stale_packet_attempt" end
+    self._lastSequence = self._attempt.previousSequence
+    self._attempt = nil
+    return true
+end
+
 --- Consumes an authenticated packet outcome and requeues the latest lost attributes.
 --- @param sequence integer Previously committed packet sequence.
 --- @param outcome "acked"|"lost" Terminal packet outcome.
@@ -171,10 +186,34 @@ function PendingChanges:resolve(sequence, outcome)
     return true
 end
 
+--- Claims exclusive fan-out ownership without changing pending slots.
+--- @param owner table Fan-out identity.
+--- @return boolean claimed Whether ownership was acquired.
+--- @return string? reason Stable lifecycle or ownership refusal.
+function PendingChanges:_claimFanout(owner)
+    if self._closed then return false, "pending_changes_closed" end
+    if type(owner) ~= "table" then return false, "invalid_fanout_owner" end
+    if self._fanoutOwner then return false, "pending_changes_fanout_in_use" end
+    self._fanoutOwner = owner
+    return true
+end
+
+--- Releases the exact fan-out claim without changing pending slots.
+--- @param owner table Exact fan-out identity.
+--- @return boolean released Whether ownership was released.
+--- @return string? reason Stable ownership refusal.
+function PendingChanges:_releaseFanout(owner)
+    if self._fanoutOwner ~= owner then return false, "invalid_fanout_owner" end
+    self._fanoutOwner = nil
+    return true
+end
+
 --- Fences the tracker and releases its fixed accounting reservation.
 --- @return boolean disposed Whether retirement completed.
---- @return string? reason Accounting release failure.
+--- @return string? reason Outstanding work, fan-out ownership or accounting release failure.
 function PendingChanges:dispose()
+    if self._fanoutOwner then return false, "pending_changes_fanout_in_use" end
+    if self._attempt or self._count > 0 then return false, "pending_changes_in_use" end
     self._closed = true
     if self._reservation then
         local released = self._reservation:release()

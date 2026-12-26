@@ -1,11 +1,21 @@
 # Session
 
-> **Status: implemented for the standalone release profile.** Names in the examples (`Player`, `Chat`) are demo code.
-> Bounded `Peer`, `Session`, `Dispatcher`, `TickClock`, `Server`, and `Client` state owners
-> exist for the standalone vertical slice. Negotiation, fixed group admission, session state,
-> typed event dispatch, reconnect credentials, time sync, confirmed operations and memory
-> transport composition are implemented. Provider-backed authentication and real network profile
-> exchange remain support-profile integrations, not local correctness gaps.
+> **Status: local primitives and composition roots implemented; network session runtime
+> incomplete.** Bounded `Peer`, `Session`, `Dispatcher`, `TickClock`, `Server`, and
+> `Client` owners exist, along with local admission, session state and dispatch primitives.
+> Manifest negotiation, real network session exchange and the full standalone acceptance
+> gates remain open. Names in the examples (`Player`, `Chat`) are demo code.
+
+Local server admission compacts detached peers before reusing capacity, assigns fresh
+bounded peer and session IDs, and refuses a group when its entire ID range is unavailable.
+`Server:kick` accepts only a peer owned by that server. A configured single-session
+authenticator must return a `Result`; accepting the request with a malformed return
+does not admit a peer. Local resume accepts only a session belonging to the server;
+shutdown closes its admitted sessions and their reconnect state.
+
+The API and examples below describe the target session runtime unless explicitly marked
+as local. The current facade and its available exports are listed in
+[Schema](Schema.md#definitions-and-bindings).
 
 The session layer turns connections into participants. It negotiates the schema, gives each
 remote participant an identity that can outlive its connection, runs the fixed tick, keeps
@@ -18,6 +28,17 @@ options and are otherwise not loaded.
 One session per client connection remains the default. An explicitly configured
 [group authenticator](MultiSession.md) can authorize a fixed group of independent
 sessions over one connection.
+
+### Local constructor cleanup
+
+The current local `Server` and `Client` roots release resources acquired by a
+failed constructor. If that rollback fails, construction raises the fenced
+root object instead of a string: catch it with `pcall`, resolve the cleanup
+failure, and retry `server:stop()` or `client:dispose()`. A failed local world
+constructor similarly raises its fenced `World` when cleanup must be retried.
+These guarantees do not undo mutations to borrowed objects, such as freezing a
+supplied schema. A client disposes an implicitly created memory network, but
+never disposes a network supplied by the caller.
 
 ## Components
 

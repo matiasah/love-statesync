@@ -33,29 +33,54 @@ function TickClock.new(_self, options)
     return setmetatable({ _step = 1 / options.tickRate, _accumulator = 0, _tick = tick }, TickClock)
 end
 
+--- Checks a bounded elapsed-time observation.
+--- @param dt any Candidate elapsed seconds.
+--- @return boolean valid Whether the value is finite and nonnegative.
+function TickClock._validDelta(dt)
+    return type(dt) == "number" and dt == dt and dt >= 0
+        and dt <= Limits.bootstrap():get("clockSeconds")
+end
+
+--- Adds one validated elapsed-time observation.
+--- @param dt number Nonnegative finite seconds.
+--- @return boolean added Whether the delta was accumulated.
+--- @return string? reason Stable refusal.
+function TickClock:_accumulate(dt)
+    if not TickClock._validDelta(dt) then return false, "invalid_tick_delta" end
+    self._accumulator = self._accumulator + dt
+    return true
+end
+
+--- Admits at most one fixed step without allocating a result list.
+--- @return integer? tick Admitted tick, absent when no step is due or exhausted.
+--- @return string? reason Stable exhaustion refusal.
+function TickClock:_next()
+    if self._accumulator < self._step then return nil end
+    if self._tick >= Limits.bootstrap():get("sequenceValue") then return nil, "tick_exhausted" end
+    self._accumulator = self._accumulator - self._step
+    self._tick = self._tick + 1
+    return self._tick
+end
+
 --- Advances one explicit dt and reports fixed-step ticks.
 --- @param dt number Nonnegative finite seconds.
 --- @param maximumSteps integer Maximum ticks produced by this update.
 --- @return integer[] ticks Ticks reached in this call.
 --- @return string? reason Stable refusal.
 function TickClock:update(dt, maximumSteps)
-    if type(dt) ~= "number" or dt ~= dt or dt < 0
-        or dt > Limits.bootstrap():get("clockSeconds") then
-        return {}, "invalid_tick_delta"
-    end
+    if not TickClock._validDelta(dt) then return {}, "invalid_tick_delta" end
     if type(maximumSteps) ~= "number" or maximumSteps < 1 or maximumSteps > 256
         or maximumSteps % 1 ~= 0 then
         return {}, "invalid_tick_work"
     end
-    self._accumulator = self._accumulator + dt
+    local added, failure = self:_accumulate(dt)
+    if not added then return {}, failure end
     local ticks = {}
-    while self._accumulator >= self._step and #ticks < maximumSteps do
-        self._accumulator = self._accumulator - self._step
-        if self._tick >= Limits.bootstrap():get("sequenceValue") then
-            return ticks, "tick_exhausted"
-        end
-        self._tick = self._tick + 1
-        ticks[#ticks + 1] = self._tick
+    while #ticks < maximumSteps do
+        local tick, reason = self:_next()
+        if reason then return ticks, reason end
+        if not tick then break end
+        ticks[#ticks + 1] = tick
     end
     return ticks
 end
@@ -64,6 +89,12 @@ end
 --- @return integer tick Current tick.
 function TickClock:getTick()
     return self._tick
+end
+
+--- Reads the fixed duration of one simulation tick.
+--- @return number seconds Seconds per tick.
+function TickClock:getStep()
+    return self._step
 end
 
 return TickClock

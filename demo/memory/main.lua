@@ -6,8 +6,9 @@ local Schema = require("statesync.schema.Schema")
 local T = require("statesync.codec.WireTypes")
 local MemoryNetwork = require("statesync.transport.MemoryNetwork")
 local MemoryTransport = require("statesync.transport.MemoryTransport")
-local Server = require("statesync.session.Server")
-local Client = require("statesync.session.Client")
+local sync = require("statesync")
+local Server = sync.Server
+local Client = sync.Client
 
 local smokeTest = false
 local quitAfter = 0

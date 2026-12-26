@@ -249,7 +249,8 @@ prerequisites and coverage; an unavailable suite is **not run**, not passing.
 dependency and watchdog failures in separate hosts. The runner restores its environment, isolates the
 LÖVE save identity and removes only its own temporary application/save directory. Host work
 has a finite watchdog. `tools/check_docs.py` checks local Markdown structure and preserved
-audit/risk/scenario coverage using Python's standard library. CI currently runs that
+audit/risk/scenario coverage using Python's standard library; generated `graphify-out/`
+reports are excluded. CI currently runs that
 documentation check and an isolated Ubuntu 24.04 LÖVE/LuaJIT job. The latter builds
 `spec/integration/fixtures/toolchain/Dockerfile` and mounts source read-only. Its actual
 qualification status must be recorded after execution, not inferred from workflow YAML.
